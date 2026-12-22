@@ -1892,12 +1892,14 @@ impl ChatManager {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let detail = approval_detail(&tool_call);
         let _ = self.store.create_approval(
             &approval_id,
             thread_id,
             &title,
             &kind,
             &options.to_string(),
+            &detail.to_string(),
         );
         self.approvals.lock().unwrap().insert(
             approval_id.clone(),
@@ -3190,6 +3192,37 @@ fn acp_env(source: &str) -> HashMap<String, String> {
     env
 }
 
+
+/// 审批卡片的「依据」：ACP 的 toolCall 里 agent 会给出要执行的细节。
+///
+/// kimi 的实测形态（2026-12-23 抓原始报文）：toolCall.content 依次是
+/// 「命令」「工作目录」「Requesting approval to ...」，结构化入参在 rawInput。
+/// 我们此前只取 toolCall.title（= "Bash"），审批时用户看不到要跑什么命令，
+/// 审批就失去依据——这里把细节提取出来随审批行落库并展示。
+pub fn approval_detail(tool_call: &Value) -> Value {
+    let mut texts: Vec<String> = Vec::new();
+    if let Some(items) = tool_call.get("content").and_then(Value::as_array) {
+        for item in items {
+            let text = item
+                .get("content")
+                .and_then(|inner| inner.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| item.get("text").and_then(Value::as_str));
+            let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            if !texts.iter().any(|existing| existing == text) {
+                texts.push(text.to_string());
+            }
+        }
+    }
+    let raw_input = tool_call.get("rawInput").cloned().unwrap_or(Value::Null);
+    json!({
+        "texts": texts,
+        "raw_input": raw_input,
+    })
+}
+
 /// _content_blocks：文本在前、附件 resource_link 在后（前缀缓存友好）；
 /// 附件路径再以纯文本块给一份（最小 ACP 实现会静默丢弃非文本块）。
 pub fn content_blocks(prompt: &str, attachments: &[Value]) -> Vec<Value> {
@@ -3273,6 +3306,19 @@ def loop():
             text=""
             for b in msg.get("params",{}).get("prompt",[]):
                 if b.get("type")=="text": text+=b.get("text","")
+            if "审批依据" in text:
+                # 2026-12-23 现场：审批卡只显示 title（"Bash"），用户看不到要跑什么命令。
+                # 复刻 kimi 真实报文的形态：toolCall.content 依次给命令/工作目录，
+                # 断言审批行必须把这份依据带出来。
+                send({"jsonrpc":"2.0","method":"session/request_permission","id":902,
+                      "params":{"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},
+                                          {"optionId":"reject","name":"Reject","kind":"reject_once"}],
+                                "toolCall":{"toolCallId":"tc-perm-1","title":"Bash","kind":"execute",
+                                            "content":[{"type":"content","content":{"type":"text","text":"rm -f /tmp/session-trail-approval-probe.txt"}},
+                                                       {"type":"content","content":{"type":"text","text":"Working directory\n/tmp/session-trail-work"}}]}}})
+                send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"已发起工具审批，等待用户决策"}}}})
+                send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+                continue
             if "审批超时" in text:
                 # 发权限请求后挂起，等客户端回写再继续（超时语义用例）
                 STATE["prompt_rid"]=rid
@@ -3430,6 +3476,62 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         assert!(events.iter().any(|e| e["type"] == "done"), "turn should have done event");
         // 审批决议已发出：turn 完成 + done 事件即验证审批往返成功
         // （store 的 resolve_approval 是异步更新，不在此断言）
+    }
+
+    /// 回归 2026-12-23：审批卡只显示 title（"Bash"），用户看不到要跑的具体命令，
+    /// 审批就失去依据。kimi 的 request_permission 报文里 toolCall.content 带着命令
+    /// 与工作目录（2026-12-23 抓原始报文取证），我们必须把它随审批行落库并带出。
+    #[tokio::test]
+    async fn approval_carries_command_detail_from_tool_call_content() {
+        let _guard = E2E_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        write_fake_agent(home.path());
+
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager
+            .start_turn(&thread.id, "审批依据测试：请审批", &[])
+            .unwrap();
+
+        let mut approvals = Vec::new();
+        for _ in 0..50 {
+            approvals = manager.pending_approvals(&thread.id);
+            if !approvals.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!approvals.is_empty(), "审批行应出现");
+
+        // 依据：命令原文必须能被前端拿到（否则用户无从判断该不该批）
+        let detail = &approvals[0]["detail"];
+        let texts = detail["texts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("审批行应带 detail.texts，实际: {detail}"));
+        assert!(
+            texts.iter().any(|item| {
+                item.as_str()
+                    .unwrap_or_default()
+                    .contains("rm -f /tmp/session-trail-approval-probe.txt")
+            }),
+            "审批依据里应有具体命令，实际: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|item| {
+                item.as_str()
+                    .unwrap_or_default()
+                    .contains("/tmp/session-trail-work")
+            }),
+            "审批依据里应有工作目录，实际: {texts:?}"
+        );
+
+        let approval_id = approvals[0]["id"].as_str().unwrap().to_string();
+        assert!(manager.decide_approval(&approval_id, Some("reject")));
+
+        let turn = wait_turn(&manager, &task_id, 30).await;
+        let (events, _) = turn.snapshot_from(0);
+        assert!(events.iter().any(|e| e["type"] == "done"), "turn should have done event");
     }
 
     /// 审批超时不再杀回合（2026-12-08 复盘修复）：超时自动回 reject_once，
@@ -4232,7 +4334,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         // 只有库里有行、没有内存等待者 = 重启前留下的孤儿行
         manager
             .store
-            .create_approval("orphan-approval-1", "thread-1", "Bash", "execute", "[]")
+            .create_approval("orphan-approval-1", "thread-1", "Bash", "execute", "[]", "")
             .unwrap();
         assert_eq!(manager.pending_approvals("thread-1").len(), 1);
 
@@ -4254,7 +4356,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         let manager = make_manager(home.path(), data.path());
         manager
             .store
-            .create_approval("orphan-approval-2", "thread-2", "Bash", "execute", "[]")
+            .create_approval("orphan-approval-2", "thread-2", "Bash", "execute", "[]", "")
             .unwrap();
 
         // 内存里没有等待者（重启遗留）：决策应就地收束库里的行

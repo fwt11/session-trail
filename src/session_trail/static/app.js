@@ -3283,6 +3283,34 @@ function stopApprovalPolling(threadId) {
   if (chatState.activeThreadId === threadId) renderApprovals([]);
 }
 
+// 审批卡片的「依据」：agent 通过 ACP toolCall 给出的命令/路径原文。
+// 2026-12-23 现场：卡上只有 "Bash"，用户看不到要跑什么命令，审批没有依据。
+// 后端把 toolCall.content 的文本与 rawInput 的结构化入参一并带出（detail）。
+function approvalDetailLines(approval) {
+  const detail = approval.detail || {};
+  const lines = [];
+  const seen = new Set();
+  const push = (line) => {
+    const text = String(line ?? "").trim();
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    lines.push(text);
+  };
+  for (const text of Array.isArray(detail.texts) ? detail.texts : []) {
+    push(text);
+  }
+  const raw = detail.raw_input;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
+      if (value === null || value === undefined) continue;
+      const rendered = typeof value === "string" ? value : JSON.stringify(value);
+      if (seen.has(rendered)) continue; // 与文本依据重复的就不补第二遍
+      push(`${key}: ${rendered}`);
+    }
+  }
+  return lines;
+}
+
 function renderApprovals(approvals) {
   const container = document.getElementById("chat-approvals");
   if (!container) return;
@@ -3300,6 +3328,12 @@ function renderApprovals(approvals) {
     head.append(
       element("span", "chat-approval-title", `${t("chat.approval_title")}: ${approval.title}`),
     );
+    card.append(head);
+    // 依据块夹在标题与按钮之间：用户先看到要跑什么，再决定批不批
+    const detailLines = approvalDetailLines(approval);
+    if (detailLines.length) {
+      card.append(element("pre", "chat-approval-detail", detailLines.join("\n")));
+    }
     const actions = element("div", "chat-approval-actions");
     for (const option of approval.options || []) {
       const button = element(
@@ -3332,7 +3366,7 @@ function renderApprovals(approvals) {
       });
       actions.append(button);
     }
-    card.append(head, actions);
+    card.append(actions);
     container.append(card);
     container.scrollIntoView({ block: "nearest" });
   }

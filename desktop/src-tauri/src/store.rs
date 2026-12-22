@@ -154,6 +154,7 @@ impl Store {
                 title TEXT NOT NULL,
                 kind TEXT,
                 options_json TEXT NOT NULL,
+                detail_json TEXT,
                 status TEXT NOT NULL,
                 option_id TEXT,
                 created_at TEXT NOT NULL,
@@ -192,6 +193,8 @@ impl Store {
         for column in ["attachments_json", "thinking", "blocks_json"] {
             let _ = connection.execute(&format!("ALTER TABLE chat_messages ADD COLUMN {column} TEXT"), []);
         }
+        // 审批依据（agent 给出的命令/路径等细节）：老库补列
+        let _ = connection.execute("ALTER TABLE chat_approvals ADD COLUMN detail_json TEXT", []);
         // 线程软隐藏（0.2.3）：0.2.1 的线程删除是物理删，隐藏可恢复
         let _ = connection.execute("ALTER TABLE chat_threads ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         // 助手回合耗时（毫秒）：回合收束时写入；NULL=旧消息
@@ -1222,17 +1225,19 @@ impl Store {
         title: &str,
         kind: &str,
         options_json: &str,
+        detail_json: &str,
     ) -> Result<(), rusqlite::Error> {
         let connection = self.connection.lock().unwrap();
         connection.execute(
             "INSERT INTO chat_approvals (id, thread_id, title, kind, options_json, \
-             status, created_at) VALUES (?,?,?,?,?,?,?)",
+             detail_json, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
             params_from_iter([
                 SqlValue::from(approval_id.to_string()),
                 SqlValue::from(thread_id.to_string()),
                 SqlValue::from(title.to_string()),
                 SqlValue::from(kind.to_string()),
                 SqlValue::from(options_json.to_string()),
+                SqlValue::from(detail_json.to_string()),
                 SqlValue::from("pending".to_string()),
                 SqlValue::from(utc_now()),
             ]),
@@ -1247,18 +1252,22 @@ impl Store {
     ) -> Result<Vec<Value>, rusqlite::Error> {
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare(
-            "SELECT id, thread_id, title, kind, options_json, created_at \
+            "SELECT id, thread_id, title, kind, options_json, detail_json, created_at \
              FROM chat_approvals WHERE thread_id=? AND status='pending' ORDER BY created_at",
         )?;
         let rows = statement.query_map([thread_id], |row| {
             let options_json: String = row.get(4)?;
+            let detail_json: Option<String> = row.get(5)?;
             Ok(serde_json::json!({
                 "id": row.get::<_, String>(0)?,
                 "thread_id": row.get::<_, String>(1)?,
                 "title": row.get::<_, String>(2)?,
                 "kind": row.get::<_, Option<String>>(3)?,
                 "options": serde_json::from_str::<Value>(&options_json).unwrap_or(Value::Null),
-                "created_at": row.get::<_, String>(5)?,
+                "detail": detail_json
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or(Value::Null),
+                "created_at": row.get::<_, String>(6)?,
             }))
         })?;
         rows.collect()

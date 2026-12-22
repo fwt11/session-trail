@@ -959,6 +959,22 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   background: var(--notice-bg);
 }
 .chat-approval-head { color: var(--notice-text); font-size: 13px; font-weight: 650; margin-bottom: 10px; overflow-wrap: anywhere; }
+/* 审批依据：agent 给出的命令/路径原文。判批的唯一依据，等宽小号、长内容可滚动 */
+.chat-approval-detail {
+  max-height: 180px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--notice-line);
+  border-radius: 4px;
+  background: var(--card);
+  color: var(--notice-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .chat-approval-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .chat-approval-button { min-height: 34px; padding: 6px 14px; font-size: 12px; }
 /* 系统提示行（审批超时自动拒绝 / 流式停滞提示）：轻量不抢视线 */

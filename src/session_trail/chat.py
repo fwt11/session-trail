@@ -119,6 +119,30 @@ def _content_blocks(prompt: str, attachments: list[dict]) -> list[dict]:
     return blocks
 
 
+def _approval_detail(tool_call: dict) -> dict:
+    """审批卡片的「依据」：ACP 的 toolCall 里 agent 会给出的细节。
+
+    kimi 的实测形态（2026-12-23 抓原始报文）：toolCall.content 依次是
+    「命令」「工作目录」「Requesting approval to ...」，结构化入参在 rawInput。
+    我们此前只取 toolCall.title（= "Bash"），用户审批时看不到要跑什么命令，
+    审批就失去依据——这里把细节提取出来随审批行落库并展示。
+    """
+    texts: list[str] = []
+    for item in tool_call.get("content") or []:
+        if not isinstance(item, dict):
+            continue
+        inner = item.get("content")
+        text = inner.get("text") if isinstance(inner, dict) else None
+        if not isinstance(text, str):
+            text = item.get("text")
+        if not isinstance(text, str):
+            continue
+        text = text.strip()
+        if text and text not in texts:
+            texts.append(text)
+    return {"texts": texts, "raw_input": tool_call.get("rawInput")}
+
+
 # 长会话治理：单线程消息超过该数量后，在事件流打 compaction 触发点标记
 # （第一期只记录触发点供后续摘要策略使用；策略本身后定）。
 HISTORY_COMPACTION_THRESHOLD = 200
@@ -1348,6 +1372,7 @@ class ChatManager:
             title=str(tool_call.get("title") or params.get("kind") or "tool"),
             kind=str(tool_call.get("kind") or ""),
             options_json=json.dumps(options, ensure_ascii=False),
+            detail_json=json.dumps(_approval_detail(tool_call), ensure_ascii=False),
         )
         with self._acp_lock:
             self._approvals[approval_id] = (thread_id, decided, decision)

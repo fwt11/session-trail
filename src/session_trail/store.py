@@ -159,6 +159,7 @@ class LocalStore:
                 title TEXT NOT NULL,
                 kind TEXT,
                 options_json TEXT NOT NULL,
+                detail_json TEXT,
                 status TEXT NOT NULL,
                 option_id TEXT,
                 created_at TEXT NOT NULL,
@@ -169,6 +170,11 @@ class LocalStore:
         self._connection.execute(
             "CREATE INDEX IF NOT EXISTS chat_approvals_thread ON chat_approvals(thread_id, status)"
         )
+        # 审批依据（agent 给出的命令/路径等细节）：老库补列
+        try:
+            self._connection.execute("ALTER TABLE chat_approvals ADD COLUMN detail_json TEXT")
+        except sqlite3.OperationalError:
+            pass  # 列已存在
         for column in ("attachments_json", "thinking", "blocks_json"):
             try:
                 self._connection.execute(
@@ -658,12 +664,20 @@ class LocalStore:
 
     # ---- ACP 工具审批 ----
 
-    def create_approval(self, approval_id: str, thread_id: str, title: str, kind: str, options_json: str) -> None:
+    def create_approval(
+        self,
+        approval_id: str,
+        thread_id: str,
+        title: str,
+        kind: str,
+        options_json: str,
+        detail_json: str = "",
+    ) -> None:
         with self._lock, self._connection:
             self._connection.execute(
                 "INSERT INTO chat_approvals (id, thread_id, title, kind, options_json, "
-                "status, created_at) VALUES (?,?,?,?,?,?,?)",
-                (approval_id, thread_id, title, kind, options_json, "pending", _utc_now()),
+                "detail_json, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (approval_id, thread_id, title, kind, options_json, detail_json, "pending", _utc_now()),
             )
 
     def list_pending_approvals(self, thread_id: str) -> list[dict]:
@@ -671,21 +685,28 @@ class LocalStore:
 
         with self._lock:
             rows = self._connection.execute(
-                "SELECT id, thread_id, title, kind, options_json, created_at "
+                "SELECT id, thread_id, title, kind, options_json, detail_json, created_at "
                 "FROM chat_approvals WHERE thread_id=? AND status='pending' ORDER BY created_at",
                 (thread_id,),
             ).fetchall()
-            return [
-                {
-                    "id": row[0],
-                    "thread_id": row[1],
-                    "title": row[2],
-                    "kind": row[3],
-                    "options": _json.loads(row[4]),
-                    "created_at": row[5],
-                }
-                for row in rows
-            ]
+            approvals = []
+            for row in rows:
+                try:
+                    detail = _json.loads(row[5]) if row[5] else None
+                except ValueError:
+                    detail = None
+                approvals.append(
+                    {
+                        "id": row[0],
+                        "thread_id": row[1],
+                        "title": row[2],
+                        "kind": row[3],
+                        "options": _json.loads(row[4]),
+                        "detail": detail,
+                        "created_at": row[6],
+                    }
+                )
+            return approvals
 
     def abandon_pending_approvals(self) -> int:
         """把残留的 pending 审批行收束为 orphaned（进程重启后的孤儿行）。
