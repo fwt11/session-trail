@@ -283,19 +283,17 @@ fn decode_png_bytes(data: &[u8]) -> Result<Pixmap, String> {
     })
 }
 
-/// IconPixmap 类型：(i width, i height, a(u) ARGB)——zvariant 序列化为
-/// (i32, i32, Vec<u32>)
-type IconPixmapTuple = (i32, i32, Vec<u32>);
+/// IconPixmap 类型：(i width, i height, a(y) ARGB 字节序列)。
+/// 必须是 ay 字节版（对齐 Python sni.py 的 a(iiay) 与 SNI 规范的 ARGB32
+/// network byte order）——此前误用 au + u32::from_ne_bytes：签名不匹配
+/// 之外，小端机上 u32 数值还把通道序打散成 0xBBGGRR_A，dde-shell 解不出
+/// 位图只能渲染默认图标（0.2.11 用户实测）。
+type IconPixmapTuple = (i32, i32, Vec<u8>);
 
 fn pixmap_tuple(pixmap: &Pixmap) -> IconPixmapTuple {
-    let words: Vec<u32> = pixmap
-        .pixels
-        .chunks_exact(4)
-        .map(|chunk| {
-            u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-        })
-        .collect();
-    (pixmap.width, pixmap.height, words)
+    // decode_png_bytes 产出的字节序已是逐像素 [A, R, G, B]，即 ARGB32
+    // network byte order，直接按字节交付
+    (pixmap.width, pixmap.height, pixmap.pixels.clone())
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
