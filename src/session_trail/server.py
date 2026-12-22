@@ -257,7 +257,27 @@ class LocalServer:
         return target.read_bytes(), mime
 
     def _chat_threads(self) -> dict[str, Any]:
-        return {"threads": [asdict(thread) for thread in self.store.list_threads()]}
+        threads = []
+        for thread in self.store.list_threads():
+            item = asdict(thread)
+            # 回合外活动（agent 在本回合结束后仍在继续工作）：首屏就要挂出提示
+            if self.chat is not None:
+                activity = self.chat.post_turn_status(thread.id)
+                if activity is not None:
+                    item["background"] = activity
+            threads.append(item)
+        return {"threads": threads}
+
+    def _chat_activity(self) -> dict[str, Any]:
+        """回合外活动快照：agent 在 ACP prompt 返回后仍在继续工作的那些线程。
+
+        2026-12-23 现场：kimi 把长跑命令放进 detached 后台任务，ACP 的
+        session/prompt 已经回了 end_turn，agent 之后仍继续发 session/update。
+        我们此前把这些更新整段丢弃，界面却显示「完成」——用户不知道 agent 还在
+        干活，很可能直接关掉软件。这个端点就是给界面挂提示用的。
+        """
+        threads = self.chat.post_turn_summaries() if self.chat is not None else []
+        return {"threads": threads}
 
     def _chat_thread(self, query: dict[str, list[str]]) -> dict[str, Any]:
         thread_id = self._one(query, "id")
@@ -739,6 +759,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._json(200, self.app._chat_config_refresh(parse_qs(urlsplit(self.path).query)))
             elif path == "/api/chat/approvals":
                 self._json(200, self.app._chat_approvals(parse_qs(urlsplit(self.path).query)))
+            elif path == "/api/chat/activity":
+                self._json(200, self.app._chat_activity())
             elif path == "/api/fs/list":
                 self._json(200, self.app._fs_list(parse_qs(urlsplit(self.path).query)))
             elif path == "/api/workdir/sessions":

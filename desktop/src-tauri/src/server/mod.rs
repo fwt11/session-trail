@@ -149,6 +149,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/chat/config-defaults", get(chat_api::chat_config_defaults))
         .route("/api/chat/config-refresh", get(chat_api::chat_config_refresh))
         .route("/api/chat/approvals", get(chat_api::chat_approvals))
+        .route("/api/chat/activity", get(chat_api::chat_activity))
         .route("/api/chat/approvals/decision", post(chat_api::chat_approval_decision))
         .route("/api/chat/agent", post(chat_api::chat_agent))
         .route("/api/chat/settings", post(chat_api::chat_settings))

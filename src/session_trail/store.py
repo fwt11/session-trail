@@ -499,6 +499,49 @@ class LocalStore:
             )
             return int(cursor.lastrowid)
 
+    def update_chat_message_content(
+        self,
+        message_id: int,
+        text: str,
+        thinking: str = "",
+        blocks: list[dict] | None = None,
+    ) -> None:
+        """回合内增量 checkpoint：原地更新该回合 assistant 行的内容。"""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE chat_messages SET text=?, thinking=?, blocks_json=? WHERE id=?",
+                (
+                    text,
+                    thinking or None,
+                    json.dumps(blocks, ensure_ascii=False) if blocks else None,
+                    message_id,
+                ),
+            )
+
+    def finalize_chat_message(
+        self,
+        message_id: int,
+        text: str,
+        thinking: str = "",
+        blocks: list[dict] | None = None,
+        ended_at: str = "",
+        duration_ms: int | None = None,
+    ) -> None:
+        """回合收束：覆盖内容并把 created_at 修正为结束时刻 + 落耗时。"""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE chat_messages SET text=?, thinking=?, blocks_json=?, created_at=?, "
+                "duration_ms=COALESCE(?, duration_ms) WHERE id=?",
+                (
+                    text,
+                    thinking or None,
+                    json.dumps(blocks, ensure_ascii=False) if blocks else None,
+                    ended_at,
+                    duration_ms,
+                    message_id,
+                ),
+            )
+
     def thread_messages(self, thread_id: str, limit: int = 1000) -> list[ChatMessage]:
         with self._lock:
             rows = self._connection.execute(

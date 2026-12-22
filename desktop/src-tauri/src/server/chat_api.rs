@@ -174,6 +174,13 @@ pub async fn chat_threads(
                 if let Some(count) = approval_counts.get(&id) {
                     object.insert("approvals_pending".to_string(), Value::from(*count));
                 }
+                // 回合外活动（agent 在回合结束后仍在继续）：首屏就要挂出提示，
+                // 不能等前端下一次轮询才看见
+                if let Some(chat) = state.runtime.chat.as_ref() {
+                    if let Some(activity) = chat.post_turn_status(&id) {
+                        object.insert("background".to_string(), activity);
+                    }
+                }
             }
             thread
         })
@@ -528,6 +535,23 @@ pub async fn chat_config_refresh(
         );
     }
     json_response(serde_json::json!({ "configOptions": [] }))
+}
+
+/// GET /api/chat/activity
+/// 回合外活动快照：agent 在 ACP prompt 返回之后仍在继续工作的那些线程。
+///
+/// 2026-12-23 现场：kimi 把长跑命令放进 detached 后台任务，ACP 的 session/prompt
+/// 已经回了 end_turn，agent 之后仍继续发 session/update。我们此前把这些更新整段
+/// 丢弃，界面却显示「完成于 07:07」——用户完全不知道 agent 还在干活，很可能直接
+/// 关掉软件。这个端点就是给界面挂「后台仍在运行」提示用的。
+pub async fn chat_activity(State(state): State<SharedState>) -> Response {
+    let threads = state
+        .runtime
+        .chat
+        .as_ref()
+        .map(|chat| chat.post_turn_summaries())
+        .unwrap_or_default();
+    json_response(serde_json::json!({ "threads": threads }))
 }
 
 /// GET /api/chat/approvals?thread_id=

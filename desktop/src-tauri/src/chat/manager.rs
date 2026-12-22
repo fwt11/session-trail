@@ -48,6 +48,12 @@ pub const TASK_RETENTION_MAX: usize = 64;
 pub const ACP_IDLE_SECONDS: f64 = 600.0;
 pub const ACP_REAP_INTERVAL: f64 = 60.0;
 pub const APPROVAL_TIMEOUT_SECONDS: f64 = 300.0;
+/// 回合外活动的静默判定窗口（秒）：最后一次收到回合外更新后静默多久算「agent 停了」。
+///
+/// 不能取小值：2026-12-23 现场 kimi 的 detached 后台任务最长静默近 5 分钟
+/// （23:07:45 → 23:12:25 之间一条 session/update 都没有），窗口太小会把
+/// 「还在跑」误判成「跑完了」，用户照旧会以为没事而关掉软件。
+pub const POST_TURN_IDLE_SECONDS: u64 = 600;
 /// 内容流停滞巡检：回合进行中连续 N 秒无 session/update 即告警（日志）/提示（对话流）。
 /// 权限请求、心跳等控制活动不算内容进展——2026-12-08 codebuddy 把更新攒着等权限
 /// 解决才冲刷，断流 7 分钟而看门狗零告警（update_tick 被审批请求续期掩盖）。
@@ -458,6 +464,171 @@ struct ApprovalEntry {
     sender: oneshot::Sender<Option<String>>,
 }
 
+/// 回合外活动：agent 在 ACP prompt 返回之后仍在继续工作的那段时间。
+///
+/// 2026-12-23 现场（kimi）：长跑命令被放进 detached 后台任务，ACP 的
+/// session/prompt 回了 end_turn，但 agent 之后仍会继续发 session/update
+/// （后续回合由后台任务完成通知驱动）。我们此前把「没有活动回合」当成
+/// 「没有活动」——那些更新整段被丢弃（现场 2600+ 条），界面却显示
+/// 「完成于 07:07」，用户完全不知道 agent 还在干活，很可能直接关掉软件。
+///
+/// 这里把回合外到达的更新接住：留痕、落库，并对外暴露「该线程仍在活动」。
+#[derive(Clone)]
+pub struct PostTurnActivity {
+    /// 助手正文（回合外说的话）
+    pub text: String,
+    /// 思考内容
+    pub thinking: String,
+    /// 过程块（与回合同构：thought / tool / text）
+    pub blocks: Vec<Value>,
+    /// 未收束的工具调用（kimi 的 detached 任务不给终态，标题是唯一线索）
+    pub tools: Vec<Value>,
+    /// 落库的助手消息 id（首条回合外更新时创建）
+    pub message_id: Option<i64>,
+    /// 上次落库时的内容指纹（没变就不重复写）
+    pub persisted_signature: (usize, usize, usize),
+    pub started_at: Instant,
+    pub started_at_iso: String,
+    pub last_update: Instant,
+    pub last_update_at: String,
+}
+
+impl PostTurnActivity {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            text: String::new(),
+            thinking: String::new(),
+            blocks: Vec::new(),
+            tools: Vec::new(),
+            message_id: None,
+            persisted_signature: (0, 0, 0),
+            started_at: now,
+            started_at_iso: crate::store::utc_now(),
+            last_update: now,
+            last_update_at: crate::store::utc_now(),
+        }
+    }
+
+    /// 与 Turn::record_block 同构：按时间顺序记录 thought / tool（按 toolCallId
+    /// 原地更新）/ text。块形状必须与前端 appendStreamBlock 对得上。
+    fn record(&mut self, update: &Value) {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "agent_thought_chunk" => {
+                let chunk = update
+                    .get("content")
+                    .and_then(|content| content.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if chunk.is_empty() {
+                    return;
+                }
+                self.thinking.push_str(chunk);
+                if let Some(last) = self.blocks.last_mut() {
+                    if last.get("type").and_then(Value::as_str) == Some("thought") {
+                        let mut text = last.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                        text.push_str(chunk);
+                        last["text"] = json!(text);
+                        return;
+                    }
+                }
+                self.blocks.push(json!({"type": "thought", "text": chunk}));
+            }
+            "agent_message_chunk" => {
+                let chunk = update
+                    .get("content")
+                    .and_then(|content| content.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if chunk.is_empty() {
+                    return;
+                }
+                self.text.push_str(chunk);
+                if let Some(last) = self.blocks.last_mut() {
+                    if last.get("type").and_then(Value::as_str) == Some("text") {
+                        let mut text = last.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                        text.push_str(chunk);
+                        last["text"] = json!(text);
+                        return;
+                    }
+                }
+                self.blocks.push(json!({"type": "text", "text": chunk}));
+            }
+            "tool_call" | "tool_call_update" => {
+                let call_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = update.get("title").and_then(Value::as_str).map(String::from);
+                let tool_kind = update.get("kind").and_then(Value::as_str).map(String::from);
+                let status = update.get("status").and_then(Value::as_str).map(String::from);
+                // 未收束工具清单：kimi 的 detached 任务不会给终态，
+                // 「Starting background: …」这类标题是唯一能告诉用户「还在跑什么」的线索
+                if !call_id.is_empty() {
+                    if let Some(existing) = self
+                        .tools
+                        .iter_mut()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(call_id.as_str()))
+                    {
+                        if let Some(title) = title.as_ref() {
+                            existing["title"] = json!(title);
+                        }
+                        if let Some(status) = status.as_ref() {
+                            existing["status"] = json!(status);
+                        }
+                    } else {
+                        self.tools.push(json!({
+                            "id": call_id,
+                            "title": title.clone().unwrap_or_default(),
+                            "kind": tool_kind.clone().unwrap_or_default(),
+                            "status": status.clone().unwrap_or_else(|| "pending".to_string()),
+                        }));
+                    }
+                }
+                // 过程块：按 toolCallId 原地更新
+                if let Some(existing) = self.blocks.iter_mut().find(|block| {
+                    block.get("type").and_then(Value::as_str) == Some("tool")
+                        && block.get("toolCallId").and_then(Value::as_str) == Some(call_id.as_str())
+                }) {
+                    if let Some(title) = title {
+                        existing["title"] = json!(title);
+                    }
+                    if let Some(kind) = tool_kind {
+                        existing["kind"] = json!(kind);
+                    }
+                    if let Some(status) = status {
+                        existing["status"] = json!(status);
+                    }
+                } else {
+                    self.blocks.push(json!({
+                        "type": "tool",
+                        "toolCallId": call_id,
+                        "title": title.unwrap_or_default(),
+                        "kind": tool_kind.unwrap_or_default(),
+                        "status": status.unwrap_or_else(|| "pending".to_string()),
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 给界面看的一行摘要（最近一次说的话）
+    fn preview(&self) -> String {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        let mut preview: String = text.chars().take(200).collect();
+        if text.chars().count() > 200 {
+            preview.push('…');
+        }
+        preview
+    }
+}
+
 /// 预建待复用会话（权限自动取消泵随预建任务存续；bind 复用后登记进注册表）
 pub struct PendingSession {
     pub client: AcpClient,
@@ -494,8 +665,10 @@ pub struct ChatManager {
     approval_notify: Mutex<Option<NotifyHook>>,
     /// 内容流停滞巡检状态：thread → (上次 content_tick, 上次变化时刻, 已告警档位)
     stall_state: Mutex<HashMap<String, (u64, Instant, u8)>>,
-    /// 无活动回合时被丢弃的 session/update 计数（排障留痕，此前是裸 return 静默丢）
-    dropped_updates: Mutex<HashMap<String, u64>>,
+    /// 回合外活动：agent 在 ACP prompt 返回之后仍在继续工作的那段时间
+    post_turn: Mutex<HashMap<String, PostTurnActivity>>,
+    /// 回合外收到的 session/update 计数（排障留痕：这些更新此前整段被丢弃）
+    post_turn_updates: Mutex<HashMap<String, u64>>,
 }
 
 impl ChatManager {
@@ -538,7 +711,8 @@ impl ChatManager {
             approval_timeout: Mutex::new(Duration::from_secs_f64(APPROVAL_TIMEOUT_SECONDS)),
             approval_notify: Mutex::new(None),
             stall_state: Mutex::new(HashMap::new()),
-            dropped_updates: Mutex::new(HashMap::new()),
+            post_turn: Mutex::new(HashMap::new()),
+            post_turn_updates: Mutex::new(HashMap::new()),
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
         manager.load_config_cache();
@@ -586,6 +760,8 @@ impl ChatManager {
     /// 的线程比较 content_tick。60s 无内容更新 → desktop.log 告警；120s → 对话流内
     /// 系统提示。控制活动（审批/心跳）不计入——那是这次断流不可见的根因。
     fn sweep_stream_stalls(&self) {
+        // 回合外活动的落库与收束（每 15s 一次）
+        self.flush_post_turn_activities();
         let clients = self.acp_clients.lock().unwrap().clone();
         let mut state = self.stall_state.lock().unwrap();
         let mut live_threads: HashSet<String> = HashSet::new();
@@ -908,6 +1084,9 @@ impl ChatManager {
                 return Err(ChatError("too many running chats".to_string()));
             }
         }
+        // 新回合接管同一 ACP 会话：回合外活动（agent 在上一回合结束后仍在
+        // 继续的工作）就此收束——内容先落库，不能因为用户又发了一条就抹掉痕迹
+        self.close_post_turn_activity(thread_id);
         self.starting_threads
             .lock()
             .unwrap()
@@ -1265,6 +1444,7 @@ impl ChatManager {
         }
         // 唤醒旧线程挂起审批并关闭旧 ACP 会话
         self.cancel_thread_approvals(Some(thread_id));
+        self.drop_post_turn_activity(thread_id);
         let old_client = self.acp_clients.lock().unwrap().remove(thread_id);
         self.needs_history_recovery.lock().unwrap().remove(thread_id);
         if let Some((client, _)) = old_client {
@@ -1798,16 +1978,13 @@ impl ChatManager {
         eprintln!("[dbg update] thread={} kind={:?}", thread_id, update.get("sessionUpdate"));
         self.touch_acp(thread_id);
         let Some(turn) = self.active_turn_for(thread_id) else {
-            // 无活动回合时更新无处附着。此前是裸 return 静默丢内容——2026-12-08
-            // 断流排查时无从区分「agent 没发」还是「我们没接」，这里至少计数留痕
-            let mut drops = self.dropped_updates.lock().unwrap();
-            let count = drops.entry(thread_id.to_string()).or_insert(0);
-            *count += 1;
-            if *count == 1 || *count % 200 == 0 {
-                crate::logging::warn(&format!(
-                    "chat update dropped (no active turn): thread={thread_id} total={count}"
-                ));
-            }
+            // 无活动回合 ≠ agent 没在干活。2026-12-23 现场（kimi）：长跑命令被放进
+            // detached 后台任务，ACP 的 session/prompt 已经回了 end_turn，agent 之后
+            // 仍会继续发 session/update（后续回合由后台任务完成通知驱动）。这些更新
+            // 此前整段被丢弃（现场 2600+ 条），界面却显示「完成于 07:07」——用户完全
+            // 不知道 agent 还在干活，很可能直接关掉软件。这里接住：留痕、落库，
+            // 并对外暴露「该线程仍在活动」。
+            self.record_post_turn_update(thread_id, update);
             return;
         };
         let kind = update.get("sessionUpdate").and_then(Value::as_str);
@@ -1858,6 +2035,185 @@ impl ChatManager {
             }
             _ => {}
         }
+    }
+
+    /// 接住回合外到达的 session/update（agent 在 prompt 返回后仍在继续工作）。
+    ///
+    /// 这些更新此前被整段丢弃，界面还显示「完成」——用户无从判断 agent 是否还在跑
+    /// （2026-12-23 现场：用户差点直接关掉软件）。这里只留痕，内容另行落库。
+    fn record_post_turn_update(&self, thread_id: &str, update: &Value) {
+        {
+            let mut activities = self.post_turn.lock().unwrap();
+            let activity = activities
+                .entry(thread_id.to_string())
+                .or_insert_with(|| {
+                    crate::logging::info(&format!(
+                        "chat post-turn activity started: thread={thread_id} (agent 在回合外继续工作)"
+                    ));
+                    PostTurnActivity::new()
+                });
+            activity.last_update = Instant::now();
+            activity.last_update_at = crate::store::utc_now();
+            activity.record(update);
+        }
+        // 计数留痕：不再静默丢弃，但数量仍要可查（排障口径）
+        let mut counts = self.post_turn_updates.lock().unwrap();
+        let count = counts.entry(thread_id.to_string()).or_insert(0);
+        *count += 1;
+        if *count == 1 || *count % 200 == 0 {
+            crate::logging::warn(&format!(
+                "chat post-turn update captured: thread={thread_id} total={count}"
+            ));
+        }
+    }
+
+    /// 回合外活动的落库与收束（15s 巡检时调用）。
+    ///
+    /// 落库：回合外的内容写进**独立的 assistant 行**——原回合的「完成于/耗时」是
+    /// 既成事实，混到同一行会让时间戳说谎。
+    /// 收束：静默超过 POST_TURN_IDLE_SECONDS 即视为 agent 停下，终写该行。
+    fn flush_post_turn_activities(&self) {
+        let now = Instant::now();
+        let idle_limit = Duration::from_secs(POST_TURN_IDLE_SECONDS);
+        // 先在锁内收集快照，再在锁外落库（不持锁做 IO）
+        let mut dirty: Vec<(String, PostTurnActivity)> = Vec::new();
+        let mut settled: Vec<(String, PostTurnActivity)> = Vec::new();
+        {
+            let mut activities = self.post_turn.lock().unwrap();
+            let idle: Vec<String> = activities
+                .iter()
+                .filter(|(_, activity)| now.duration_since(activity.last_update) >= idle_limit)
+                .map(|(thread_id, _)| thread_id.clone())
+                .collect();
+            for thread_id in idle {
+                if let Some(activity) = activities.remove(&thread_id) {
+                    settled.push((thread_id, activity));
+                }
+            }
+            for (thread_id, activity) in activities.iter_mut() {
+                let signature = (activity.text.len(), activity.thinking.len(), activity.blocks.len());
+                if activity.message_id.is_some() && activity.persisted_signature == signature {
+                    continue; // 内容没变，别做无谓的写
+                }
+                activity.persisted_signature = signature;
+                dirty.push((thread_id.clone(), activity.clone()));
+            }
+        }
+        for (thread_id, activity) in dirty {
+            self.persist_post_turn(&thread_id, &activity, false);
+        }
+        for (thread_id, activity) in settled {
+            self.persist_post_turn(&thread_id, &activity, true);
+            crate::logging::info(&format!(
+                "chat post-turn activity settled: thread={thread_id} (静默超过 {POST_TURN_IDLE_SECONDS}s)"
+            ));
+        }
+    }
+
+    /// 落库一条回合外活动（settled=true 时终写：修正 created_at + 落耗时）
+    fn persist_post_turn(&self, thread_id: &str, activity: &PostTurnActivity, settled: bool) {
+        let blocks = json!(activity.blocks);
+        let duration_ms = activity
+            .last_update
+            .duration_since(activity.started_at)
+            .as_millis() as i64;
+        let message_id = match activity.message_id {
+            Some(message_id) => message_id,
+            None => {
+                match self.store.append_chat_message(
+                    thread_id,
+                    "assistant",
+                    &activity.text,
+                    &activity.started_at_iso,
+                    None,
+                    &activity.thinking,
+                    Some(&blocks),
+                ) {
+                    Ok(message_id) => message_id,
+                    Err(error) => {
+                        crate::logging::warn(&format!(
+                            "chat post-turn persist failed: thread={thread_id} err={error}"
+                        ));
+                        return;
+                    }
+                }
+            }
+        };
+        if settled {
+            let _ = self.store.finalize_chat_message(
+                message_id,
+                &activity.text,
+                &activity.thinking,
+                Some(&blocks),
+                &activity.last_update_at,
+                duration_ms,
+            );
+        } else {
+            let _ = self.store.update_chat_message_content(
+                message_id,
+                &activity.text,
+                &activity.thinking,
+                Some(&blocks),
+            );
+            let mut activities = self.post_turn.lock().unwrap();
+            if let Some(entry) = activities.get_mut(thread_id) {
+                entry.message_id = Some(message_id);
+            }
+        }
+    }
+
+    /// 线程被删：回合外活动一并清掉（内容随消息一起被物理删除）
+    fn drop_post_turn_activity(&self, thread_id: &str) {
+        self.post_turn.lock().unwrap().remove(thread_id);
+    }
+
+    /// 新回合接管同一 ACP 会话（或线程被删）：回合外活动就此收束。
+    /// 内容先落库终写再移除——不能因为「用户又发了一条」就把 agent 的工作痕迹抹掉。
+    fn close_post_turn_activity(&self, thread_id: &str) {
+        let activity = {
+            let mut activities = self.post_turn.lock().unwrap();
+            activities.remove(thread_id)
+        };
+        if let Some(activity) = activity {
+            self.persist_post_turn(thread_id, &activity, true);
+        }
+    }
+
+    /// 回合外活动对外快照（前端「后台仍在运行」提示的数据源）
+    pub fn post_turn_summaries(&self) -> Vec<Value> {
+        let activities = self.post_turn.lock().unwrap();
+        let mut summaries: Vec<Value> = activities
+            .iter()
+            .map(|(thread_id, activity)| {
+                json!({
+                    "id": thread_id,
+                    "active": true,
+                    "updated_at": activity.last_update_at,
+                    "tools": activity.tools,
+                    "preview": activity.preview(),
+                })
+            })
+            .collect();
+        summaries.sort_by(|a, b| {
+            a["updated_at"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["updated_at"].as_str().unwrap_or(""))
+        });
+        summaries
+    }
+
+    /// 单个线程的回合外活动快照
+    pub fn post_turn_status(&self, thread_id: &str) -> Option<Value> {
+        let activities = self.post_turn.lock().unwrap();
+        let activity = activities.get(thread_id)?;
+        Some(json!({
+            "id": thread_id,
+            "active": true,
+            "updated_at": activity.last_update_at,
+            "tools": activity.tools,
+            "preview": activity.preview(),
+        }))
     }
 
     /// ACP 权限请求：登记待审批项并阻塞等待 UI 决策（300s 超时按取消）
@@ -4319,6 +4675,95 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             .last()
             .expect("second turn assistant message");
         assert!(second.text.contains("HIST=no"), "已建立上下文的客户端不应重复注入：{}", second.text);
+    }
+
+    /// 覆写 fake agent：ACP 的 session/prompt 已经回了 end_turn，但 agent 之后仍继续
+    /// 发 session/update——复刻 kimi 的 detached 后台任务（后台任务完成会驱动新的
+    /// 内部回合）。2026-12-23 现场：这些更新被整段丢弃，界面却显示「完成」。
+    fn overwrite_fake_agent_background(home: &Path) {
+        let script = home.join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, threading, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+def loop():
+    for line in sys.stdin:
+        line=line.strip()
+        if not line: continue
+        msg=json.loads(line); rid=msg.get("id"); m=msg.get("method")
+        if m=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+        elif m=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"fake-acp-bg-001"}})
+        elif m=="session/prompt":
+            send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"前台回复：第一阶段已完成"}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+            # 回合结束后 agent 仍在继续（detached 后台任务）：延迟一小会儿再发，
+            # 模拟真实时序（后台任务完成后才驱动新回合）
+            time.sleep(1.5)
+            send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-1","title":"Starting background: sleep 300","kind":"execute","status":"in_progress"}}})
+            send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"后台仍在推进第二阶段"}}}})
+        elif m=="ping": send({"jsonrpc":"2.0","id":rid,"result":{}})
+t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// 回归 2026-12-23：agent 在 ACP prompt 返回（end_turn）之后仍在继续工作。
+    ///
+    /// kimi 把长跑命令放进 detached 后台任务：后台任务完成会驱动新的内部回合，
+    /// 继续往同一会话发 session/update。这些更新此前被整段丢弃（现场 2600+ 条），
+    /// 界面却显示「完成于 07:07」——用户根本不知道 agent 还在干活，很可能直接
+    /// 关掉软件。必须接住、落库，并对外暴露「该线程仍在活动」。
+    #[tokio::test]
+    async fn post_turn_updates_are_captured_not_dropped() {
+        let _guard = E2E_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        overwrite_fake_agent_background(home.path());
+
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager.start_turn(&thread.id, "后台任务测试", &[]).unwrap();
+        wait_turn(&manager, &task_id, 30).await;
+
+        // 等假 agent 在回合结束后发出的那几条更新
+        for _ in 0..50 {
+            if manager.post_turn_status(&thread.id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let status = manager
+            .post_turn_status(&thread.id)
+            .expect("回合外的更新必须被接住（此前是整段丢弃）");
+        assert_eq!(status["active"], true);
+        let preview = status["preview"].as_str().unwrap_or("");
+        assert!(
+            preview.contains("后台仍在推进第二阶段"),
+            "回合外内容应被留下，实际: {preview}"
+        );
+        let tools = status["tools"].as_array().expect("tools");
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["title"].as_str().unwrap_or("").contains("Starting background")),
+            "未收束的后台工具应被记下，实际: {tools:?}"
+        );
+
+        // 落库：回合外内容写进独立的一条助手行（原回合那行不受污染）
+        manager.flush_post_turn_activities();
+        let messages = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let assistant: Vec<_> = messages.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(assistant.len(), 2, "回合外内容应另起一条助手行");
+        assert!(assistant[0].text.contains("前台回复"));
+        assert!(assistant[1].text.contains("后台仍在推进第二阶段"));
     }
 
     /// 回归 2026-12-23：进程重启前遗留的 pending 审批行——内存等待者已随进程消失，

@@ -949,6 +949,29 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .chat-step-title { overflow: hidden; flex: 1; text-overflow: ellipsis; white-space: nowrap; }
 /* 审批卡放输入框上方（composer 内）：页面顶部看不见，用户错过审批导致回合被超时杀 */
 .chat-approvals { display: grid; gap: 8px; width: 100%; margin: 0; padding: 0; }
+/* 回合外活动横幅：agent 在本回合结束后仍在继续工作。
+   2026-12-23 现场：界面显示「完成于 07:07」而 agent 还在后台干活，
+   用户没仔细看就关掉了软件——这里必须显眼。 */
+.chat-background {
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--ok);
+  border-left: 4px solid var(--ok);
+  border-radius: 4px;
+  background: var(--card);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.chat-background[hidden] { display: none; }
+.chat-background-line { display: flex; align-items: center; gap: 7px; color: var(--ok-text); font-weight: 650; }
+.chat-background-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--ok); animation: chat-running-pulse 1.4s ease-in-out infinite; }
+.chat-background-preview { margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }
+.chat-background-tools { margin-top: 3px; color: var(--muted); font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
+.chat-background-meta { display: flex; align-items: center; gap: 10px; margin-top: 7px; color: var(--muted); }
+.chat-background-refresh { min-height: 26px; padding: 3px 10px; font-size: 11px; }
+@keyframes chat-running-pulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
 .chat-approvals:empty { display: none; }
 .chat-approval {
   max-width: 100%;
@@ -976,6 +999,18 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   overflow-wrap: anywhere;
 }
 .chat-approval-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+/* 侧栏「后台运行中」标记（agent 在回合结束后仍在继续工作） */
+.thread-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  color: var(--ok-text);
+  font-size: 11px;
+  font-weight: 650;
+}
+.thread-running[hidden] { display: none; }
+.thread-running::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); animation: chat-running-pulse 1.4s ease-in-out infinite; }
 .chat-approval-button { min-height: 34px; padding: 6px 14px; font-size: 12px; }
 /* 系统提示行（审批超时自动拒绝 / 流式停滞提示）：轻量不抢视线 */
 .chat-system-note {

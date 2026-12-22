@@ -71,6 +71,9 @@ TASK_RETENTION_MAX = 64
 ACP_IDLE_SECONDS = 600.0
 ACP_REAP_INTERVAL = 60.0
 APPROVAL_TIMEOUT_SECONDS = 300.0
+# 回合外活动的静默判定窗口（秒）：最后一次收到回合外更新后静默多久算「agent 停了」。
+# 不能取小值：2026-12-23 现场 kimi 的 detached 后台任务最长静默近 5 分钟。
+POST_TURN_IDLE_SECONDS = 600.0
 
 
 class ChatError(Exception):
@@ -284,6 +287,11 @@ class ChatManager:
         # 起始页选中 agent 即预建的 ACP 会话（cwd=home）：发送时若线程
         # 工作目录一致则直接复用，避免"发消息后才出现配置/才建会话"。
         self._pending_sessions: dict[str, tuple[AcpClient, float]] = {}
+        # 回合外活动：agent 在 ACP prompt 返回之后仍在继续工作的线程。
+        # 2026-12-23 现场（kimi detached 后台任务）：这些更新此前被整段丢弃，
+        # 界面却显示「完成」——用户不知道 agent 还在干活，很可能直接关掉软件。
+        self._post_turn: dict[str, dict] = {}
+        self._post_turn_updates: dict[str, int] = {}
         self._prefetching: set[str] = set()
         self._acp_lock = threading.Lock()
         self._lock = threading.Lock()
@@ -968,6 +976,10 @@ class ChatManager:
                 raise ChatError("too many running chats")
             self._starting_threads.add(thread_id)
 
+        # 新回合接管同一 ACP 会话：回合外活动（agent 在上一回合结束后仍在
+        # 继续的工作）就此收束——内容先落库，不能因为用户又发了一条就抹掉痕迹
+        self._close_post_turn_activity(thread_id)
+
         try:
             # 区分「用户本轮附件」与「系统上下文种子附件」：
             # - chat_messages 只保存用户本轮自己的附件，彻底避免旧附件滚雪球；
@@ -1307,6 +1319,7 @@ class ChatManager:
         while True:
             time.sleep(ACP_REAP_INTERVAL)
             self._reap_idle_clients()
+            self._flush_post_turn_activities()
 
     def close_all(self) -> None:
         self._cancel_thread_approvals(None)
@@ -1320,6 +1333,198 @@ class ChatManager:
 
     # ---- ACP 更新 / 审批 ----
 
+    # ---- 回合外活动（agent 在本回合结束后仍在继续工作）----
+
+    def _record_post_turn_update(self, thread_id: str, update: dict) -> None:
+        """接住回合外到达的 session/update（agent 在 prompt 返回后仍在继续）。"""
+        with self._lock:
+            activity = self._post_turn.get(thread_id)
+            if activity is None:
+                activity = {
+                    "text": "",
+                    "thinking": "",
+                    "blocks": [],
+                    "tools": [],
+                    "message_id": None,
+                    "persisted_signature": (0, 0, 0),
+                    "started_at": time.monotonic(),
+                    "started_at_iso": utc_now(),
+                    "last_update": time.monotonic(),
+                    "last_update_at": utc_now(),
+                }
+                self._post_turn[thread_id] = activity
+            activity["last_update"] = time.monotonic()
+            activity["last_update_at"] = utc_now()
+            self._record_post_turn_block(activity, update)
+            self._post_turn_updates[thread_id] = self._post_turn_updates.get(thread_id, 0) + 1
+            total = self._post_turn_updates[thread_id]
+        if total == 1 or total % 200 == 0:
+            print(f"[post-turn] thread={thread_id} captured {total} updates (agent 仍在回合外继续)")
+
+    @staticmethod
+    def _record_post_turn_block(activity: dict, update: dict) -> None:
+        """与回合的 _record_block 同构：thought / tool（按 toolCallId 原地更新）/ text。"""
+        kind = update.get("sessionUpdate")
+        blocks: list[dict] = activity["blocks"]
+        if kind in ("agent_message_chunk", "agent_thought_chunk"):
+            text = str((update.get("content") or {}).get("text") or "")
+            if not text:
+                return
+            key = "text" if kind == "agent_message_chunk" else "thinking"
+            activity[key] += text
+            block_type = "text" if kind == "agent_message_chunk" else "thought"
+            if blocks and blocks[-1].get("type") == block_type:
+                blocks[-1]["text"] += text
+            else:
+                blocks.append({"type": block_type, "text": text})
+            return
+        if kind in ("tool_call", "tool_call_update"):
+            call_id = str(update.get("toolCallId") or "")
+            title = update.get("title")
+            tool_kind = update.get("kind")
+            status = update.get("status")
+            tools: list[dict] = activity["tools"]
+            if call_id:
+                existing = next((item for item in tools if item.get("id") == call_id), None)
+                if existing is None:
+                    existing = {"id": call_id, "title": "", "kind": "", "status": "pending"}
+                    tools.append(existing)
+                if title:
+                    existing["title"] = str(title)
+                if status:
+                    existing["status"] = str(status)
+            existing_block = next(
+                (blk for blk in blocks
+                 if blk.get("type") == "tool" and blk.get("toolCallId") == call_id),
+                None,
+            )
+            if existing_block is None:
+                blocks.append({
+                    "type": "tool",
+                    "toolCallId": call_id,
+                    "title": str(title or ""),
+                    "kind": str(tool_kind or ""),
+                    "status": str(status or "pending"),
+                })
+            else:
+                if title:
+                    existing_block["title"] = str(title)
+                if tool_kind:
+                    existing_block["kind"] = str(tool_kind)
+                if status:
+                    existing_block["status"] = str(status)
+
+    def _flush_post_turn_activities(self) -> None:
+        """回合外活动的落库与收束。
+
+        落库：写进**独立的 assistant 行**——原回合的「完成于/耗时」是既成事实，
+        混到同一行会让时间戳说谎。
+        收束：静默超过 POST_TURN_IDLE_SECONDS 即视为 agent 停下，终写该行。
+        """
+        now = time.monotonic()
+        dirty: list[tuple[str, dict]] = []
+        settled: list[tuple[str, dict]] = []
+        with self._lock:
+            for thread_id in list(self._post_turn):
+                activity = self._post_turn[thread_id]
+                if now - activity["last_update"] >= POST_TURN_IDLE_SECONDS:
+                    settled.append((thread_id, self._post_turn.pop(thread_id)))
+                    continue
+                signature = (len(activity["text"]), len(activity["thinking"]), len(activity["blocks"]))
+                if activity["message_id"] is not None and activity["persisted_signature"] == signature:
+                    continue
+                activity["persisted_signature"] = signature
+                dirty.append((thread_id, dict(activity)))
+        for thread_id, activity in dirty:
+            self._persist_post_turn(thread_id, activity, False)
+        for thread_id, activity in settled:
+            self._persist_post_turn(thread_id, activity, True)
+
+    def _persist_post_turn(self, thread_id: str, activity: dict, settled: bool) -> None:
+        blocks = activity["blocks"]
+        message_id = activity.get("message_id")
+        if message_id is None:
+            try:
+                message_id = self.store.append_chat_message(
+                    thread_id,
+                    "assistant",
+                    activity["text"],
+                    activity["started_at_iso"],
+                    None,
+                    activity["thinking"],
+                    blocks,
+                )
+            except Exception:
+                return
+        if settled:
+            duration_ms = int((activity["last_update"] - activity["started_at"]) * 1000)
+            try:
+                self.store.finalize_chat_message(
+                    message_id,
+                    activity["text"],
+                    activity["thinking"],
+                    blocks,
+                    activity["last_update_at"],
+                    duration_ms,
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                self.store.update_chat_message_content(
+                    message_id, activity["text"], activity["thinking"], blocks
+                )
+            except Exception:
+                pass
+            with self._lock:
+                entry = self._post_turn.get(thread_id)
+                if entry is not None:
+                    entry["message_id"] = message_id
+
+    def _close_post_turn_activity(self, thread_id: str) -> None:
+        """新回合接管同一 ACP 会话：回合外活动收束（内容先落库再移除）。"""
+        with self._lock:
+            activity = self._post_turn.pop(thread_id, None)
+        if activity is not None:
+            self._persist_post_turn(thread_id, activity, True)
+
+    def post_turn_summaries(self) -> list[dict]:
+        """回合外活动对外快照（前端「后台仍在运行」提示的数据源）。"""
+        with self._lock:
+            items = [
+                {
+                    "id": thread_id,
+                    "active": True,
+                    "updated_at": activity["last_update_at"],
+                    "tools": list(activity["tools"]),
+                    "preview": self._post_turn_preview(activity),
+                }
+                for thread_id, activity in self._post_turn.items()
+            ]
+        items.sort(key=lambda item: item["updated_at"])
+        return items
+
+    def post_turn_status(self, thread_id: str) -> dict | None:
+        with self._lock:
+            activity = self._post_turn.get(thread_id)
+            if activity is None:
+                return None
+            return {
+                "id": thread_id,
+                "active": True,
+                "updated_at": activity["last_update_at"],
+                "tools": list(activity["tools"]),
+                "preview": self._post_turn_preview(activity),
+            }
+
+    @staticmethod
+    def _post_turn_preview(activity: dict) -> str:
+        text = activity["text"].strip()
+        if not text:
+            return ""
+        preview = text[:200]
+        return preview + "…" if len(text) > 200 else preview
+
     def _active_turn_for(self, thread_id: str) -> _TurnBase | None:
         with self._lock:
             for turn in self._turns.values():
@@ -1331,6 +1536,10 @@ class ChatManager:
         self._touch_acp(thread_id)
         turn = self._active_turn_for(thread_id)
         if turn is None:
+            # 无活动回合 ≠ agent 没在干活：2026-12-23 现场 kimi 的 detached 后台
+            # 任务会在 prompt 返回后继续发 session/update。这些更新此前被整段
+            # 丢弃——现在接住、留痕、落库，并对外暴露「该线程仍在活动」。
+            self._record_post_turn_update(thread_id, update)
             return
         kind = update.get("sessionUpdate")
         if kind == "agent_message_chunk":

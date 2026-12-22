@@ -1687,6 +1687,7 @@ function switchView(view) {
     tab.setAttribute("aria-selected", String(active));
   }
   if (view === "chat") {
+    startActivityPolling();
     refreshChat()
       .then(() => {
         if (!chatState.activeThreadId) {
@@ -1716,6 +1717,9 @@ const chatState = {
   // 后端每线程独立 ACP 会话，多线程并发跑是常态；UI 按线程路由渲染。
   streams: {},
   approvalTimers: {},
+  // 回合外活动：agent 在本回合结束后仍在继续工作的线程（后端为准，见 /api/chat/activity）
+  activity: {},
+  activityTimer: null,
   thoughtNode: null,
   stepsNode: null,
 };
@@ -1845,9 +1849,14 @@ function renderThreadList() {
       item.title = t("chat.approvals_pending_badge", { n: pending });
       item.setAttribute("aria-label", metaText);
     }
+    // 「后台运行中」标记：agent 在本回合结束后仍在继续工作（2026-12-23 现场：
+    // 界面显示「完成」而 agent 还在后台干活，用户差点直接关掉软件）
+    const running = element("span", "thread-running", t("chat.background_badge"));
+    running.hidden = true;
     body.append(
       titleEl,
       pathLine,
+      running,
       element("span", "thread-meta" + (pending > 0 ? " has-approval" : ""), metaText),
     );
     item.append(makeToolMark(thread.source), body);
@@ -1861,6 +1870,98 @@ function renderThreadList() {
     attachThreadContextMenu(item, thread, titleEl);
     list.append(item);
   }
+  applyActivityBadges();
+}
+
+// ---- 回合外活动（agent 在本回合结束后仍在继续工作）----
+//
+// 2026-12-23 现场：kimi 把长跑命令放进 detached 后台任务，ACP 的 session/prompt
+// 已经回了 end_turn，agent 之后仍继续发 session/update。我们此前把这些更新整段
+// 丢弃，界面却显示「完成于 07:07」——用户不知道 agent 还在干活，很可能直接关掉
+// 软件。现在后端把这类线程标出来，界面两处提示：侧栏条目 + 输入框上方横幅。
+
+async function loadChatActivity() {
+  let result = { threads: [] };
+  try {
+    result = await api("/api/chat/activity");
+  } catch (error) {
+    return;
+  }
+  const map = {};
+  for (const item of result.threads || []) {
+    if (item && item.id) map[item.id] = item;
+  }
+  chatState.activity = map;
+  applyActivityBadges();
+  renderBackgroundNotice();
+}
+
+// 侧栏条目上的「后台运行中」标记（增量改 DOM，不重建列表——重建会打断行内改名）
+function applyActivityBadges() {
+  for (const item of document.querySelectorAll(".thread-item[data-thread-id]")) {
+    const marker = item.querySelector(".thread-running");
+    if (!marker) continue;
+    const activity = chatState.activity[item.dataset.threadId];
+    if (!activity || !activity.active) {
+      marker.hidden = true;
+      continue;
+    }
+    marker.hidden = false;
+    marker.title = activity.preview || t("chat.background_badge");
+  }
+}
+
+// 输入框上方的横幅：当前查看的线程仍在后台跑时出现
+function renderBackgroundNotice() {
+  const box = document.getElementById("chat-background");
+  if (!box) return;
+  const activity = chatState.activity[chatState.activeThreadId];
+  if (!activity || !activity.active) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.replaceChildren();
+  const head = element("div", "chat-background-line");
+  head.append(
+    element("span", "chat-background-dot"),
+    element("span", "chat-background-title", t("chat.background_title")),
+  );
+  box.append(head);
+  if (activity.preview) {
+    box.append(element("div", "chat-background-preview", activity.preview));
+  }
+  const tools = (activity.tools || [])
+    .map((tool) => tool && tool.title)
+    .filter(Boolean);
+  if (tools.length) {
+    box.append(
+      element("div", "chat-background-tools", t("chat.background_tools", { tools: tools.join(" · ") })),
+    );
+  }
+  const meta = element("div", "chat-background-meta");
+  meta.append(
+    element("span", "", t("chat.background_updated", { time: formatTime(activity.updated_at) })),
+  );
+  const refresh = element("button", "button chat-background-refresh", t("chat.background_refresh"));
+  refresh.type = "button";
+  refresh.addEventListener("click", () => {
+    if (chatState.activeThreadId) selectThread(chatState.activeThreadId).catch(() => {});
+  });
+  meta.append(refresh);
+  box.append(meta);
+  box.hidden = false;
+}
+
+function startActivityPolling() {
+  if (chatState.activityTimer) return;
+  loadChatActivity().catch(() => {});
+  chatState.activityTimer = setInterval(() => {
+    if (document.hidden) return;
+    const view = document.getElementById("view-chat");
+    if (view && view.hidden) return;
+    loadChatActivity().catch(() => {});
+  }, 4000);
 }
 
 // 线程条目右键菜单：重命名 / 归档 / 导出 / 删除。仅 thread_actions 能力开启时启用
@@ -1969,6 +2070,7 @@ function renameThreadInline(item, thread, titleEl) {
 
 async function selectThread(threadId) {
   chatState.activeThreadId = threadId;
+  renderBackgroundNotice();
   let result;
   try {
     result = await api(`/api/chat/thread?id=${encodeURIComponent(threadId)}`);
