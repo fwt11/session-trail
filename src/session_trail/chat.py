@@ -250,6 +250,13 @@ class ChatManager:
             else Path.home() / ".session-trail" / "config-cache.json"
         )
         self._load_config_cache()
+        # 进程重启后残留的 pending 审批行：内存等待者已随进程消失，既不会被决策
+        # 也不会被超时收束——前端每 2s 轮询把卡片反复加回来（2026-12-23 现场）。
+        # 启动即收束为 orphaned，侧栏徽标同步消失。
+        try:
+            self.store.abandon_pending_approvals()
+        except Exception:
+            pass
         # 起始页选中 agent 即预建的 ACP 会话（cwd=home）：发送时若线程
         # 工作目录一致则直接复用，避免"发消息后才出现配置/才建会话"。
         self._pending_sessions: dict[str, tuple[AcpClient, float]] = {}
@@ -1041,7 +1048,10 @@ class ChatManager:
         with self._acp_lock:
             entry = self._approvals.get(approval_id)
         if entry is None:
-            return False
+            # 孤儿行（进程重启前的遗留）：内存等待者已不在，库里仍是 pending——
+            # 前端点了会乐观移除卡片，但 2s 后的轮询又把它加回来（点了又弹）。
+            # 这里就地收束，让用户的点击真正生效。
+            return self.store.resolve_pending_approval(approval_id, option_id)
         _tid, decided, decision = entry
         decision["option_id"] = option_id
         decided.set()

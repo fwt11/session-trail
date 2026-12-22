@@ -1350,6 +1350,38 @@ impl Store {
         Ok(())
     }
 
+    /// store.abandon_pending_approvals：把残留的 pending 审批行收束为 orphaned。
+    /// 进程重启后内存等待者已失联，这些行既不会被决策也不会被超时收束——
+    /// 前端每 2s 的轮询会把卡片反复加回来（2026-12-23 现场：点掉又弹）。
+    pub fn abandon_pending_approvals(&self) -> Result<usize, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let updated = connection.execute(
+            "UPDATE chat_approvals SET status='orphaned', decided_at=? WHERE status='pending'",
+            params_from_iter([SqlValue::from(utc_now())]),
+        )?;
+        Ok(updated)
+    }
+
+    /// store.resolve_pending_approval：收束一条仍为 pending 的审批行（孤儿行兜底）。
+    /// 返回是否确实收束了（已决议或不存在的行返回 false）。
+    pub fn resolve_pending_approval(
+        &self,
+        approval_id: &str,
+        option_id: Option<&str>,
+    ) -> Result<bool, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let updated = connection.execute(
+            "UPDATE chat_approvals SET status='decided', option_id=?, decided_at=? \
+             WHERE id=? AND status='pending'",
+            params_from_iter([
+                SqlValue::from(option_id.map(String::from)),
+                SqlValue::from(utc_now()),
+                SqlValue::from(approval_id.to_string()),
+            ]),
+        )?;
+        Ok(updated > 0)
+    }
+
     /// store.resolve_approval
     pub fn resolve_approval(
         &self,

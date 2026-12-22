@@ -542,6 +542,20 @@ impl ChatManager {
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
         manager.load_config_cache();
+        // 进程重启后残留的 pending 审批行：内存等待者已随进程消失，这些行既不会
+        // 被决策也不会被超时收束——前端每 2s 的轮询把卡片反复加回来（点了又弹，
+        // 2026-12-23 现场）。启动即收束为 orphaned，侧栏徽标同步消失。
+        match manager.store.abandon_pending_approvals() {
+            Ok(count) if count > 0 => {
+                crate::logging::info(&format!(
+                    "abandoned {count} orphan pending approvals (left over from a previous run)"
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                crate::logging::warn(&format!("abandon pending approvals failed: {error}"));
+            }
+        }
         manager
     }
 
@@ -1123,7 +1137,14 @@ impl ChatManager {
                 let _ = entry.sender.send(option_id.map(String::from));
                 true
             }
-            None => false,
+            None => {
+                // 孤儿行（进程重启前的遗留）：内存等待者已不在，库里仍是 pending——
+                // 前端点了会乐观移除卡片，但 2s 后的轮询又把它加回来（点了又弹）。
+                // 这里就地收束，让用户的点击真正生效。
+                self.store
+                    .resolve_pending_approval(approval_id, option_id)
+                    .unwrap_or(false)
+            }
         }
     }
 
@@ -4196,5 +4217,51 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             .last()
             .expect("second turn assistant message");
         assert!(second.text.contains("HIST=no"), "已建立上下文的客户端不应重复注入：{}", second.text);
+    }
+
+    /// 回归 2026-12-23：进程重启前遗留的 pending 审批行——内存等待者已随进程消失，
+    /// 行却永远停在 pending。前端每 2s 轮询把卡片加回来、点击只做乐观移除，
+    /// 于是「点了又弹」无限循环。启动必须把这类孤儿行收束掉。
+    #[tokio::test]
+    async fn orphan_pending_approval_does_not_survive_restart() {
+        let _guard = E2E_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+
+        // 只有库里有行、没有内存等待者 = 重启前留下的孤儿行
+        manager
+            .store
+            .create_approval("orphan-approval-1", "thread-1", "Bash", "execute", "[]")
+            .unwrap();
+        assert_eq!(manager.pending_approvals("thread-1").len(), 1);
+
+        // 再起一个 manager（= 进程重启）：启动即收束孤儿行
+        let restarted = make_manager(home.path(), data.path());
+        assert!(
+            restarted.pending_approvals("thread-1").is_empty(),
+            "重启后不应再有 pending 审批行"
+        );
+    }
+
+    /// 孤儿行的决策要就地落库：用户的点击必须真正把卡片清掉，
+    /// 否则轮询会把它原样加回来（前端乐观移除 → 2s 后复活）。
+    #[tokio::test]
+    async fn decide_orphan_approval_clears_pending_row() {
+        let _guard = E2E_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        manager
+            .store
+            .create_approval("orphan-approval-2", "thread-2", "Bash", "execute", "[]")
+            .unwrap();
+
+        // 内存里没有等待者（重启遗留）：决策应就地收束库里的行
+        assert!(manager.decide_approval("orphan-approval-2", Some("reject")));
+        assert!(
+            manager.pending_approvals("thread-2").is_empty(),
+            "点击后不应再被轮询加回"
+        );
     }
 }

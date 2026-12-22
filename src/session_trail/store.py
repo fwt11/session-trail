@@ -687,6 +687,29 @@ class LocalStore:
                 for row in rows
             ]
 
+    def abandon_pending_approvals(self) -> int:
+        """把残留的 pending 审批行收束为 orphaned（进程重启后的孤儿行）。
+
+        进程重启后内存等待者已失联，这些行既不会被决策也不会被超时收束——
+        前端每 2s 的轮询会把卡片反复加回来（2026-12-23 现场：点掉又弹）。
+        """
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "UPDATE chat_approvals SET status='orphaned', decided_at=? WHERE status='pending'",
+                (_utc_now(),),
+            )
+            return cursor.rowcount
+
+    def resolve_pending_approval(self, approval_id: str, option_id: str | None) -> bool:
+        """收束一条仍为 pending 的审批行（孤儿行兜底）；已决议/不存在返回 False。"""
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "UPDATE chat_approvals SET status='decided', option_id=?, decided_at=? "
+                "WHERE id=? AND status='pending'",
+                (option_id, _utc_now(), approval_id),
+            )
+            return cursor.rowcount > 0
+
     def resolve_approval(self, approval_id: str, option_id: str | None, timeout: bool = False) -> None:
         status = "timeout" if timeout else "decided"
         with self._lock, self._connection:
