@@ -1294,9 +1294,19 @@ async function createHandoff() {
     });
     document.getElementById("handoff-dialog").close();
     showToast(t(isView ? "overlay.created" : "handoff.created"));
+    if (result.stats?.warning) showToast(result.stats.warning);
     if (document.getElementById("view-chat").hidden) switchView("chat");
     await loadChatThreads();
+    // 交接/视图接手即开工：后端已把说明作为首轮提示发给目标 agent，这里接上
+    // 直播流（后端未自动开工或旧后端时 result.task_id 为空，跳过即可）
+    if (result.task_id) {
+      chatState.streams[result.thread.id] = { taskId: result.task_id, abort: null, cancelTimer: null, text: "", thinking: "", blocks: [] };
+      syncComposerState();
+    }
     await selectThread(result.thread.id);
+    if (result.task_id) {
+      consumeTaskStream(result.thread.id).catch(() => {});
+    }
   } catch (error) {
     showToast(error.payload?.message ? tb(error.payload.message) : t("handoff.failed"));
   } finally {

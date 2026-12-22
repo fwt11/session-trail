@@ -465,6 +465,7 @@ class LocalServer:
             "stats": created["stats"],
             "brief_path": created["brief_path"],
             "transcript_path": created["transcript_path"],
+            "task_id": created.get("task_id"),
         }
 
     def _chat_overlay(self, payload: Any) -> tuple[int, dict[str, Any]]:
@@ -500,6 +501,7 @@ class LocalServer:
             "thread": _asdict(created["thread"]),
             "stats": created["stats"],
             "overlay_path": created["overlay_path"],
+            "task_id": created.get("task_id"),
         }
 
     def _chat_overlay_refresh(self, payload: Any) -> tuple[int, dict[str, Any]]:

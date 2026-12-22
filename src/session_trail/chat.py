@@ -42,6 +42,28 @@ SYSTEM_SEED_NAMES = frozenset({"handoff.md", "transcript.md", "overlay-context.m
 # 系统交接提示（起始页 handoff / 会话视图 / 换 Agent 三处 builder 生成）的
 # 共同标记：这类提示只落库展示、不单独发模型，start_turn 并入 prompt 时靠它识别。
 HANDOFF_NOTE_MARK = "请先阅读附件"
+
+
+def _pending_system_seeds(messages: list) -> list:
+    """还没投递给 agent 的系统种子消息（交接说明 + 交接附件）。
+
+    判据是「最后一条助手回复之后是否还有种子消息」——agent 开口即视为已知。
+    旧判据用「线程还没有 ACP 会话」：可选中线程时前端要拉一次配置项，那次探测
+    就会建出会话并落库 acp_session_id，首轮的种子并入因此被跳过——2026-12-22
+    22:09 的现场里新 agent 只收到「继续」两个字，交接文件从未送达。
+    """
+    last_reply = 0
+    for message in messages:
+        if message.role == "assistant" and (message.text.strip() or message.blocks):
+            last_reply = message.id
+    return [
+        message
+        for message in messages
+        if message.role == "user"
+        and message.attachments
+        and any(att.get("name") in SYSTEM_SEED_NAMES for att in message.attachments)
+        and message.id > last_reply
+    ]
 # 已结束任务在注册表里保留一段时间：SSE 晚到也能重放（断线重连同理）。
 TASK_RETENTION_SECONDS = 900.0
 TASK_RETENTION_MAX = 64
@@ -417,6 +439,26 @@ class ChatManager:
         self.store.create_thread(thread)
         return thread
 
+    def _auto_start(
+        self,
+        thread_id: str,
+        target_source: str,
+        prompt: str,
+        attachments: list[dict],
+    ) -> tuple[str | None, str | None]:
+        """新线程接手即开工：说明作为首轮提示发给目标 agent（附交接文件路径）。
+
+        返回 (task_id, warning)：未能开工时把说明落库展示，等用户手动发一句。
+        """
+        if self.data_dir and prefer_not_limited([target_source], self.data_dir) is None:
+            self.store.append_chat_message(thread_id, "user", prompt, utc_now(), attachments=attachments)
+            return None, f"{target_source} 正在限流，未自动开工；线程已就绪，可稍后手动发送"
+        try:
+            return self.start_turn(thread_id, prompt, attachments), None
+        except ChatError as error:
+            self.store.append_chat_message(thread_id, "user", prompt, utc_now(), attachments=attachments)
+            return None, f"自动开工失败：{error}；线程已就绪，可手动发送继续"
+
     def create_handoff_thread(
         self,
         source_session: str,
@@ -546,12 +588,19 @@ class ChatManager:
             {"kind": "upload", "name": "handoff.md", "path": str(brief_path), "mime": "text/markdown"},
             {"kind": "upload", "name": "transcript.md", "path": str(transcript_path), "mime": "text/markdown"},
         ]
-        self.store.append_chat_message(thread.id, "user", prompt, utc_now(), attachments=attachments)
+        # 交接即开工：说明作为首轮提示直接发给目标 agent（附交接文件路径）。
+        # 旧实现只落库展示、不发模型——新 agent 得等用户手动补一句话才启动
+        # （2026-12-22 22:09 现场：交接后毫无反应，用户打「继续」才开始）。
+        task_id, warning = self._auto_start(thread.id, target_source, prompt, attachments)
+        stats: dict = {**result.stats, "memory_created": memory_created}
+        if warning:
+            stats["warning"] = warning
         return {
             "thread": thread,
-            "stats": {**result.stats, "memory_created": memory_created},
+            "stats": stats,
             "brief_path": str(brief_path),
             "transcript_path": str(transcript_path),
+            "task_id": task_id,
         }
 
     def create_overlay_thread(
@@ -630,11 +679,16 @@ class ChatManager:
         attachments = [
             {"kind": "upload", "name": "overlay-context.md", "path": str(overlay_path), "mime": "text/markdown"},
         ]
-        self.store.append_chat_message(thread.id, "user", prompt, utc_now(), attachments=attachments)
+        # 同交接：视图接手也直接开工
+        task_id, warning = self._auto_start(thread.id, target_source, prompt, attachments)
+        stats: dict = {**result.stats, "layers_meta": layers}
+        if warning:
+            stats["warning"] = warning
         return {
             "thread": thread,
-            "stats": {**result.stats, "layers_meta": layers},
+            "stats": stats,
             "overlay_path": str(overlay_path),
+            "task_id": task_id,
         }
 
     def refresh_overlay(self, thread_id: str) -> dict:
@@ -891,36 +945,31 @@ class ChatManager:
             #   thread-history.md）并入发给 Agent 的 prompt_attachments。
             prompt_attachments: list[dict] = list(user_attachments)
             handoff_notes: list[str] = []
-            if not thread.acp_session_id and not thread.session_ref:
-                existing = self.store.thread_messages(thread_id)
-                seed_msgs = [
-                    m for m in existing
-                    if m.role == "user" and any(a.get("name") in SYSTEM_SEED_NAMES for a in (m.attachments or []))
-                ]
-                # 交接提示语（“你刚接手本线程…请先阅读附件 thread-history.md…”）
-                # 此前只落库、不随回合发出：agent 实际只收到用户的下一句话
-                # （如“继续”），便以为对话从零开始、也不去找历史附件——用户
-                # 实测复现过换 Agent 后失忆。这里把全部提示语并入本回合 prompt。
-                for seed in seed_msgs:
-                    if HANDOFF_NOTE_MARK in seed.text and seed.text not in handoff_notes:
-                        handoff_notes.append(seed.text)
-                picked_seeds = []
-                if seed_msgs:
-                    picked_seeds.append(seed_msgs[0])
-                    if seed_msgs[-1] is not seed_msgs[0]:
-                        picked_seeds.append(seed_msgs[-1])
-                for seed in picked_seeds:
-                    for att in seed.attachments:
-                        if att.get("name") not in SYSTEM_SEED_NAMES:
-                            continue
-                        if att.get("path") and Path(att["path"]).is_file():
-                            if not any(item["path"] == att["path"] for item in prompt_attachments):
-                                prompt_attachments.append({
-                                    "kind": att.get("kind") or "upload",
-                                    "name": str(att.get("name") or "")[:200],
-                                    "path": att["path"],
-                                    "mime": str(att.get("mime") or ""),
-                                })
+            # 系统种子（交接说明 + 交接文件）只在 agent 还没就它开口时并入
+            # （首启 / 交接首轮 / 视图首轮 / 换 Agent 首轮）；判据见
+            # _pending_system_seeds，不能用「线程有没有 ACP 会话」——选中线程时
+            # 前端拉配置项就会建出会话，首轮并入会被误跳过。
+            existing = self.store.thread_messages(thread_id)
+            seed_msgs = _pending_system_seeds(existing)
+            # 交接提示语（“你刚接手本线程…请先阅读附件 thread-history.md…”）
+            # 此前只落库、不随回合发出：agent 实际只收到用户的下一句话
+            # （如“继续”），便以为对话从零开始、也不去找历史附件——用户
+            # 实测复现过换 Agent 后失忆。这里把全部提示语并入本回合 prompt。
+            for seed in seed_msgs:
+                if HANDOFF_NOTE_MARK in seed.text and seed.text not in handoff_notes:
+                    handoff_notes.append(seed.text)
+            for seed in seed_msgs:
+                for att in seed.attachments:
+                    if att.get("name") not in SYSTEM_SEED_NAMES:
+                        continue
+                    if att.get("path") and Path(att["path"]).is_file():
+                        if not any(item["path"] == att["path"] for item in prompt_attachments):
+                            prompt_attachments.append({
+                                "kind": att.get("kind") or "upload",
+                                "name": str(att.get("name") or "")[:200],
+                                "path": att["path"],
+                                "mime": str(att.get("mime") or ""),
+                            })
             self.store.append_chat_message(
                 thread_id, "user", prompt, utc_now(), attachments=user_attachments or None
             )

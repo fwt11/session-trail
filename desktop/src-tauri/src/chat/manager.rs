@@ -917,74 +917,52 @@ impl ChatManager {
         let thread_id = thread.id.clone();
         // 区分「用户本轮附件」与「系统上下文种子附件」：
         // - chat_messages 只保存用户本轮附件，避免旧附件滚雪球；
-        // - 仅当无已建立会话（首启 / 交接首轮 / 视图首轮 / 换 Agent 首轮）时
-        //   并入系统种子附件（handoff.md / transcript.md / overlay-context.md /
-        //   thread-history.md）。
+        // - 系统种子（交接说明 + 交接文件）只在 agent 还没就它开口时并入
+        //   （首启 / 交接首轮 / 视图首轮 / 换 Agent 首轮），判据见
+        //   pending_system_seeds。判据不能是「线程有没有 ACP 会话」——
+        //   选中线程时前端要拉一次配置项，那次探测就会建出会话并落库
+        //   acp_session_id，首轮的种子并入会被误跳过（2026-12-22 22:09 现场：
+        //   新 agent 只收到「继续」两个字，交接文件从未送达）。
         let mut prompt_attachments = user_attachments.clone();
         let mut handoff_notes: Vec<String> = Vec::new();
-        if thread.acp_session_id.is_none() && thread.session_ref.is_none() {
-            let existing = self
-                .store
-                .thread_messages(thread_id.as_str(), 10_000)
-                .map_err(|error| ChatError(error.to_string()))?;
-            let seed_msgs: Vec<&crate::models::ChatMessage> = existing
-                .iter()
-                .filter(|message| {
-                    message.role == "user"
-                        && !message.attachments.is_empty()
-                        && message.attachments.iter().all(|att| {
-                            att.get("name")
-                                .and_then(Value::as_str)
-                                .map(|name| SYSTEM_SEED_NAMES.contains(&name))
-                                .unwrap_or(false)
-                        })
-                })
-                .collect();
-            // 交接提示语（“你刚接手本线程…请先阅读附件 thread-history.md…”）
-            // 只落库、不随回合发出——agent 实际只收到用户的下一句话便以为
-            // 对话从零开始。这里把全部提示语并入本回合 prompt。
-            for seed in &seed_msgs {
-                if seed.text.contains(HANDOFF_NOTE_MARK)
-                    && !handoff_notes.contains(&seed.text)
+        let existing = self
+            .store
+            .thread_messages(thread_id.as_str(), 10_000)
+            .map_err(|error| ChatError(error.to_string()))?;
+        let pending_seeds = Self::pending_system_seeds(&existing);
+        // 交接提示语（“你刚接手本线程…请先阅读附件 thread-history.md…”）
+        // 只落库、不随回合发出——agent 实际只收到用户的下一句话便以为
+        // 对话从零开始。这里把全部提示语并入本回合 prompt。
+        for seed in &pending_seeds {
+            if seed.text.contains(HANDOFF_NOTE_MARK) && !handoff_notes.contains(&seed.text) {
+                handoff_notes.push(seed.text.clone());
+            }
+        }
+        for seed in &pending_seeds {
+            for att in &seed.attachments {
+                let Some(name) = att.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !SYSTEM_SEED_NAMES.contains(&name) {
+                    continue;
+                }
+                let Some(path) = att.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !Path::new(path).is_file() {
+                    continue;
+                }
+                if !prompt_attachments
+                    .iter()
+                    .any(|item| item.get("path").and_then(Value::as_str) == Some(path))
                 {
-                    handoff_notes.push(seed.text.clone());
-                }
-            }
-            let mut picked_seeds: Vec<&crate::models::ChatMessage> = Vec::new();
-            if let Some(first) = seed_msgs.first() {
-                picked_seeds.push(first);
-                if let Some(last) = seed_msgs.last() {
-                    if !std::ptr::eq(last, first) {
-                        picked_seeds.push(last);
-                    }
-                }
-            }
-            for seed in picked_seeds {
-                for att in &seed.attachments {
-                    let Some(name) = att.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if !SYSTEM_SEED_NAMES.contains(&name) {
-                        continue;
-                    }
-                    let Some(path) = att.get("path").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if !Path::new(path).is_file() {
-                        continue;
-                    }
-                    if !prompt_attachments
-                        .iter()
-                        .any(|item| item.get("path").and_then(Value::as_str) == Some(path))
-                    {
-                        let truncated: String = name.chars().take(200).collect();
-                        prompt_attachments.push(json!({
-                            "kind": att.get("kind").and_then(Value::as_str).unwrap_or("upload"),
-                            "name": truncated,
-                            "path": path,
-                            "mime": att.get("mime").and_then(Value::as_str).unwrap_or(""),
-                        }));
-                    }
+                    let truncated: String = name.chars().take(200).collect();
+                    prompt_attachments.push(json!({
+                        "kind": att.get("kind").and_then(Value::as_str).unwrap_or("upload"),
+                        "name": truncated,
+                        "path": path,
+                        "mime": att.get("mime").and_then(Value::as_str).unwrap_or(""),
+                    }));
                 }
             }
         }
@@ -1432,6 +1410,45 @@ impl ChatManager {
             }
         }
         false
+    }
+
+    /// 系统种子消息：用户消息且附件全是系统注入的上下文文件
+    /// （handoff.md / transcript.md / overlay-context.md / thread-history.md）。
+    fn is_system_seed(message: &crate::models::ChatMessage) -> bool {
+        message.role == "user"
+            && !message.attachments.is_empty()
+            && message.attachments.iter().all(|att| {
+                att.get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| SYSTEM_SEED_NAMES.contains(&name))
+                    .unwrap_or(false)
+            })
+    }
+
+    /// agent 是否已经就该种子开口（正文或过程块非空即算）。
+    fn is_agent_reply(message: &crate::models::ChatMessage) -> bool {
+        message.role == "assistant"
+            && (!message.text.trim().is_empty() || !message.blocks.is_empty())
+    }
+
+    /// 还没投递给 agent 的系统种子消息。
+    ///
+    /// 判据是「最后一条助手回复之后是否还有种子消息」——agent 开口即视为已知。
+    /// 旧判据用「线程还没有 ACP 会话」：可选中线程时前端会拉一次配置项，那次
+    /// 探测就会建出会话并落库 acp_session_id，首轮的种子并入因此被跳过——
+    /// 2026-12-22 22:09 的现场里新 agent 只收到「继续」两个字，交接文件从未送达。
+    fn pending_system_seeds(
+        messages: &[crate::models::ChatMessage],
+    ) -> Vec<&crate::models::ChatMessage> {
+        let last_reply = messages.iter().rposition(|message| Self::is_agent_reply(message));
+        messages
+            .iter()
+            .filter(|message| Self::is_system_seed(message))
+            .filter(|message| match last_reply {
+                Some(index) => message.id > messages[index].id,
+                None => true,
+            })
+            .collect()
     }
 
     /// 把线程已有对话物化为 thread-history.md 附件（换 Agent / 会话失效重建）
@@ -2051,7 +2068,7 @@ impl ChatManager {
         target_source: &str,
         workdir: Option<&str>,
         polish: bool,
-    ) -> Result<(ChatThread, Value, PathBuf, PathBuf), ChatError> {
+    ) -> Result<(ChatThread, Value, PathBuf, PathBuf, Option<String>), ChatError> {
         let backend = self.backend(target_source)?;
         if backend.resolve_executable().is_none() {
             return Err(ChatError(format!("{} not found", backend.executable)));
@@ -2213,16 +2230,44 @@ impl ChatManager {
             {"kind": "upload", "name": "handoff.md", "path": brief_path.to_string_lossy(), "mime": "text/markdown"},
             {"kind": "upload", "name": "transcript.md", "path": transcript_path.to_string_lossy(), "mime": "text/markdown"},
         ]);
-        let _ = self.store.append_chat_message(
-            &thread.id,
-            "user",
-            prompt,
-            &crate::store::utc_now(),
-            Some(&attachments),
-            "",
-            None,
-        );
+        // 交接即开工：把交接说明直接作为首轮提示发给目标 agent（附交接文件路径），
+        // 新 agent 当场接手。旧实现只落库展示、不发模型——新 agent 得等用户
+        // 手动补一句话才启动（2026-12-22 22:09 现场：交接后毫无反应，用户打
+        // 「继续」才开始，而且没读到交接文件）。
+        let attachment_list: Vec<Value> = attachments.as_array().cloned().unwrap_or_default();
+        let mut task_id: Option<String> = None;
+        let mut warning: Option<String> = None;
+        if let Some(data_dir) = self.data_dir.as_ref() {
+            if crate::quota::prefer_not_limited(&[target_source], data_dir).is_none() {
+                warning = Some(format!(
+                    "{target_source} 正在限流，未自动开工；线程已就绪，可稍后手动发送"
+                ));
+            }
+        }
+        if warning.is_none() {
+            match self.start_turn(&thread.id, prompt, &attachment_list) {
+                Ok(id) => task_id = Some(id),
+                Err(error) => {
+                    warning = Some(format!("自动开工失败：{error}；线程已就绪，可手动发送继续"));
+                }
+            }
+        }
+        if task_id.is_none() {
+            // 未自动开工：交接说明仍落库展示（附件一并带上）
+            let _ = self.store.append_chat_message(
+                &thread.id,
+                "user",
+                prompt,
+                &crate::store::utc_now(),
+                Some(&attachments),
+                "",
+                None,
+            );
+        }
         let mut stats = result.stats.as_object().cloned().unwrap_or_default();
+        if let Some(note) = warning {
+            stats.insert("warning".to_string(), json!(note));
+        }
         if polish && session.is_some() {
             stats.insert("polished".to_string(), json!(polished));
             if let Some(note) = polish_note {
@@ -2233,7 +2278,7 @@ impl ChatManager {
             "memory_created".to_string(),
             json!(memory_created),
         );
-        Ok((thread, Value::Object(stats), brief_path, transcript_path))
+        Ok((thread, Value::Object(stats), brief_path, transcript_path, task_id))
     }
 
     pub fn create_overlay_thread(
@@ -2242,7 +2287,7 @@ impl ChatManager {
         workdir: Option<&str>,
         layers: Option<Vec<Value>>,
         title: Option<&str>,
-    ) -> Result<(ChatThread, Value, PathBuf), ChatError> {
+    ) -> Result<(ChatThread, Value, PathBuf, Option<String>), ChatError> {
         self.backend(target_source)?;
         let directory = match workdir {
             Some(dir) => expand_user(dir),
@@ -2334,16 +2379,41 @@ impl ChatManager {
         let attachments = json!([
             {"kind": "upload", "name": "overlay-context.md", "path": overlay_path.to_string_lossy(), "mime": "text/markdown"},
         ]);
-        let _ = self.store.append_chat_message(
-            &thread.id,
-            "user",
-            prompt,
-            &crate::store::utc_now(),
-            Some(&attachments),
-            "",
-            None,
-        );
-        Ok((thread, stats, overlay_path))
+        // 同交接：视图接手也直接开工（说明 + 视图文件路径随首轮提示下发）
+        let attachment_list: Vec<Value> = attachments.as_array().cloned().unwrap_or_default();
+        let mut task_id: Option<String> = None;
+        let mut warning: Option<String> = None;
+        if let Some(data_dir) = self.data_dir.as_ref() {
+            if crate::quota::prefer_not_limited(&[target_source], data_dir).is_none() {
+                warning = Some(format!(
+                    "{target_source} 正在限流，未自动开工；线程已就绪，可稍后手动发送"
+                ));
+            }
+        }
+        if warning.is_none() {
+            match self.start_turn(&thread.id, prompt, &attachment_list) {
+                Ok(id) => task_id = Some(id),
+                Err(error) => {
+                    warning = Some(format!("自动开工失败：{error}；线程已就绪，可手动发送继续"));
+                }
+            }
+        }
+        if task_id.is_none() {
+            let _ = self.store.append_chat_message(
+                &thread.id,
+                "user",
+                prompt,
+                &crate::store::utc_now(),
+                Some(&attachments),
+                "",
+                None,
+            );
+        }
+        let mut stats = stats.as_object().cloned().unwrap_or_default();
+        if let Some(note) = warning {
+            stats.insert("warning".to_string(), json!(note));
+        }
+        Ok((thread, Value::Object(stats), overlay_path, task_id))
     }
 
     pub fn refresh_overlay(&self, thread_id: &str) -> Result<Value, ChatError> {
@@ -3427,7 +3497,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         write_fake_agent(home.path());
 
         let thread = create_kimi_thread(&manager, home.path());
-        let (derived, _stats, brief_path, transcript_path) = manager
+        let (derived, _stats, brief_path, transcript_path, _task_id) = manager
             .create_handoff_thread(
                 &format!("__thread__:{}", thread.id),
                 "kimi-code",
@@ -3441,9 +3511,10 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         assert_eq!(derived.parent_ref.as_deref(), Some(format!("kimi-code:{}", thread.id).as_str()));
 
         let messages = manager.store.thread_messages(&derived.id, 100).unwrap();
-        assert_eq!(messages.len(), 1);
-        assert!(messages[0].text.contains("请先阅读附件 handoff.md"));
-        let attachments = &messages[0].attachments;
+        let user_msgs: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();
+        assert_eq!(user_msgs.len(), 1, "交接说明只应落一条用户消息");
+        assert!(user_msgs[0].text.contains("请先阅读附件 handoff.md"));
+        let attachments = &user_msgs[0].attachments;
         assert_eq!(attachments.len(), 2);
         assert_eq!(attachments[0]["name"], "handoff.md");
         assert_eq!(attachments[1]["name"], "transcript.md");
@@ -3453,6 +3524,198 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         }
         assert!(brief_path.is_file());
         assert!(transcript_path.is_file());
+    }
+
+    /// 交接即开工：新 agent 当场收到交接说明 + 交接文件路径。
+    /// 2026-12-22 22:09 的现场：交接后新 agent 毫无反应，用户手打「继续」才启动，
+    /// 而那句「继续」里既没有交接说明也没有交接文件——agent 只能从零猜任务。
+    #[tokio::test]
+    async fn handoff_auto_start_delivers_brief_to_agent() {
+        let _guard = E2E_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+
+        let thread = create_kimi_thread(&manager, home.path());
+        manager
+            .store
+            .append_chat_message(
+                &thread.id,
+                "user",
+                "先把编译修好",
+                &crate::store::utc_now(),
+                None,
+                "",
+                None,
+            )
+            .unwrap();
+        manager
+            .store
+            .append_chat_message(
+                &thread.id,
+                "assistant",
+                "编译已经修好了",
+                &crate::store::utc_now(),
+                None,
+                "",
+                None,
+            )
+            .unwrap();
+
+        let (derived, stats, brief_path, transcript_path, task_id) = manager
+            .create_handoff_thread(
+                &format!("__thread__:{}", thread.id),
+                "kimi-code",
+                Some(workdir.path().to_string_lossy().as_ref()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(stats.get("warning").is_none(), "不应有警告：{stats}");
+        let task_id = task_id.expect("交接应自动发起首轮");
+        wait_turn(&manager, &task_id, 30).await;
+
+        let messages = manager.store.thread_messages(&derived.id, 100).unwrap();
+        let reply = messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .last()
+            .expect("新 agent 应有回复");
+        // 假 agent 回显收到的 prompt：交接说明与交接文件路径都必须在里面
+        assert!(
+            reply.text.contains("请先阅读附件 handoff.md"),
+            "交接说明未送达新 agent：{}",
+            reply.text
+        );
+        assert!(
+            reply.text.contains("[附件文件]"),
+            "附件路径块未送达新 agent：{}",
+            reply.text
+        );
+        assert!(
+            reply.text.contains(brief_path.to_string_lossy().as_ref()),
+            "handoff.md 路径未送达新 agent：{}",
+            reply.text
+        );
+        assert!(
+            reply.text.contains(transcript_path.to_string_lossy().as_ref()),
+            "transcript.md 路径未送达新 agent：{}",
+            reply.text
+        );
+    }
+
+    /// 覆写 fake agent：回显收到的完整 prompt 文本（说明/附件路径是否送达）
+    fn overwrite_fake_agent_echo_prompt(home: &Path) {
+        let script = home.join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, threading
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+def loop():
+    for line in sys.stdin:
+        line=line.strip()
+        if not line: continue
+        msg=json.loads(line); rid=msg.get("id"); m=msg.get("method")
+        if m=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+        elif m=="session/load": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":msg["params"]["sessionId"]}})
+        elif m=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"fake-acp-echo-prompt"}})
+        elif m=="session/prompt":
+            text="".join(b.get("text","") for b in msg.get("params",{}).get("prompt",[]) if b.get("type")=="text")
+            send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ECHO:"+text}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        elif m=="ping": send({"jsonrpc":"2.0","id":rid,"result":{}})
+t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// 回归 2026-12-22 22:09：换 Agent 后前端会先拉一次配置项，那次探测就会
+    /// 建出会话并落库 acp_session_id。旧的种子判据（「线程还没有 ACP 会话」）
+    /// 因此把接手说明与 thread-history.md 一起跳过——新 agent 收到的是
+    /// 用户随手打的一句话，接手上下文全丢。
+    #[tokio::test]
+    async fn switch_agent_seed_delivered_after_config_probe() {
+        let _guard = E2E_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        overwrite_fake_agent_echo_prompt(home.path());
+        // 换 Agent 的目标 agent 需要可执行文件（minimax-code 有静态 ACP 命令）
+        let mcode = home.path().join("bin").join("mcode");
+        std::fs::write(&mcode, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mcode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let thread = create_kimi_thread(&manager, home.path());
+        manager
+            .store
+            .append_chat_message(
+                &thread.id,
+                "user",
+                "查一下当前进度",
+                &crate::store::utc_now(),
+                None,
+                "",
+                None,
+            )
+            .unwrap();
+        manager
+            .store
+            .append_chat_message(
+                &thread.id,
+                "assistant",
+                "进度：改了三处",
+                &crate::store::utc_now(),
+                None,
+                "",
+                None,
+            )
+            .unwrap();
+
+        // 换 Agent：写入接手说明 + thread-history.md
+        manager.set_thread_agent(&thread.id, "minimax-code").unwrap();
+
+        // 前端选中线程 → 拉配置项 → 后端先建出会话（acp_session_id 落库）
+        let refreshed = manager.get_thread(&thread.id).unwrap();
+        manager
+            .ensure_acp_client(&refreshed, &["kimi".to_string()])
+            .await
+            .unwrap();
+        assert!(
+            manager.get_thread(&thread.id).unwrap().acp_session_id.is_some(),
+            "配置探测应已建出会话"
+        );
+
+        // 用户随手发一句话：接手说明与历史附件仍须送达
+        let task_id = manager.start_turn(&thread.id, "继续", &[]).unwrap();
+        wait_turn(&manager, &task_id, 30).await;
+        let messages = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let reply = messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .last()
+            .expect("应有助手回复");
+        assert!(
+            reply.text.contains("你刚接手本线程"),
+            "换 Agent 的接手说明未送达：{}",
+            reply.text
+        );
+        assert!(
+            reply.text.contains("thread-history.md"),
+            "thread-history.md 未送达：{}",
+            reply.text
+        );
     }
 
     // ---- 交接润色（polish）----
@@ -3498,7 +3761,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         write_fake_agent(home.path());
         seed_native_session(&manager, workdir.path(), "polish-sess");
 
-        let (_thread, stats, brief_path, _) = manager
+        let (_thread, stats, brief_path, _, _task_id) = manager
             .create_handoff_thread(
                 "kimi-code:polish-sess",
                 "kimi-code",
@@ -3535,7 +3798,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         }
         let _remove_env = RemoveEnv;
 
-        let (_thread, stats, brief_path, _) = manager
+        let (_thread, stats, brief_path, _, _task_id) = manager
             .create_handoff_thread(
                 "kimi-code:polish-sess",
                 "kimi-code",
@@ -3565,7 +3828,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         write_fake_agent(home.path());
 
         let thread = create_kimi_thread(&manager, home.path());
-        let (_derived, stats, brief_path, _) = manager
+        let (_derived, stats, brief_path, _, _task_id) = manager
             .create_handoff_thread(
                 &format!("__thread__:{}", thread.id),
                 "kimi-code",
@@ -3590,7 +3853,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         write_fake_agent(home.path());
         seed_native_session(&manager, workdir.path(), "polish-sess");
 
-        let (_thread, stats, brief_path, _) = manager
+        let (_thread, stats, brief_path, _, _task_id) = manager
             .create_handoff_thread(
                 "kimi-code:polish-sess",
                 "kimi-code",

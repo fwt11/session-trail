@@ -858,12 +858,13 @@ pub async fn chat_handoff(
         .create_handoff_thread(source_session, target_source, workdir, polish)
         .await
     {
-        Ok((thread, stats, brief_path, transcript_path)) => {
+        Ok((thread, stats, brief_path, transcript_path, task_id)) => {
             let mut response = Json(serde_json::json!({
                 "thread": serde_json::to_value(thread).unwrap_or(Value::Null),
                 "stats": stats,
                 "brief_path": brief_path.to_string_lossy(),
                 "transcript_path": transcript_path.to_string_lossy(),
+                "task_id": task_id,
             }))
                 .into_response();
             super::embed::apply_security_headers(response.headers_mut());
@@ -896,11 +897,12 @@ pub async fn chat_overlay(
         Err(response) => return response,
     };
     match chat.create_overlay_thread(target_source, Some(workdir), layers, title) {
-        Ok((thread, stats, overlay_path)) => {
+        Ok((thread, stats, overlay_path, task_id)) => {
             let mut response = Json(serde_json::json!({
                 "thread": serde_json::to_value(thread).unwrap_or(Value::Null),
                 "stats": stats,
                 "overlay_path": overlay_path.to_string_lossy(),
+                "task_id": task_id,
             }))
                 .into_response();
             super::embed::apply_security_headers(response.headers_mut());
