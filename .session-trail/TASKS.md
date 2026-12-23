@@ -70,3 +70,4 @@
 - [x] 孤儿审批行修复（2026-12-23 完成，随 0.2.13 发布）：昨晚关机时留在库里的 pending 审批行导致「工具审批窗口点了又弹」无限循环 + 侧栏「1 条待批」红标长挂。启动收束残留 pending 行为 orphaned + 决策接口对孤儿行就地落库；Rust/Python 同构；71/71 测试绿（2 个新 e2e，旧实现下实测转红）；现场已手工清理两条孤儿行（2a2a64fd / b6f01e24）即时解围。
 - [x] 审批依据修复（2026-12-23 完成，随 0.2.14 发布）：kimi 的 request_permission 报文带完整命令（抓原始报文取证），是我们只取 toolCall.title 把 content/rawInput 丢了。chat_approvals 增 detail_json（建表 + ALTER 迁移），API 透出 detail，前端审批卡加等宽依据块。Rust/Python 同构；72/72 测试绿（新 e2e 在旧实现下实测转红）；浏览器实拍卡片显示命令原文，点击决策后不复活。
 - [x] 回合外活动提示（2026-12-23 完成，随 0.2.15 发布）：agent 在 ACP prompt 返回后仍继续发 session/update（kimi detached 后台任务）此前被整段丢弃（现场 2600+ 条），界面显示「完成」而 agent 还在干活，用户可能直接关掉软件。后端接住并落库为独立 assistant 行；新增 /api/chat/activity；前端侧栏「后台运行中」标记 + 输入框上方横幅；静默窗口 600s。Rust/Python 同构；73/73 测试绿（新 e2e 旧实现下转红）；真实 kimi 实测复现 + 浏览器实拍。
+- [x] 0.2.14 / 0.2.15 两版发布（2026-12-23）：0.2.14 审批依据修复（deb 5.92MB + NSIS）、0.2.15 回合外活动提示（deb 5.67MB + NSIS 4.92MB），均挂 GitHub Release、CI 绿。本机仍为 0.2.12（应用内更新检查会提示升级；deb 升级须重启应用才生效）。本轮收尾关机。
