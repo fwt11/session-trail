@@ -248,6 +248,17 @@ mod tests {
 
     #[test]
     fn template_expansion_with_command_placeholder() {
+        // PATH 是进程级环境变量：与其它改 PATH 的测试共用同一把互斥锁，并在退出时恢复原值
+        let _mutex_guard = crate::chat::manager::e2e_tests::E2E_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct PathRestore(String);
+        impl Drop for PathRestore {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+        let _restore = PathRestore(std::env::var("PATH").unwrap_or_default());
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("faketerm");
         fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();

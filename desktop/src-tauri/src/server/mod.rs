@@ -897,7 +897,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap();
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();

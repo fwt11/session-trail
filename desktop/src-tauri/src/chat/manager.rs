@@ -3858,7 +3858,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn acp_full_turn_with_thought_tool_text_persistence() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -3897,7 +3897,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn approval_round_trip() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -3933,7 +3933,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 与工作目录（2026-12-23 抓原始报文取证），我们必须把它随审批行落库并带出。
     #[tokio::test]
     async fn approval_carries_command_detail_from_tool_call_content() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -3989,7 +3989,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 审批行落库为 timeout 且记录自动拒绝的 optionId。
     #[tokio::test]
     async fn approval_timeout_auto_rejects_tool_and_turn_continues() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4062,7 +4062,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     #[tokio::test]
     async fn handoff_dual_channel_and_thread_derivation() {
         // setup_env 改进程 PATH：与其它动 PATH 的 e2e 串行（见 E2E_MUTEX 注释）
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let workdir = tempfile::tempdir().unwrap();
@@ -4104,7 +4104,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 而那句「继续」里既没有交接说明也没有交接文件——agent 只能从零猜任务。
     #[tokio::test]
     async fn handoff_auto_start_delivers_brief_to_agent() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let workdir = tempfile::tempdir().unwrap();
@@ -4216,7 +4216,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 用户随手打的一句话，接手上下文全丢。
     #[tokio::test]
     async fn switch_agent_seed_delivered_after_config_probe() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4325,7 +4325,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn handoff_polish_replaces_brief_on_success() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let workdir = tempfile::tempdir().unwrap();
@@ -4354,7 +4354,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn handoff_polish_falls_back_with_note_when_too_short() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let workdir = tempfile::tempdir().unwrap();
@@ -4392,7 +4392,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn handoff_polish_skipped_for_thread_source() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let workdir = tempfile::tempdir().unwrap();
@@ -4417,7 +4417,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn handoff_without_polish_keeps_mechanical_brief() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let workdir = tempfile::tempdir().unwrap();
@@ -4442,7 +4442,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn attachment_no_snowball() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4479,7 +4479,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn thread_auto_naming() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4497,7 +4497,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     #[tokio::test]
     async fn concurrent_limit_and_reentry() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4546,7 +4546,7 @@ t=loop()
 
     #[tokio::test]
     async fn acp_turn_error_after_streaming_persists_content() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4594,7 +4594,7 @@ loop()
 
     #[tokio::test]
     async fn switch_agent_mid_turn_persists_streamed_content() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4637,7 +4637,7 @@ loop()
 
     #[tokio::test]
     async fn checkpoint_reuses_single_row_per_turn() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4731,7 +4731,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 却给空会话（无上下文）——新客户端首回合必须注入 thread-history 兜底
     #[tokio::test]
     async fn fresh_client_first_turn_injects_history_even_if_load_claims_success() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4816,7 +4816,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 关掉软件。必须接住、落库，并对外暴露「该线程仍在活动」。
     #[tokio::test]
     async fn post_turn_updates_are_captured_not_dropped() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4865,7 +4865,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 于是「点了又弹」无限循环。启动必须把这类孤儿行收束掉。
     #[tokio::test]
     async fn orphan_pending_approval_does_not_survive_restart() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
@@ -4889,7 +4889,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     /// 否则轮询会把它原样加回来（前端乐观移除 → 2s 后复活）。
     #[tokio::test]
     async fn decide_orphan_approval_clears_pending_row() {
-        let _guard = E2E_MUTEX.lock().unwrap();
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());

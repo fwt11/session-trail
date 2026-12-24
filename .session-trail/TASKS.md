@@ -79,5 +79,5 @@
   ④P1 派给 Agent 去做：项目根建线程并关联任务 → 自动开工接直播流（启动失败仍保留线程并提示手动发送）→ 回合收束 RAII 守卫把最近结论原地回写为任务下方 `最近结论` 子行（不自动勾完成）；
   ⑤P1 真额度避让：新建（respect_quota）/换 Agent/任务派单传全可执行候选给 `prefer_not_limited` 自动选未受限者，UI 提示实际切换到的 Agent；
   顺带修项目列表 `last_activity_at` 为空时 `formatTime("")` 抛 Invalid time value 导致空项目打不开工作台的问题。
-  验证：91/91 cargo test 全绿（含派单→直播→回写→二轮不重复注入→去重全链路 e2e、额度避让单测）；隔离无头实例真实 Chrome Playwright E2E 全过（中英无裸键名、历史去重、任务增改勾、额度受限自动换 claude 并直播完成、结论回写可见、`pageErrors` 为空）。
+  发版过程插曲：0.2.17 首次推 tag 后 CI 红——根因是 launcher 老测试 `template_expansion_with_command_placeholder` 无锁改全局 PATH 且不恢复（残留指向已删临时目录），与并发的新额度测试撞上并毒化 E2E_MUTEX 连锁挂 22 个测试。已把该测试收进同一 `E2E_MUTEX` + Drop 恢复 PATH，全部 E2E_MUTEX 改为抗毒化 `unwrap_or_else(into_inner)`，本地连续 3 轮 91/91 全绿后取消未产资产的旧 Release run 并重打 tag。验证：91/91 cargo test 全绿（含派单→直播→回写→二轮不重复注入→去重全链路 e2e、额度避让单测）；隔离无头实例真实 Chrome Playwright E2E 全过（中英无裸键名、历史去重、任务增改勾、额度受限自动换 claude 并直播完成、结论回写可见、`pageErrors` 为空）。
 - [ ] 后续候选：原生会话从项目列表「合并成一条」（点击原生卡片同时可跳转对应应用内线程）；手动「整理记忆」按钮（默认不每轮自动跑 LLM）；项目内子目录 workdir 新建对话入口；修复既有 CSP 首帧内联脚本拦截与 favicon 404。
