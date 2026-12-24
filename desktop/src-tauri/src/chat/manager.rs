@@ -887,6 +887,76 @@ impl ChatManager {
             .ok_or_else(|| ChatError("chat unsupported for source".to_string()))
     }
 
+    fn project_root_of_workdir(&self, workdir: &str) -> Option<String> {
+        let manual = crate::projects::load_manual_roots(&self.store).unwrap_or_default();
+        let mut cache = std::collections::HashMap::new();
+        crate::projects::resolve_project_root(
+            workdir,
+            &crate::projects::home_normalized(),
+            &manual,
+            &mut cache,
+        )
+    }
+
+    /// 真·额度避让：preferred 优先、其余可执行 CLI 候选排后，交给 prefer_not_limited 选首个未受限者。
+    pub fn pick_available_agent(&self, preferred: &str) -> Result<String, ChatError> {
+        self.backend(preferred)?;
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(b) = self.backend(preferred) {
+            if b.resolve_executable().is_some() {
+                candidates.push(preferred.to_string());
+            }
+        }
+        let mut others: Vec<String> = chat_backends()
+            .into_iter()
+            .filter(|(key, b)| *key != preferred && b.resolve_executable().is_some())
+            .map(|(key, _)| key.to_string())
+            .collect();
+        others.sort();
+        candidates.extend(others);
+        if candidates.is_empty() {
+            return Err(ChatError("executable not found".to_string()));
+        }
+        if let Some(data_dir) = &self.data_dir {
+            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            return crate::quota::prefer_not_limited(&refs, data_dir)
+                .ok_or_else(|| ChatError("all available agents are currently rate-limited".to_string()));
+        }
+        Ok(candidates[0].clone())
+    }
+
+    /// 回合收束回写：若本线程被项目 TASKS.md 任务关联，把最近助手结论写进任务子条目。
+    pub fn writeback_task_progress(&self, thread_id: &str) {
+        if !self.memory_enabled {
+            return;
+        }
+        let Ok(Some(thread)) = self.store.get_thread(thread_id) else {
+            return;
+        };
+        let Some(root) = self.project_root_of_workdir(&thread.workdir) else {
+            return;
+        };
+        let tasks = crate::project_memory::read_tasks(std::path::Path::new(&root));
+        if !tasks.iter().any(|t| t.thread_id.as_deref() == Some(thread_id)) {
+            return;
+        }
+        let Ok(msgs) = self.store.thread_messages(thread_id, 10_000) else {
+            return;
+        };
+        let Some(last_reply) = msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
+        else {
+            return;
+        };
+        crate::project_memory::writeback_task_conclusion(
+            std::path::Path::new(&root),
+            thread_id,
+            &last_reply.text,
+        );
+    }
+
     pub fn max_prompt_chars(&self, source: &str) -> usize {
         // 对齐 adapters.chat_support：claude 100k，其余 8000
         if source == "claude-code" {
@@ -915,15 +985,15 @@ impl ChatManager {
         config: &serde_json::Map<String, Value>,
         respect_quota: bool,
     ) -> Result<ChatThread, ChatError> {
+        let source_owned = if respect_quota {
+            self.pick_available_agent(source)?
+        } else {
+            source.to_string()
+        };
+        let source = source_owned.as_str();
         let backend = self.backend(source)?;
         if backend.resolve_executable().is_none() {
             return Err(ChatError("executable not found".to_string()));
-        }
-        if respect_quota && self.data_dir.is_some() {
-            let data_dir = self.data_dir.as_ref().expect("data_dir");
-            if crate::quota::prefer_not_limited(&[source], data_dir).is_none() {
-                return Err(ChatError(format!("{source} is currently rate-limited")));
-            }
         }
         let directory = match workdir {
             Some(workdir) => expand_user(workdir),
@@ -1157,6 +1227,15 @@ impl ChatManager {
                         "mime": att.get("mime").and_then(Value::as_str).unwrap_or(""),
                     }));
                 }
+            }
+        }
+        // 项目中心 P0：项目内新对话首轮（此前无用户消息）把记忆路径与项目最近工作
+        // 精简 recap 并入发往 agent 的 prompt；只写内存变量、不落 chat_messages 行，
+        // 不污染消息计数、交接导出与历史重放，后续回合不再重复注入。
+        if self.memory_enabled && !existing.iter().any(|m| m.role == "user") {
+            if let Some(root) = self.project_root_of_workdir(&thread.workdir) {
+                let note = crate::projects::build_context_note(&self.store, &root, &thread.id, &thread.workdir);
+                handoff_notes.push(note);
             }
         }
         let attachments_value = if user_attachments.is_empty() {
@@ -1417,18 +1496,14 @@ impl ChatManager {
         new_source: &str,
     ) -> Result<ChatThread, ChatError> {
         let thread = self.get_thread(thread_id)?;
+        let new_source_owned = self.pick_available_agent(new_source)?;
+        let new_source = new_source_owned.as_str();
         let backend = self.backend(new_source)?;
         if backend.resolve_executable().is_none() {
             return Err(ChatError(format!("{} not found", backend.executable)));
         }
         if new_source == thread.source {
             return Ok(thread); // 重复切换同一 agent：无操作
-        }
-        if self.data_dir.is_some() {
-            let data_dir = self.data_dir.as_ref().expect("data_dir");
-            if crate::quota::prefer_not_limited(&[new_source], data_dir).is_none() {
-                return Err(ChatError(format!("{new_source} is currently rate-limited")));
-            }
         }
         let _ = self.store.set_thread_source(thread_id, new_source);
         // 取消该线程仍在飞的回合：旧客户端即将关闭，回合会在「取消」路径收束
@@ -2981,6 +3056,17 @@ impl ChatManager {
 // ---- 独立回合任务 ----
 
 /// checkpoint 定时器守卫：回合任务任何路径退出（含早退/panic）自动停表
+struct TaskProgressGuard {
+    manager: Arc<ChatManager>,
+    thread_id: String,
+}
+
+impl Drop for TaskProgressGuard {
+    fn drop(&mut self) {
+        self.manager.writeback_task_progress(&self.thread_id);
+    }
+}
+
 struct CheckpointGuard {
     task: tokio::task::JoinHandle<()>,
 }
@@ -3020,6 +3106,10 @@ async fn run_acp_turn(
     attachments: Vec<Value>,
 ) {
     let thread_id = thread.id.clone();
+    let _task_progress = TaskProgressGuard {
+        manager: manager.clone(),
+        thread_id: thread_id.clone(),
+    };
     let _checkpoint = spawn_checkpoint(turn.clone(), manager.store.clone(), thread_id.clone());
     let turn_started = Instant::now();
     let elapsed_ms =
@@ -3211,6 +3301,10 @@ async fn run_oneshot_turn(
     attachments: Vec<Value>,
 ) {
     let thread_id = thread.id.clone();
+    let _task_progress = TaskProgressGuard {
+        manager: manager.clone(),
+        thread_id: thread_id.clone(),
+    };
     let _checkpoint = spawn_checkpoint(turn.clone(), manager.store.clone(), thread_id.clone());
     let turn_started = Instant::now();
     let elapsed_ms =
@@ -4810,5 +4904,97 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             manager.pending_approvals("thread-2").is_empty(),
             "点击后不应再被轮询加回"
         );
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod quota_avoid_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn create_and_switch_auto_avoid_limited_agent_among_all_available() {
+        let _guard = e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["kimi", "claude"] {
+            let path = bin.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        struct Guard(String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+        let _pg = Guard(old_path);
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+
+        let store = Arc::new(Store::open(&data.path().join("index.sqlite")).unwrap());
+        let manager = ChatManager::new(store, Some(data.path().join("chat_uploads")), true, false);
+
+        let future_reset = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as f64)
+            + 3600.0;
+        std::fs::write(
+            crate::quota::state_path(data.path()),
+            serde_json::json!({
+                "kimi-code": { "limited": true, "resets_at": future_reset, "windows": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let picked = manager.pick_available_agent("kimi-code").unwrap();
+        assert_eq!(picked, "claude-code", "kimi 受限且 claude 可用时必须自动选 claude");
+
+        let thread = manager
+            .create_thread(
+                "kimi-code",
+                Some(&work.path().to_string_lossy()),
+                None,
+                &Default::default(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(thread.source, "claude-code", "respect_quota=true 的新建对话应避让到 claude");
+
+        // 反向：claude 受限时，显式切换到 claude 自动避让到 kimi（不再报 rate-limited）
+        std::fs::write(
+            crate::quota::state_path(data.path()),
+            serde_json::json!({
+                "claude-code": { "limited": true, "resets_at": future_reset, "windows": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let switched = manager.set_thread_agent(&thread.id, "claude-code").unwrap();
+        assert_eq!(switched.source, "kimi-code", "目标 Agent 受限时换 Agent 自动挑未受限者");
+
+        // 全部受限：明确报错而非静默选受限者
+        let all_limited: serde_json::Map<String, Value> = chat_backends()
+            .keys()
+            .map(|k| {
+                (
+                    k.to_string(),
+                    serde_json::json!({ "limited": true, "resets_at": future_reset, "windows": {} }),
+                )
+            })
+            .collect();
+        std::fs::write(
+            crate::quota::state_path(data.path()),
+            serde_json::Value::Object(all_limited).to_string(),
+        )
+        .unwrap();
+        let err = manager.pick_available_agent("kimi-code").unwrap_err().to_string();
+        assert!(err.contains("rate-limited"), "全受限时给出明确错误：{err}");
     }
 }

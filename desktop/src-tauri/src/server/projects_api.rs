@@ -398,3 +398,265 @@ pub fn thread_ids_in_project_scope(state: &SharedState, scope: &str) -> Option<V
     }
     Some(ids)
 }
+
+// ---- 项目任务（TASKS.md 真相源）与派单开工 ----
+
+fn tasks_json(state: &SharedState, root: &str) -> Value {
+    let workdir = Path::new(root);
+    let mut payload = crate::project_memory::tasks_payload(workdir);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("enabled".to_string(), Value::Bool(true));
+        if let Some(tasks) = obj.get_mut("tasks").and_then(Value::as_array_mut) {
+            for task in tasks.iter_mut() {
+                let Some(tid) = task.get("thread_id").and_then(Value::as_str).map(String::from) else {
+                    continue;
+                };
+                let found = state.runtime.store.get_thread(&tid).ok().flatten();
+                if let Some(map) = task.as_object_mut() {
+                    match found {
+                        Some(t) => {
+                            map.insert("thread_exists".to_string(), Value::Bool(true));
+                            map.insert("thread_title".to_string(), Value::from(t.title));
+                            map.insert("thread_source".to_string(), Value::from(t.source));
+                        }
+                        None => {
+                            map.insert("thread_exists".to_string(), Value::Bool(false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    payload
+}
+
+fn task_op_error(error: &str) -> Response {
+    match error {
+        "task_not_found" => error_response(StatusCode::NOT_FOUND, "task_not_found", "task not found"),
+        "tasks_changed" => error_response(
+            StatusCode::CONFLICT,
+            "tasks_changed",
+            "TASKS.md was modified elsewhere; reload tasks",
+        ),
+        "memory_disabled" => memory_disabled(),
+        "workdir does not exist" => error_response(StatusCode::BAD_REQUEST, "workdir_missing", error),
+        "write failed" => error_response(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", error),
+        _ => error_response(StatusCode::BAD_REQUEST, "invalid_task", error),
+    }
+}
+
+fn task_root_and_enabled(
+    state: &SharedState,
+    root_path: Option<&str>,
+) -> Result<(String, bool), Response> {
+    let Some(raw) = root_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(invalid());
+    };
+    if raw.len() > 1000 {
+        return Err(invalid());
+    }
+    let Some(root) = known_project_root(state, raw) else {
+        return Err(not_found());
+    };
+    Ok((root, state.runtime.memory_enabled))
+}
+
+pub async fn get_tasks(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = super::api::parse_query(raw.as_deref());
+    let root_param = query.get("root_path").and_then(|v| v.first()).map(String::as_str);
+    let (root, enabled) = match task_root_and_enabled(&state, root_param) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !enabled {
+        return json_response(serde_json::json!({ "enabled": false, "tasks": [] }));
+    }
+    json_response(tasks_json(&state, &root))
+}
+
+pub async fn update_project_task(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.runtime.memory_enabled {
+        return memory_disabled();
+    }
+    let root_param = body.get("root_path").and_then(Value::as_str);
+    let (root, _) = match task_root_and_enabled(&state, root_param) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let workdir = Path::new(&root);
+    let Some(action) = body.get("action").and_then(Value::as_str) else {
+        return invalid();
+    };
+    if action == "add" {
+        let Some(text) = body.get("text").and_then(Value::as_str) else {
+            return invalid();
+        };
+        return match crate::project_memory::add_task(workdir, text) {
+            Ok(task) => {
+                let mut out = tasks_json(&state, &root);
+                out["task"] = serde_json::to_value(task).unwrap_or(Value::Null);
+                json_response(out)
+            }
+            Err(e) => task_op_error(e),
+        };
+    }
+    let Some(line_no) = body
+        .get("line_no")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0 && *n <= 1_000_000)
+        .map(|n| n as usize)
+    else {
+        return invalid();
+    };
+    let expected_text = body.get("expected_text").and_then(Value::as_str);
+    match action {
+        "status" => {
+            let Some(status) = body.get("status").and_then(Value::as_str) else {
+                return invalid();
+            };
+            match crate::project_memory::set_task_status(workdir, line_no, expected_text, status) {
+                Ok(task) => {
+                    let mut out = tasks_json(&state, &root);
+                    out["task"] = serde_json::to_value(task).unwrap_or(Value::Null);
+                    json_response(out)
+                }
+                Err(e) => task_op_error(e),
+            }
+        }
+        "edit" => {
+            let Some(text) = body.get("text").and_then(Value::as_str) else {
+                return invalid();
+            };
+            match crate::project_memory::edit_task(workdir, line_no, expected_text, text) {
+                Ok(task) => {
+                    let mut out = tasks_json(&state, &root);
+                    out["task"] = serde_json::to_value(task).unwrap_or(Value::Null);
+                    json_response(out)
+                }
+                Err(e) => task_op_error(e),
+            }
+        }
+        "remove" => match crate::project_memory::remove_task(workdir, line_no, expected_text) {
+            Ok(()) => json_response(tasks_json(&state, &root)),
+            Err(e) => task_op_error(e),
+        },
+        _ => invalid(),
+    }
+}
+
+pub async fn dispatch_project_task(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.runtime.memory_enabled {
+        return memory_disabled();
+    }
+    let (root, _) = match task_root_and_enabled(
+        &state,
+        body.get("root_path").and_then(Value::as_str),
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(line_no) = body
+        .get("line_no")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0 && *n <= 1_000_000)
+        .map(|n| n as usize)
+    else {
+        return invalid();
+    };
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return error_response(StatusCode::CONFLICT, "chat_unavailable", "chat is disabled");
+    };
+    let workdir = Path::new(&root);
+    let tasks = crate::project_memory::read_tasks(workdir);
+    let Some(task) = tasks.iter().find(|t| t.line_no == line_no).cloned() else {
+        return error_response(StatusCode::NOT_FOUND, "task_not_found", "task not found");
+    };
+    let preferred = body
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 100)
+        .map(String::from)
+        .or_else(|| {
+            state
+                .runtime
+                .store
+                .get_project_meta(&root)
+                .ok()
+                .flatten()
+                .and_then(|m| m.default_source)
+        })
+        .unwrap_or_else(|| "kimi-code".to_string());
+    let actual_source = match chat.pick_available_agent(&preferred) {
+        Ok(s) => s,
+        Err(e) => return super::chat_api::chat_error(&e.to_string()),
+    };
+    crate::project_memory::ensure_project_memory(workdir);
+    let short_title = {
+        let s: String = task.text.chars().take(52).collect();
+        format!("任务：{s}")
+    };
+    let thread = match chat.create_thread(
+        &actual_source,
+        Some(&root),
+        Some(&short_title),
+        &serde_json::Map::new(),
+        false,
+    ) {
+        Ok(t) => t,
+        Err(e) => return super::chat_api::chat_error(&e.to_string()),
+    };
+    let linked_task = match crate::project_memory::link_task_to_thread(workdir, line_no, &thread.id) {
+        Ok(t) => t,
+        Err(e) => return task_op_error(e),
+    };
+
+    let mem_dir = crate::project_memory::resolve_memory_dir(workdir);
+    let prompt = format!(
+        "请直接开始完成以下项目任务，动手执行并给出验证结果（不要只给计划）：\n\n\
+         任务：{task_text}\n\n\
+         项目根目录：{root}\n\
+         共享项目记忆文件（开始时可按需阅读；完成过程中有状态/决策变化请同步更新对应文件，不要虚构完成项）：\n\
+         - {proj_md}\n\
+         - {dec_md}\n\
+         - {tasks_md}\n\n\
+         完成后请简要汇报改了什么、如何验证的。",
+        task_text = task.text,
+        root = root,
+        proj_md = mem_dir.join(crate::project_memory::PROJECT_FILE).display(),
+        dec_md = mem_dir.join(crate::project_memory::DECISIONS_FILE).display(),
+        tasks_md = mem_dir.join(crate::project_memory::TASKS_FILE).display(),
+    );
+
+    let mut out = serde_json::json!({
+        "thread": serde_json::to_value(&thread).unwrap_or(Value::Null),
+        "task": serde_json::to_value(&linked_task).unwrap_or(Value::Null),
+        "started": false,
+        "task_id": Value::Null,
+        "warning": Value::Null,
+    });
+    match chat.start_turn(&thread.id, &prompt, &[]) {
+        Ok(task_id) => {
+            out["started"] = Value::Bool(true);
+            out["task_id"] = Value::from(task_id);
+        }
+        Err(error) => {
+            let msg = error.to_string();
+            crate::logging::warn(&format!(
+                "task dispatch thread created but start failed: thread={} err={msg}",
+                thread.id
+            ));
+            out["warning"] = Value::from(msg);
+        }
+    }
+    json_response(out)
+}

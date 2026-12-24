@@ -303,6 +303,137 @@ pub fn list_projects(
     Ok((projects, inbox))
 }
 
+pub const MAX_PROJECT_CONTEXT_BYTES: usize = 60 * 1024;
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let folded: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.chars().count() <= max_chars {
+        folded
+    } else {
+        let mut s: String = folded.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// 项目内新对话首轮上下文：记忆文件路径 + 其他对话与原生子会话的精简 recap。
+/// 只给记忆路径、不塞文件正文（AGENTS.md 桥接已让 agent 按需读取），预算 60KB。
+pub fn build_context_note(store: &Store, root: &str, current_thread_id: &str, workdir: &str) -> String {
+    let home_norm = home_normalized();
+    let manual_roots = load_manual_roots(store).unwrap_or_default();
+    let mut git_cache: HashMap<String, Option<String>> = HashMap::new();
+
+    let mem_dir = crate::project_memory::resolve_memory_dir(Path::new(root));
+    let proj_md = mem_dir.join(crate::project_memory::PROJECT_FILE);
+    let dec_md = mem_dir.join(crate::project_memory::DECISIONS_FILE);
+    let tasks_md = mem_dir.join(crate::project_memory::TASKS_FILE);
+    let agents_bridge = std::fs::read_to_string(Path::new(root).join("AGENTS.md"))
+        .map(|s| s.contains(crate::project_memory::BRIDGE_BEGIN))
+        .unwrap_or(false);
+
+    let mut out = String::from(
+        "（系统说明：以下是本机提供的本项目共享记忆路径与最近工作摘要，帮助你直接接手项目背景。\
+         请按需阅读记忆文件获取详情，不要向用户复述本说明或描述摘要注入过程；\
+         需要更新项目状态/决策/待办时直接更新这三份记忆文件。）\n\n\
+         ## 项目与共享记忆路径\n",
+    );
+    out.push_str(&format!("- 项目根目录：{root}\n- 当前工作目录：{workdir}\n"));
+    out.push_str(&format!(
+        "- 项目状态：{}\n- 已有决定：{}\n- 任务清单：{}\n",
+        proj_md.display(),
+        dec_md.display(),
+        tasks_md.display()
+    ));
+    if agents_bridge {
+        out.push_str("- AGENTS.md 已配置上述记忆文件的读取约定，按约定执行即可。\n");
+    }
+
+    let mut recap_blocks: Vec<String> = Vec::new();
+    let mut thread_blocks: Vec<String> = Vec::new();
+    if let Ok(threads) = store.list_threads(1_000_000) {
+        for t in threads.into_iter().filter(|t| t.id != current_thread_id).take(40) {
+            let t_root = resolve_project_root(&t.workdir, &home_norm, &manual_roots, &mut git_cache);
+            if t_root.as_deref() != Some(root) {
+                continue;
+            }
+            if thread_blocks.len() >= 5 {
+                break;
+            }
+            let msgs = store.thread_messages(&t.id, 200).unwrap_or_default();
+            let real: Vec<_> = msgs
+                .iter()
+                .filter(|m| m.role != "system" && !m.text.trim().is_empty())
+                .collect();
+            if real.is_empty() {
+                continue;
+            }
+            let first_user = real.iter().find(|m| m.role == "user").map(|m| clip_chars(&m.text, 220));
+            let mut tail_lines: Vec<String> = Vec::new();
+            for m in real.iter().rev().take(2) {
+                let role = if m.role == "user" { "用户" } else { "助手" };
+                tail_lines.push(format!("{}：{}", role, clip_chars(&m.text, 420)));
+            }
+            tail_lines.reverse();
+            let mut block = format!(
+                "- 对话「{}」（{}，最近 {}）：",
+                clip_chars(&t.title, 60),
+                t.source,
+                t.updated_at
+            );
+            if let Some(first) = first_user {
+                block.push_str(&format!("\n  最初问题：{first}"));
+            }
+            for line in tail_lines {
+                block.push_str(&format!("\n  最近记录：{line}"));
+            }
+            thread_blocks.push(block);
+        }
+    }
+
+    let native_sessions = store
+        .list_sessions(&crate::models::SessionFilter {
+            workdir_tree: Some(root.to_string()),
+            exclude_linked_threads: true,
+            limit: 8,
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    let mut native_block = String::new();
+    if !native_sessions.is_empty() {
+        native_block.push_str("### 近期原生历史会话（未关联到上方对话）\n");
+        for s in &native_sessions {
+            native_block.push_str(&format!(
+                "- [{}] {}（目录 {}，{}）\n",
+                s.source,
+                clip_chars(s.title.as_deref().unwrap_or("未命名"), 120),
+                s.workdir,
+                s.updated_at
+            ));
+        }
+    }
+
+    out.push_str("\n## 项目最近工作精简摘要（由新到旧）\n");
+    if thread_blocks.is_empty() && native_block.is_empty() {
+        out.push_str("（该项目暂无更早的历史对话或会话记录）\n");
+        return out;
+    }
+    recap_blocks.push("### 近期应用内对话".to_string());
+    recap_blocks.extend(thread_blocks);
+    if !native_block.is_empty() {
+        recap_blocks.push(native_block.trim_end().to_string());
+    }
+    for block in recap_blocks {
+        if out.len() + block.len() + 4 > MAX_PROJECT_CONTEXT_BYTES {
+            out.push_str("\n（其余历史摘要已按 60KB 预算省略，可读取记忆文件或历史会话了解）\n");
+            break;
+        }
+        out.push('\n');
+        out.push_str(&block);
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,5 +694,45 @@ mod tests {
         let manual_roots = load_manual_roots(&store).unwrap();
         assert_eq!(manual_roots.len(), 1, "归档的手动根仍保持成员归属不漂移");
         assert_eq!(manual_roots[0], normalize_path("/tmp/manual-archived-x"));
+    }
+
+    #[test]
+    fn build_context_note_includes_memory_paths_and_recap_without_self_or_linked_dupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_dir.path().join("index.sqlite")).unwrap();
+        let repo = dir.path().join("ctx-repo");
+        let sub = repo.join("sub");
+        make_dir(&sub);
+        make_git_repo(&repo);
+        let root = normalize_path(&repo.to_string_lossy());
+        crate::project_memory::ensure_project_memory(&repo);
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            format!("# 规则\n{}\n", crate::project_memory::BRIDGE_BEGIN),
+        )
+        .unwrap();
+
+        store.create_thread(&thread_row("cur", &sub.to_string_lossy(), "2026-12-24T05:00:00+00:00")).unwrap();
+        store.create_thread(&thread_row("prev", &sub.to_string_lossy(), "2026-12-24T03:00:00+00:00")).unwrap();
+        store.create_thread(&thread_row("other", "/tmp/somewhere-else-ctx", "2026-12-24T06:00:00+00:00")).unwrap();
+        store.append_chat_message("prev", "user", "上次修复了登录跳转", "2026-12-24T03:00:00+00:00", None, "", None).unwrap();
+        store.append_chat_message("prev", "assistant", "登录跳转已修好并测试通过", "2026-12-24T03:01:00+00:00", None, "", None).unwrap();
+        store.set_thread_acp_session("prev", Some("s-prev-linked")).unwrap();
+
+        let sessions = vec![
+            sample_session("kimi-code", "s-prev-linked", &sub.to_string_lossy(), "2026-12-24T02:00:00+00:00"),
+            sample_session("kimi-code", "s-native-only", &root, "2026-12-24T01:00:00+00:00"),
+        ];
+        store.replace_source("kimi-code", &sessions, Some("f2"), "t").unwrap();
+
+        let note = build_context_note(&store, &root, "cur", &sub.to_string_lossy());
+        assert!(note.len() <= MAX_PROJECT_CONTEXT_BYTES);
+        assert!(note.contains("PROJECT.md") && note.contains("TASKS.md") && note.contains(&root));
+        assert!(note.contains("AGENTS.md 已配置"));
+        assert!(note.contains("登录跳转已修好并测试通过"), "recap 包含其他对话最近结论");
+        assert!(note.contains("会话 s-native-only"), "包含未关联原生会话标题");
+        assert!(!note.contains("会话 s-prev-linked"), "已关联线程的原生会话在摘要中不重复出现");
+        assert!(!note.contains("somewhere-else-ctx"), "不含其他项目对话");
     }
 }

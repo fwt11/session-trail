@@ -1916,6 +1916,9 @@ const projectState = {
   memoryTab: "PROJECT.md",
   memoryFiles: [],
   memoryEditing: false,
+  tasks: [],
+  taskCounts: { todo: 0, done: 0, blocked: 0 },
+  tasksEnabled: true,
 };
 
 function applyProjectSidebarLabels() {
@@ -2002,7 +2005,7 @@ function makeProjectSidebarItem(opts) {
   if (opts.bgCount > 0) {
     badges.append(element("span", "project-badge-bg", t("chat.background_badge")));
   }
-  badges.append(element("span", "", formatTime(opts.lastAt || "")));
+  if (opts.lastAt) badges.append(element("span", "", formatTime(opts.lastAt)));
   body.append(titleRow, pathLine, badges);
   item.append(element("span", "project-mark", opts.isInbox ? "▤" : "▣"), body);
   const open = () => openProject(opts.root).catch(() => {});
@@ -2273,12 +2276,13 @@ async function renderProjectTabBody(host, root, isInbox) {
     host.append(element("p", "project-empty-note", t("loading.text")));
     let result;
     try {
-      result = await api(`/api/sessions?workdir_tree=${encodeURIComponent(root)}&limit=100`);
+      result = await api(`/api/sessions?workdir_tree=${encodeURIComponent(root)}&exclude_linked_threads=true&limit=100`);
     } catch (error) {
       result = { sessions: [] };
     }
     if (chatState.mode !== "project" || projectState.tab !== "history" || projectState.selectedRoot !== root) return;
     host.replaceChildren();
+    host.append(element("p", "project-section-hint", t("project.history_merged_hint")));
     const sessions = result.sessions || [];
     if (!sessions.length) {
       host.append(element("p", "project-empty-note", t("project.no_sessions")));
@@ -2293,7 +2297,7 @@ async function renderProjectTabBody(host, root, isInbox) {
       main.append(
         element("span", "project-session-title", sessionTitle(session)),
         element("span", "project-session-meta",
-          `${session.workdir || ""}${sub ? ` · ${t("project.relative_dir", { path: sub })}` : ""} · ${formatTime(session.updated_at)}`),
+          `${session.workdir || ""}${sub ? ` · ${t("project.relative_dir", { path: sub })}` : ""}${session.updated_at ? " · " + formatTime(session.updated_at) : ""}`),
       );
       row.append(main, makeSourceBadge(session.source));
       row.addEventListener("click", () => showDetails(session));
@@ -2302,6 +2306,12 @@ async function renderProjectTabBody(host, root, isInbox) {
     return;
   }
   if (projectState.tab === "memory") {
+    const tasksHost = element("div", "project-task-section");
+    tasksHost.id = "project-tasks-host";
+    host.append(tasksHost);
+    await loadProjectTasksInto(tasksHost, root);
+    if (chatState.mode !== "project" || projectState.selectedRoot !== root || projectState.tab !== "memory") return;
+    host.append(element("div", "memory-section-divider"));
     host.append(element("p", "project-section-hint", t("project.memory_intro")));
     const memoryHost = element("div", "memory-panel-host");
     host.append(memoryHost);
@@ -2512,6 +2522,200 @@ function renderMemoryPanelContent(host, root) {
   }
 }
 
+async function loadProjectTasksInto(host, root) {
+  if (!host || !root || root === "none") return;
+  let result;
+  try {
+    result = await api(`/api/projects/tasks?root_path=${encodeURIComponent(root)}`);
+  } catch (error) {
+    return;
+  }
+  if (projectState.selectedRoot !== root || !host.isConnected) return;
+  projectState.tasks = result.tasks || [];
+  projectState.taskCounts = result.counts || { todo: 0, done: 0, blocked: 0 };
+  projectState.tasksEnabled = result.enabled !== false;
+  renderProjectTasksContent(host, root);
+}
+
+function renderProjectTasksContent(host, root) {
+  host.replaceChildren();
+  const panel = element("div", "task-panel");
+  const c = projectState.taskCounts || { todo: 0, done: 0, blocked: 0 };
+  const head = element("div", "project-section-head");
+  head.append(element("h3", "project-section-title", t("project.tasks_heading")));
+  head.append(element("span", "project-section-hint",
+    t("project.tasks_summary", { todo: c.todo, done: c.done, blocked: c.blocked })));
+  panel.append(head);
+  if (!projectState.tasksEnabled) {
+    panel.append(element("p", "project-section-hint", t("project.tasks_disabled_hint")));
+    host.append(panel);
+    return;
+  }
+
+  const addRow = element("div", "task-add-row");
+  const input = document.createElement("input");
+  input.type = "text";
+  input.maxLength = 500;
+  input.className = "task-add-input";
+  input.placeholder = t("project.task_add_placeholder");
+  const agentSelect = document.createElement("select");
+  agentSelect.className = "task-dispatch-select";
+  const project = projectState.projects.find((p) => p.root_path === root);
+  for (const agent of chatState.agents.filter((a) => a.available)) {
+    const opt = document.createElement("option");
+    opt.value = agent.source;
+    opt.textContent = sourceLabel(agent.source);
+    agentSelect.append(opt);
+  }
+  if (project?.default_source) agentSelect.value = project.default_source;
+  else if (chatState.selectedAgent) agentSelect.value = chatState.selectedAgent;
+  const addBtn = element("button", "button button-accent", t("project.task_add"));
+  addBtn.type = "button";
+  const submitAdd = async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    await mutateProjectTask(host, root, { action: "add", text }, addBtn);
+  };
+  addBtn.addEventListener("click", submitAdd);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      submitAdd();
+    }
+  });
+  addRow.append(input, agentSelect, addBtn);
+  panel.append(addRow);
+
+  const list = element("div", "task-list");
+  for (const task of projectState.tasks) {
+    const row = element("div", "task-row" + (task.status === "done" ? " is-done" : ""));
+    const statusSel = document.createElement("select");
+    statusSel.className = "task-status-select";
+    for (const [val, key] of [["todo", "project.task_st_todo"], ["done", "project.task_st_done"], ["blocked", "project.task_st_blocked"]]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = t(key);
+      statusSel.append(opt);
+    }
+    statusSel.value = task.status;
+    statusSel.addEventListener("change", () => {
+      mutateProjectTask(host, root, {
+        action: "status", line_no: task.line_no, status: statusSel.value, expected_text: task.text,
+      }, statusSel).catch(() => {});
+    });
+
+    const main = element("div", "task-body-main");
+    const titleSpan = element("span", "task-title-text", task.text);
+    titleSpan.title = task.text;
+    const startEdit = () => {
+      const editInput = document.createElement("input");
+      editInput.type = "text";
+      editInput.maxLength = 500;
+      editInput.className = "task-inline-input";
+      editInput.value = task.text;
+      titleSpan.replaceWith(editInput);
+      editInput.focus();
+      editInput.select();
+      let settled = false;
+      const finish = (commit) => {
+        if (settled) return;
+        settled = true;
+        const val = editInput.value.trim();
+        if (commit && val && val !== task.text) {
+          mutateProjectTask(host, root, {
+            action: "edit", line_no: task.line_no, text: val, expected_text: task.text,
+          }).catch(() => {});
+        } else {
+          renderProjectTasksContent(host, root);
+        }
+      };
+      editInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); finish(true); }
+        else if (ev.key === "Escape") { ev.preventDefault(); finish(false); }
+      });
+      editInput.addEventListener("blur", () => finish(true));
+    };
+    titleSpan.addEventListener("dblclick", startEdit);
+    main.append(titleSpan);
+
+    if (task.thread_id) {
+      const linkedLine = element("div", "task-linked-line");
+      const running = Boolean(chatState.streams[task.thread_id]) || Boolean(chatState.activity[task.thread_id]?.active);
+      const th = chatState.threads.find((x) => x.id === task.thread_id);
+      const pending = th?.approvals_pending || 0;
+      const label = running ? t("project.task_running")
+        : pending > 0 ? t("chat.approvals_pending_badge", { n: pending })
+        : (task.thread_title || t("project.task_thread_open"));
+      const chip = element("button", "chip-toggle task-linked-chip", label);
+      chip.type = "button";
+      chip.title = t("project.task_thread_open");
+      if (task.thread_exists !== false) chip.addEventListener("click", () => selectThread(task.thread_id).catch(() => {}));
+      linkedLine.append(chip);
+      main.append(linkedLine);
+    }
+
+    const actions = element("div", "task-row-actions");
+    const editBtn = element("button", "chip-toggle", t("project.task_edit"));
+    editBtn.type = "button";
+    editBtn.addEventListener("click", startEdit);
+    const dispatchBtn = element("button", "chip-toggle", task.thread_id ? t("project.task_redispatch") : t("project.task_dispatch"));
+    dispatchBtn.type = "button";
+    dispatchBtn.disabled = Boolean(task.thread_id && chatState.streams[task.thread_id]);
+    dispatchBtn.addEventListener("click", () => dispatchProjectTask(root, task, agentSelect.value || undefined));
+    const delBtn = element("button", "chip-toggle", t("project.task_remove"));
+    delBtn.type = "button";
+    delBtn.addEventListener("click", async () => {
+      if (!(await confirmDialog(t("project.task_delete_confirm", { title: task.text })))) return;
+      mutateProjectTask(host, root, { action: "remove", line_no: task.line_no, expected_text: task.text }, delBtn).catch(() => {});
+    });
+    actions.append(editBtn, dispatchBtn, delBtn);
+    row.append(statusSel, main, actions);
+    list.append(row);
+  }
+  panel.append(list);
+  host.append(panel);
+}
+
+async function mutateProjectTask(host, root, payload, button) {
+  if (button) button.disabled = true;
+  try {
+    const result = await api("/api/projects/tasks/update", {
+      method: "POST",
+      body: JSON.stringify({ root_path: root, ...payload }),
+    });
+    projectState.tasks = result.tasks || [];
+    projectState.taskCounts = result.counts || projectState.taskCounts;
+    renderProjectTasksContent(host, root);
+  } catch (error) {
+    if (error.payload?.code === "tasks_changed") {
+      showToast(error.payload.message || t("errcode.tasks_changed"));
+      await loadProjectTasksInto(host, root);
+    } else {
+      showToast(error.payload?.message || t("project.task_save_failed"));
+      if (button) button.disabled = false;
+    }
+  }
+}
+
+async function dispatchProjectTask(root, task, source) {
+  try {
+    const result = await api("/api/projects/tasks/dispatch", {
+      method: "POST",
+      body: JSON.stringify({ root_path: root, line_no: task.line_no, source }),
+    });
+    await Promise.all([loadChatThreads(), loadProjects()]);
+    if (result.warning) showToast(t("project.dispatch_manual"));
+    else showToast(t("project.dispatched"));
+    if (result.task_id) {
+      chatState.streams[result.thread.id] = { taskId: result.task_id, abort: null, cancelTimer: null, text: "", thinking: "", blocks: [] };
+    }
+    await selectThread(result.thread.id);
+    if (result.task_id) consumeTaskStream(result.thread.id).catch(() => {});
+  } catch (error) {
+    showToast(error.payload?.message || t("project.task_save_failed"));
+  }
+}
+
 function startNewThreadInProject(root) {
   if (root && root !== "none") {
     chatState.presetProjectRoot = root;
@@ -2678,6 +2882,12 @@ function startActivityPolling() {
       if (tick % 2 === 0 && chatState.mode === "project" && projectState.tab === "threads") {
         const wrap = document.getElementById("project-approvals-wrap");
         if (wrap && projectState.selectedRoot) loadProjectApprovalsInto(wrap, projectState.selectedRoot).catch(() => {});
+      }
+      if (tick % 4 === 0 && chatState.mode === "project" && projectState.tab === "memory" && !projectState.memoryEditing) {
+        const tHost = document.getElementById("project-tasks-host");
+        if (tHost && projectState.selectedRoot && projectState.selectedRoot !== "none" && !tHost.contains(document.activeElement)) {
+          loadProjectTasksInto(tHost, projectState.selectedRoot).catch(() => {});
+        }
       }
     }
   }, 4000);
@@ -3101,11 +3311,13 @@ function renderAgentSwitch(thread) {
       menu.hidden = true;
       button.disabled = true;
       try {
-        await api("/api/chat/agent", {
+        const switched = await api("/api/chat/agent", {
           method: "POST",
           body: JSON.stringify({ thread_id: thread.id, agent: agent.source }),
         });
-        showToast(t("chat.agent_switched", { agent: sourceLabel(agent.source) }));
+        const actual = switched.thread?.source || agent.source;
+        if (actual !== agent.source) showToast(t("chat.quota_switched", { agent: sourceLabel(actual) }));
+        else showToast(t("chat.agent_switched", { agent: sourceLabel(actual) }));
         const systemNote = element("div", "chat-error", t("chat.agent_switched_note", { agent: sourceLabel(agent.source) }));
         systemNote.classList.add("chat-switch-note");
         document.getElementById("chat-messages").append(systemNote);
@@ -3139,6 +3351,9 @@ async function createThread() {
       }),
     });
     chatState.presetProjectRoot = null;
+    if (result.thread.source && result.thread.source !== source) {
+      showToast(t("chat.quota_switched", { agent: sourceLabel(result.thread.source) }));
+    }
     await loadChatThreads();
     if (projectState.enabled) loadProjects().catch(() => {});
     await selectThread(result.thread.id);

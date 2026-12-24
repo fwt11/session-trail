@@ -198,6 +198,9 @@ fn router(state: SharedState) -> Router {
             "/api/projects/memory/save",
             post(projects_api::save_memory).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route("/api/projects/tasks", get(projects_api::get_tasks))
+        .route("/api/projects/tasks/update", post(projects_api::update_project_task))
+        .route("/api/projects/tasks/dispatch", post(projects_api::dispatch_project_task))
         .route("/", get(embed::index))
         .route("/styles.css", get(embed::styles_css))
         .route("/app.js", get(embed::app_js))
@@ -942,4 +945,185 @@ mod tests {
 
         std::env::set_var("PATH", &old_path);
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_task_crud_dispatch_writeback_context_and_session_dedup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PathGuard(String);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let prompt_log = home.path().join("prompts.log");
+        let py_script = r#"#!/usr/bin/env python3
+import json, sys, uuid
+LOG = r"__PROMPT_LOG__"
+def send(p):
+    sys.stdout.write(json.dumps(p, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "session/new":
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":uuid.uuid4().hex}})
+    elif m == "session/load":
+        send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt":
+        text = "".join(b.get("text","") for b in msg.get("params",{}).get("prompt",[]) if b.get("type")=="text")
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(text + "\n===NEXT===\n")
+        send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"结论：登录跳转已修复并通过测试"}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None and m:
+        send({"jsonrpc":"2.0","id":rid,"result":{}})
+"#;
+        let script = py_script.replace("__PROMPT_LOG__", &prompt_log.to_string_lossy());
+        let kimi = bin.join("kimi");
+        std::fs::write(&kimi, script).unwrap();
+        std::fs::set_permissions(&kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let _path_guard = PathGuard(old_path);
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.to_string_lossy()));
+
+        let data = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let proj = base_dir.path().join("proj");
+        let proj_sub = proj.join("sub");
+        std::fs::create_dir_all(&proj_sub).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+        let proj_norm = crate::models::normalize_path(&proj_str);
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, false, true).unwrap());
+        let client = HttpClient::new(runtime.clone()).await;
+
+        let (status, _) = client.get("/api/projects/tasks?root_path=/unregistered-xyz").await;
+        assert_eq!(status, 404);
+
+        let (status, _) = client.post("/api/projects/add", serde_json::json!({ "path": proj_str })).await;
+        assert_eq!(status, 200);
+        let (status, _) = client.post("/api/projects/memory/init", serde_json::json!({ "root_path": proj_norm })).await;
+        assert_eq!(status, 200);
+        let (status, body) = client.get(&format!("/api/projects/tasks?root_path={}", enc(&proj_norm))).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["counts"]["todo"], 1, "模板默认任务计为 todo");
+
+        let (status, body) = client.post("/api/projects/tasks/update", serde_json::json!({
+            "root_path": proj_norm, "action": "add", "text": "修复登录跳转并回归测试"
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        let line_no = body["task"]["line_no"].as_u64().unwrap() as usize;
+
+        let (status, body) = client.post("/api/projects/tasks/update", serde_json::json!({
+            "root_path": proj_norm, "action": "status", "line_no": line_no,
+            "status": "done", "expected_text": "过期内容"
+        })).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "tasks_changed");
+
+        let (status, body) = client.post("/api/projects/tasks/dispatch", serde_json::json!({
+            "root_path": proj_norm, "line_no": line_no, "source": "kimi-code"
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["started"], true, "{body}");
+        assert_eq!(body["thread"]["workdir"], proj_norm.as_str(), "派单线程工作目录为项目根");
+        let thread_id = body["thread"]["id"].as_str().unwrap().to_string();
+        let task_id = body["task_id"].as_str().unwrap().to_string();
+
+        // 等回合与收束回写完成
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let tasks_md = std::fs::read_to_string(proj.join(".session-trail/TASKS.md")).unwrap_or_default();
+            let plog = std::fs::read_to_string(&prompt_log).unwrap_or_default();
+            if tasks_md.contains("最近结论") && tasks_md.contains("登录跳转已修复并通过测试") && plog.contains("===NEXT===") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "超时未等到任务回写: tasks_md={tasks_md} plog_len={}", plog.len());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let tasks_md = std::fs::read_to_string(proj.join(".session-trail/TASKS.md")).unwrap();
+        assert!(tasks_md.contains(&format!("<!-- thread:{thread_id} -->")), "任务行带 thread 关联标记");
+        assert!(tasks_md.contains("- [ ] 修复登录跳转并回归测试"), "回写结论不擅自勾选完成");
+
+        let plog = std::fs::read_to_string(&prompt_log).unwrap();
+        let first_prompt = plog.split("===NEXT===" ).next().unwrap();
+        assert!(first_prompt.contains("项目与共享记忆路径"), "首轮 prompt 注入记忆路径说明：{first_prompt}");
+        assert!(first_prompt.contains("修复登录跳转并回归测试"), "派单首轮含任务描述");
+        assert!(!first_prompt.contains("最近结论"), "首轮前任务清单不应含最近结论");
+
+        // 库里消息行只有 user + assistant（无内部 system 行污染）
+        let msgs = runtime.store.thread_messages(&thread_id, 100).unwrap();
+        assert!(msgs.iter().all(|m| m.role == "user" || m.role == "assistant"));
+
+        // 第二轮不再重复注入项目上下文块
+        let (status, body) = client.post("/api/chat/send", serde_json::json!({
+            "thread_id": thread_id, "prompt": "再检查一遍", "attachments": []
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        let _ = task_id;
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let plog2 = std::fs::read_to_string(&prompt_log).unwrap_or_default();
+            if plog2.matches("===NEXT===").count() >= 2 {
+                let parts: Vec<&str> = plog2.split("===NEXT===").collect();
+                if parts.len() >= 3 && parts[1].contains("再检查一遍") {
+                    assert!(!parts[1].contains("项目与共享记忆路径"), "第二轮不重复注入项目上下文");
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline2, "超时未等到第二轮 prompt");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // 去重：acp_session_id 对上原生 session_id 时不重复出现在历史列表；线程隐藏后原生会话重新出现
+        let thread_now = runtime.store.get_thread(&thread_id).unwrap().unwrap();
+        let acp_sid = thread_now.acp_session_id.clone().unwrap();
+        let mk_s = |sid: &str| proj_test_session(sid, &proj_sub.to_string_lossy());
+        let mut s1 = mk_s(&acp_sid);
+        s1.source = "kimi-code".to_string();
+        let mut s2 = mk_s("unlinked-nat-1");
+        s2.source = "kimi-code".to_string();
+        runtime.store.replace_source("kimi-code", &[s1, s2], Some("fx"), "t").unwrap();
+
+        let (_, body1) = client.get(&format!("/api/sessions?workdir_tree={}&exclude_linked_threads=true&limit=50", enc(&proj_norm))).await;
+        let ids1: Vec<&str> = body1["sessions"].as_array().unwrap().iter().map(|s| s["session_id"].as_str().unwrap()).collect();
+        assert_eq!(ids1, vec!["unlinked-nat-1"], "已关联可见线程的原生会话被去重");
+
+        let (status, _) = client.post("/api/chat/threads/hide", serde_json::json!({ "thread_id": thread_id, "hidden": true })).await;
+        assert_eq!(status, 200);
+        let (_, body2) = client.get(&format!("/api/sessions?workdir_tree={}&exclude_linked_threads=true&limit=50", enc(&proj_norm))).await;
+        let mut ids2: Vec<&str> = body2["sessions"].as_array().unwrap().iter().map(|s| s["session_id"].as_str().unwrap()).collect();
+        ids2.sort();
+        assert_eq!(ids2.len(), 2, "线程隐藏后其原生会话仍在历史足迹可查: {ids2:?}");
+
+        // --no-memory 实例任务接口 409 memory_disabled
+        let home2 = tempfile::tempdir().unwrap();
+        let data2 = tempfile::tempdir().unwrap();
+        let rt2 = Arc::new(Runtime::start(home2.path(), data2.path(), false, true, false).unwrap());
+        let c2 = HttpClient::new(rt2).await;
+        let (status, _) = c2.post("/api/projects/add", serde_json::json!({ "path": proj_str })).await;
+        assert_eq!(status, 200);
+        let (status, body) = c2.post("/api/projects/tasks/update", serde_json::json!({
+            "root_path": proj_norm, "action": "add", "text": "x"
+        })).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "memory_disabled");
+    }
+
 }

@@ -144,3 +144,9 @@
   - 项目记忆三件套：只在「项目内新建对话（`/api/chat/new` 且 workdir 可解析为项目根）」与手动「初始化项目记忆」两个时机初始化（`/api/projects/add` 不主动建文件，方便先看状态再决定）；桥接只更新已存在的原生记忆文件（AGENTS.md 有则原位更新标记段，绝不自动新建 CLAUDE.md/KIMI.md）；保存走白名单文件名 + 512KB 业务上限 + 临时文件原子替换，路由 body limit 提到 1MB 以避开外层 64KB 拦截。
   - `chat/new` 自动初始化记忆已在 `chat.new` 响应前同步完成；项目概览 Tab 为「对话（含审批收件箱）/ 历史足迹（`/api/sessions?workdir_tree=`）/ 记忆与任务（预览+编辑）」。
   - 教训：rust-embed 前端嵌入重编保险 `SESSION_TRAIL_UI_HASH` 必须在源码里真实经 `env!()` 引用（已在 `server/embed.rs` 补 `UI_CONTENT_HASH` 常量），只写 `println!("cargo:rustc-env=...")` 而代码不读，rustc 不会把它算作重编条件。
+- 2026-12-24 项目中心 P0 收尾 + P1 首批落地（随 0.2.17 发布）：
+  - 两类会话去重放在 `/api/sessions` 查询参数 `exclude_linked_threads=true`（SQL `NOT EXISTS` 匹配同 source 下可见线程的 `acp_session_id`/`session_ref`，不动 `/api/sessions` 默认语义与时间线 parity）；已隐藏线程的原生会话不去重，保证归档后仍能在历史足迹找回。
+  - 项目首轮上下文（记忆路径 + 其他对话/原生会话精简 recap）只在「本回合前无用户消息」时并入 `agent_prompt`，不落 `chat_messages` system 行（不污染消息计数、交接导出与历史重放）；只注入路径不塞记忆正文（AGENTS.md 桥接已声明读取约定）；预算上限 60KB，超出保前略后。
+  - TASKS.md 任务以文件为唯一真相源：关联写 HTML 注释 `<!-- thread:<id> -->`（markdown 渲染不可见、重解析保留），前端写操作带 `expected_text` 乐观校验，不一致返回 409 `tasks_changed` 让前端刷新重试，绝不盲写覆盖 agent 并发改动。
+  - 任务回合收束回写结论放在回合函数 RAII `TaskProgressGuard::drop`（成功/失败/取消早退都覆盖），只在任务关联行下方原地更新 `  - 最近结论(...)` 子行（不刷屏），**不自动把任务勾成 `[x]`**——回合结束不等于任务已被验证完成，勾选留给用户确认。
+  - 真·额度避让：`pick_available_agent` 把 `[preferred, ...其余可执行后端（按 key 排序）]` 交给 `prefer_not_limited`；无额度快照或 preferred 未受限时保持原选择（零行为变化）；全受限返回明确错误 `all_agents_rate_limited`。应用到 `create_thread(respect_quota=true)`、`set_thread_agent` 与任务 dispatch；UI 在自动换选时提示实际 Agent。

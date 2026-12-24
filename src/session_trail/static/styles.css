@@ -1780,3 +1780,30 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 .memory-actions { display: flex; gap: 8px; margin-top: 10px; }
 .project-empty-note { padding: 20px 0; color: var(--muted); font-size: 13px; }
+
+/* ---- P1 结构化任务面板（TASKS.md 真相源）---- */
+.project-task-section { margin-bottom: 20px; }
+.task-panel { padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--white); }
+.task-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.task-add-input {
+  flex: 1 1 220px; min-height: 32px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--card); color: var(--ink); font-size: 12.5px;
+}
+.task-dispatch-select, .task-status-select {
+  min-height: 30px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--card); color: var(--ink); font-size: 11.5px;
+}
+.task-list { display: grid; gap: 6px; }
+.task-row { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--card); }
+.task-row.is-done .task-title-text { color: var(--muted); text-decoration: line-through; }
+.task-row .task-status-select { flex: none; margin-top: 1px; }
+.task-body-main { flex: 1 1 220px; min-width: 0; }
+.task-title-text { display: block; color: var(--ink); font-size: 12.5px; line-height: 1.55; word-break: break-word; cursor: text; }
+.task-linked-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.task-linked-chip { padding: 2px 8px; font-size: 11px; border-radius: 5px; }
+.task-inline-input {
+  width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid var(--forest); border-radius: 6px;
+  background: var(--white); color: var(--ink); font-size: 12.5px;
+}
+.task-row-actions { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px; }
+.memory-section-divider { border-top: 1px solid var(--hairline); margin: 22px 0 16px; }

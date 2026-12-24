@@ -331,6 +331,15 @@ impl Store {
             parameters.push(SqlValue::from(root_slash.clone()));
             parameters.push(SqlValue::from(root_slash));
         }
+        if filters.exclude_linked_threads {
+            clauses.push(
+                "NOT EXISTS (SELECT 1 FROM chat_threads ct WHERE COALESCE(ct.hidden, 0) = 0 \
+                 AND ct.source = s.source AND ( \
+                 (ct.acp_session_id IS NOT NULL AND ct.acp_session_id != '' AND ct.acp_session_id = s.session_id) OR \
+                 (ct.session_ref IS NOT NULL AND ct.session_ref != '' AND ct.session_ref = s.session_id)))"
+                    .to_string(),
+            );
+        }
         if let Some(query) = filters.query.as_deref().filter(|q| !q.is_empty()) {
             let escaped = escape_like(query);
             let pattern = format!("%{escaped}%");
@@ -2240,5 +2249,93 @@ mod tests {
         rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         let got_ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(got_ids, vec!["ap1", "ap3"], "含隐藏线程 t3 的 ap3；已决议 ap2 排除；>500 分批不报错");
+    }
+}
+
+#[cfg(test)]
+mod linked_filter_tests {
+    use crate::models::{normalize_path, ActivitySession, SessionFilter};
+    use crate::store::Store;
+
+    #[test]
+    fn exclude_linked_threads_filters_by_acp_or_session_ref_same_source_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("linked.sqlite")).unwrap();
+        let mk_thread = |id: &str, wd: &str| crate::models::ChatThread {
+            id: id.to_string(),
+            source: "kimi-code".to_string(),
+            title: format!("线程 {id}"),
+            workdir: wd.to_string(),
+            created_at: "2026-12-24T00:00:00+00:00".to_string(),
+            updated_at: "2026-12-24T00:00:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+        };
+        store.create_thread(&mk_thread("t1", "/repo")).unwrap();
+        store.create_thread(&mk_thread("t2", "/repo")).unwrap();
+        store.create_thread(&mk_thread("t3-hidden", "/repo")).unwrap();
+        store.set_thread_acp_session("t1", Some("native-1")).unwrap();
+        store.set_thread_session_ref("t2", Some("native-2")).unwrap();
+        store.set_thread_acp_session("t3-hidden", Some("native-3-hidden")).unwrap();
+        store.set_thread_hidden("t3-hidden", true).unwrap();
+
+        let mk_session = |sid: &str| ActivitySession {
+            source: "kimi-code".to_string(),
+            session_id: sid.to_string(),
+            workdir: "/repo".to_string(),
+            workdir_normalized: normalize_path("/repo"),
+            title: Some(sid.to_string()),
+            title_source: "native".to_string(),
+            created_at: None,
+            updated_at: "2026-12-24T01:00:00+00:00".to_string(),
+            additions: None,
+            deletions: None,
+            files_changed: None,
+            source_locator: format!("/tmp/{sid}.jsonl"),
+            resume_kind: "cli".to_string(),
+            resume_ref: Some(sid.to_string()),
+            source_missing: false,
+            archived: false,
+            adapter_version: 1,
+            source_fingerprint: "fp".to_string(),
+            last_scanned_at: "2026-12-24T01:00:00+00:00".to_string(),
+            group_id: None,
+        };
+        store.replace_source(
+            "kimi-code",
+            &["native-1", "native-2", "native-3-hidden", "native-unlinked"]
+                .iter()
+                .map(|sid| mk_session(sid))
+                .collect::<Vec<_>>(),
+            Some("f"),
+            "t",
+        ).unwrap();
+
+        let all = store.list_sessions(&SessionFilter {
+            workdir_tree: Some(normalize_path("/repo")),
+            limit: 50,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(all.len(), 4);
+
+        let dedup = store.list_sessions(&SessionFilter {
+            workdir_tree: Some(normalize_path("/repo")),
+            exclude_linked_threads: true,
+            limit: 50,
+            ..Default::default()
+        }).unwrap();
+        let mut ids: Vec<String> = dedup.into_iter().map(|s| s.session_id).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["native-3-hidden".to_string(), "native-unlinked".to_string()],
+            "acp_session_id 与 session_ref 都能去重；已隐藏线程对应的原生会话仍保留"
+        );
     }
 }

@@ -193,6 +193,9 @@ pub struct SessionFilter {
     /// 项目子树过滤：匹配 workdir_normalized == root 或以 "root/" 开头的目录
     #[serde(default)]
     pub workdir_tree: Option<String>,
+    /// 排除已被可见应用内对话（acp_session_id / session_ref）覆盖的原生会话
+    #[serde(default)]
+    pub exclude_linked_threads: bool,
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
@@ -216,6 +219,7 @@ impl Default for SessionFilter {
             sources: Vec::new(),
             workdir: None,
             workdir_tree: None,
+            exclude_linked_threads: false,
             query: None,
             group: None,
             hidden: None,

@@ -173,6 +173,15 @@ pub async fn sessions(
             .map(|v| crate::models::normalize_path(&v)),
         Err(response) => return response,
     };
+    let exclude_linked_threads = match one(&raw, "exclude_linked_threads") {
+        Ok(Some(value)) => match value.as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return invalid_request(),
+        },
+        Ok(None) => false,
+        Err(response) => return response,
+    };
     let text = match one(&raw, "query") {
         Ok(value) => value,
         Err(response) => return response,
@@ -199,6 +208,7 @@ pub async fn sessions(
         sources,
         workdir,
         workdir_tree,
+        exclude_linked_threads,
         query: text,
         limit,
         offset,

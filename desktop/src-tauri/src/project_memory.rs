@@ -339,3 +339,393 @@ mod tests {
         assert!(wd.join("CLAUDE.md").is_file() && wd.join("KIMI.md").is_file(), "显式完整桥接才创建缺失文件");
     }
 }
+
+// ---- 结构化任务（TASKS.md 为唯一真相源）----
+
+use serde::Serialize;
+
+pub const TASK_LINK_PREFIX: &str = "<!-- thread:";
+const TASK_NOTE_PREFIX: &str = "- 最近结论(";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskItem {
+    /// 文件中的 1-based 行号（写回时的定位依据）
+    pub line_no: usize,
+    pub status: String,
+    pub text: String,
+    pub thread_id: Option<String>,
+}
+
+pub fn parse_task_line(line_no: usize, line: &str) -> Option<TaskItem> {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    let bullet = chars.next()?;
+    if bullet != '-' && bullet != '*' {
+        return None;
+    }
+    if chars.next()? != ' ' {
+        return None;
+    }
+    if chars.next()? != '[' {
+        return None;
+    }
+    let mark = chars.next()?;
+    if chars.next()? != ']' {
+        return None;
+    }
+    let status = match mark {
+        ' ' => "todo",
+        'x' | 'X' => "done",
+        '!' => "blocked",
+        _ => return None,
+    };
+    if chars.next()? != ' ' {
+        return None;
+    }
+    let rest: String = chars.collect();
+    let rest_trimmed = rest.trim_end();
+    let mut text = rest_trimmed.to_string();
+    let mut thread_id = None;
+    if let Some(start) = rest_trimmed.rfind(TASK_LINK_PREFIX) {
+        if let Some(rel_end) = rest_trimmed[start..].find("-->") {
+            let end = start + rel_end + 3;
+            if end == rest_trimmed.len() {
+                let id_start = start + TASK_LINK_PREFIX.len();
+                let raw_id = rest_trimmed[id_start..start + rel_end].trim();
+                if !raw_id.is_empty()
+                    && raw_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    thread_id = Some(raw_id.to_string());
+                    text = rest_trimmed[..start].trim_end().to_string();
+                }
+            }
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some(TaskItem {
+        line_no,
+        status: status.to_string(),
+        text,
+        thread_id,
+    })
+}
+
+fn strip_thread_marker(line: &str) -> String {
+    if let Some(start) = line.rfind(TASK_LINK_PREFIX) {
+        if line[start..].contains("-->") {
+            let end = start + line[start..].find("-->").unwrap() + 3;
+            if line[end..].trim().is_empty() {
+                return line[..start].trim_end().to_string();
+            }
+        }
+    }
+    line.to_string()
+}
+
+fn read_task_lines(workdir: &Path) -> Vec<String> {
+    std::fs::read_to_string(resolve_memory_dir(workdir).join(TASKS_FILE))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn write_task_lines(workdir: &Path, lines: &[String]) -> Result<(), &'static str> {
+    let mut content = lines.join("\n");
+    content.push('\n');
+    write_memory_file(workdir, TASKS_FILE, &content).map(|_| ())
+}
+
+pub fn read_tasks(workdir: &Path) -> Vec<TaskItem> {
+    read_task_lines(workdir)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| parse_task_line(i + 1, line))
+        .collect()
+}
+
+pub fn tasks_payload(workdir: &Path) -> Value {
+    let path = resolve_memory_dir(workdir).join(TASKS_FILE);
+    let exists = path.is_file();
+    let mtime_ms: Option<i64> = path
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    let tasks = read_tasks(workdir);
+    let todo = tasks.iter().filter(|t| t.status == "todo").count();
+    let done = tasks.iter().filter(|t| t.status == "done").count();
+    let blocked = tasks.iter().filter(|t| t.status == "blocked").count();
+    serde_json::json!({
+        "exists": exists,
+        "path": path.to_string_lossy(),
+        "mtime_ms": mtime_ms,
+        "tasks": tasks,
+        "counts": { "todo": todo, "done": done, "blocked": blocked },
+    })
+}
+
+fn clean_task_text(text: &str) -> Result<String, &'static str> {
+    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = cleaned.chars().take(500).collect();
+    if cleaned.is_empty() {
+        return Err("task text required");
+    }
+    if cleaned.contains("<!--") || cleaned.contains("-->") {
+        return Err("invalid task text");
+    }
+    Ok(cleaned)
+}
+
+pub fn add_task(workdir: &Path, text: &str) -> Result<TaskItem, &'static str> {
+    let clean = clean_task_text(text)?;
+    if !workdir.is_dir() {
+        return Err("workdir does not exist");
+    }
+    if !resolve_memory_dir(workdir).join(TASKS_FILE).is_file() {
+        ensure_project_memory(workdir);
+    }
+    let mut lines = read_task_lines(workdir);
+    let indent = "- [ ] ";
+    lines.push(format!("{indent}{clean}"));
+    write_task_lines(workdir, &lines)?;
+    Ok(parse_task_line(lines.len(), lines.last().unwrap()).unwrap())
+}
+
+fn locate_task_line(lines: &[String], line_no: usize) -> Result<usize, &'static str> {
+    if line_no == 0 || line_no > lines.len() {
+        return Err("task_not_found");
+    }
+    let idx = line_no - 1;
+    if parse_task_line(line_no, &lines[idx]).is_none() {
+        return Err("task_not_found");
+    }
+    Ok(idx)
+}
+
+fn status_symbol(status: &str) -> Result<char, &'static str> {
+    match status {
+        "todo" => Ok(' '),
+        "done" => Ok('x'),
+        "blocked" => Ok('!'),
+        _ => Err("invalid status"),
+    }
+}
+
+fn set_line_status_symbol(line: &str, symbol: char) -> String {
+    let byte_offset = line.len() - line.trim_start().len();
+    let rel = &line[byte_offset..];
+    let bracket = rel.find('[').unwrap_or(2);
+    let pos = byte_offset + bracket + 1;
+    if pos < line.len() {
+        let mut out = String::with_capacity(line.len());
+        out.push_str(&line[..pos]);
+        out.push(symbol);
+        out.push_str(&line[pos + 1..]);
+        out
+    } else {
+        line.to_string()
+    }
+}
+
+pub fn set_task_status(
+    workdir: &Path,
+    line_no: usize,
+    expected_text: Option<&str>,
+    status: &str,
+) -> Result<TaskItem, &'static str> {
+    let symbol = status_symbol(status)?;
+    let mut lines = read_task_lines(workdir);
+    let idx = locate_task_line(&lines, line_no)?;
+    let current = parse_task_line(line_no, &lines[idx]).unwrap();
+    if let Some(expected) = expected_text {
+        if current.text != expected {
+            return Err("tasks_changed");
+        }
+    }
+    lines[idx] = set_line_status_symbol(&lines[idx], symbol);
+    write_task_lines(workdir, &lines)?;
+    Ok(parse_task_line(line_no, &lines[idx]).unwrap())
+}
+
+pub fn edit_task(
+    workdir: &Path,
+    line_no: usize,
+    expected_text: Option<&str>,
+    new_text: &str,
+) -> Result<TaskItem, &'static str> {
+    let clean = clean_task_text(new_text)?;
+    let mut lines = read_task_lines(workdir);
+    let idx = locate_task_line(&lines, line_no)?;
+    let current = parse_task_line(line_no, &lines[idx]).unwrap();
+    if let Some(expected) = expected_text {
+        if current.text != expected {
+            return Err("tasks_changed");
+        }
+    }
+    let line = &lines[idx];
+    let close_bracket = line.find(']').ok_or("task_not_found")?;
+    let head = &line[..close_bracket + 1];
+    let suffix = if let Some(start) = line.rfind(TASK_LINK_PREFIX) {
+        format!(" {}", &line[start..])
+    } else {
+        String::new()
+    };
+    lines[idx] = format!("{head} {clean}{suffix}");
+    write_task_lines(workdir, &lines)?;
+    Ok(parse_task_line(line_no, &lines[idx]).unwrap())
+}
+
+pub fn remove_task(
+    workdir: &Path,
+    line_no: usize,
+    expected_text: Option<&str>,
+) -> Result<(), &'static str> {
+    let mut lines = read_task_lines(workdir);
+    let idx = locate_task_line(&lines, line_no)?;
+    let current = parse_task_line(line_no, &lines[idx]).unwrap();
+    if let Some(expected) = expected_text {
+        if current.text != expected {
+            return Err("tasks_changed");
+        }
+    }
+    lines.remove(idx);
+    write_task_lines(workdir, &lines)?;
+    Ok(())
+}
+
+pub fn link_task_to_thread(
+    workdir: &Path,
+    line_no: usize,
+    thread_id: &str,
+) -> Result<TaskItem, &'static str> {
+    if thread_id.is_empty()
+        || !thread_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("invalid thread id");
+    }
+    let mut lines = read_task_lines(workdir);
+    let idx = locate_task_line(&lines, line_no)?;
+    let base = strip_thread_marker(&lines[idx]);
+    lines[idx] = format!("{base} {TASK_LINK_PREFIX}{thread_id} -->");
+    write_task_lines(workdir, &lines)?;
+    Ok(parse_task_line(line_no, &lines[idx]).unwrap())
+}
+
+/// 回合收束回写：把该线程最近结论写进关联任务的子条目（原地替换上一次结论，不无限追加）。
+/// 不改勾选状态——一次回合结束不等于任务已被验证完成，勾选由用户确认。
+pub fn writeback_task_conclusion(workdir: &Path, thread_id: &str, summary: &str) -> bool {
+    let clean: String = summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect();
+    if clean.is_empty() {
+        return false;
+    }
+    let mut lines = read_task_lines(workdir);
+    let Some(idx) = (0..lines.len()).find(|i| {
+        parse_task_line(i + 1, &lines[*i])
+            .and_then(|t| t.thread_id)
+            .as_deref()
+            == Some(thread_id)
+    }) else {
+        return false;
+    };
+    let parent_indent: String = lines[idx]
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .collect();
+    let child_prefix = format!("{parent_indent}  {TASK_NOTE_PREFIX}");
+    let mut remove_idx: Vec<usize> = Vec::new();
+    let mut j = idx + 1;
+    while j < lines.len() {
+        if lines[j].starts_with(&child_prefix) {
+            remove_idx.push(j);
+            j += 1;
+        } else if lines[j].starts_with(&format!("{parent_indent}  ")) && !lines[j].trim_start().starts_with("- [") {
+            // 跳过任务下方其它非勾选缩进子行（保持相对位置，结论放最前）
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    for i in remove_idx.into_iter().rev() {
+        lines.remove(i);
+    }
+    let stamp = chrono::Local::now().format("%m-%d %H:%M").to_string();
+    let note_line = format!("{child_prefix}{stamp}）：{clean}");
+    lines.insert(idx + 1, note_line);
+    write_task_lines(workdir, &lines).is_ok()
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+
+    #[test]
+    fn tasks_parse_mutate_guard_link_and_writeback() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        ensure_project_memory(wd);
+        let initial = read_tasks(wd);
+        assert_eq!(initial.len(), 1, "HTML 注释里的语法示例不能被解析成任务");
+        assert_eq!(initial[0].text, "阅读交接简报与全量记录，确认任务现状");
+
+        let t1 = add_task(wd, "实现登录\n修复 token 刷新").unwrap();
+        assert_eq!(t1.line_no, initial[0].line_no + 1);
+        assert_eq!(t1.text, "实现登录 修复 token 刷新", "任务文本内换行折叠为空格");
+        let t2 = add_task(wd, "补端到端测试").unwrap();
+
+        assert_eq!(
+            set_task_status(wd, t1.line_no, Some("过期文本"), "done"),
+            Err("tasks_changed"),
+            "expected_text 不一致时拒绝盲写"
+        );
+        let done = set_task_status(wd, t1.line_no, Some(&t1.text), "done").unwrap();
+        assert_eq!(done.status, "done");
+        let blocked = set_task_status(wd, t2.line_no, Some(&t2.text), "blocked").unwrap();
+        assert_eq!(blocked.status, "blocked");
+        assert_eq!(
+            set_task_status(wd, t1.line_no, None, "bad-status"),
+            Err("invalid status"),
+            "非法状态枚举被拒绝"
+        );
+
+        let linked = link_task_to_thread(wd, t2.line_no, "abc123def456").unwrap();
+        assert_eq!(linked.thread_id.as_deref(), Some("abc123def456"));
+        let linked2 = link_task_to_thread(wd, t2.line_no, "zzz999888777").unwrap();
+        assert_eq!(linked2.thread_id.as_deref(), Some("zzz999888777"), "重复派单替换旧 thread 标记而不叠加");
+
+        let edited = edit_task(wd, t2.line_no, None, "补端到端测试（含浏览器截图）").unwrap();
+        assert_eq!(edited.thread_id.as_deref(), Some("zzz999888777"), "编辑文本保留 thread 关联标记");
+        assert_eq!(edited.text, "补端到端测试（含浏览器截图）");
+
+        assert!(writeback_task_conclusion(wd, "zzz999888777", "第一版 已完成\n验证通过"));
+        assert!(writeback_task_conclusion(wd, "zzz999888777", "第二版 已修复边界问题"));
+        let raw = std::fs::read_to_string(resolve_memory_dir(wd).join(TASKS_FILE)).unwrap();
+        assert_eq!(raw.matches(TASK_NOTE_PREFIX).count(), 1, "同一任务结论原地更新不刷屏");
+        assert!(raw.contains("第二版 已修复边界问题") && !raw.contains("第一版"));
+        assert!(!writeback_task_conclusion(wd, "unlinked-thread", "无关线程"), "未关联任务不回写");
+
+        let after = tasks_payload(wd);
+        assert_eq!(after["counts"]["todo"], 1, "模板自带默认任务仍为 todo");
+        assert_eq!(after["counts"]["done"], 1);
+        assert_eq!(after["counts"]["blocked"], 1);
+
+        remove_task(wd, t2.line_no, Some("补端到端测试（含浏览器截图）")).unwrap();
+        assert_eq!(read_tasks(wd).len(), 2, "剩模板默认任务与已完成的 t1");
+        assert_eq!(
+            remove_task(wd, 999, None),
+            Err("task_not_found"),
+            "越界行号安全返回错误"
+        );
+    }
+}

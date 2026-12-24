@@ -23,7 +23,7 @@ fn chat_unavailable() -> Response {
     response
 }
 
-fn chat_error(message: &str) -> Response {
+pub(super) fn chat_error(message: &str) -> Response {
     let mut payload = serde_json::json!({"status": "unavailable", "message": message});
     // 错误码化（阶段 1，渐进）：已知错误串补稳定 code，前端按 errcode.* 显示本地化文案。
     // 键必须与 manager.rs 里的错误字面量保持一致。
@@ -48,6 +48,7 @@ fn error_code_for(message: &str) -> Option<&'static str> {
             Some("overlay_no_layers")
         }
         "chat unsupported for source" => Some("source_unsupported"),
+        "all available agents are currently rate-limited" => Some("all_agents_rate_limited"),
         _ => None,
     }
 }
