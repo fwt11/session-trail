@@ -202,6 +202,10 @@ fn router(state: SharedState) -> Router {
         .route("/api/projects/tasks/update", post(projects_api::update_project_task))
         .route("/api/projects/tasks/dispatch", post(projects_api::dispatch_project_task))
         .route("/api/projects/memory/organize", post(projects_api::organize_memory))
+        .route("/api/projects/worktree/list", get(projects_api::list_worktrees))
+        .route("/api/projects/worktree/add", post(projects_api::add_worktree))
+        .route("/api/chat/steer", post(chat_api::chat_steer))
+        .route("/api/chat/steers", get(chat_api::chat_steers))
         .route("/", get(embed::index))
         .route("/styles.css", get(embed::styles_css))
         .route("/app.js", get(embed::app_js))
@@ -1237,4 +1241,386 @@ for l in sys.stdin:
         assert_eq!(body["code"], "memory_disabled");
     }
 
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_path_project_dir_requires_known_existing_project() {
+        use std::os::unix::fs::PermissionsExt;
+        struct PathGuard(String);
+        impl Drop for PathGuard {
+            fn drop(&mut self) { std::env::set_var("PATH", &self.0); }
+        }
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("proj-open");
+        let other = base.path().join("other-dir");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt).await;
+
+        let stub_bin = base.path().join("stub-bin");
+        std::fs::create_dir_all(&stub_bin).unwrap();
+        let marker = base.path().join("xdg-open-arg.txt");
+        let xdg = stub_bin.join("xdg-open");
+        std::fs::write(&xdg, format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()));
+
+        let (status, _) = c.post("/api/open-path", serde_json::json!({ "target": "project_dir", "path": other.to_string_lossy() })).await;
+        assert_eq!(status, 403, "未登记/非项目列表目录不能通过 project_dir 打开");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!marker.exists(), "被拒绝的 open-path 不得调用 xdg-open");
+
+        let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": proj.to_string_lossy() })).await;
+        assert_eq!(status, 200);
+        let (status, body) = c.post("/api/open-path", serde_json::json!({ "target": "project_dir", "path": proj.to_string_lossy() })).await;
+        assert_eq!(status, 200, "{body}");
+        let mut got = String::new();
+        for _ in 0..20 {
+            if let Ok(s) = std::fs::read_to_string(&marker) {
+                got = s;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(got, crate::models::normalize_path(&proj.to_string_lossy()));
+
+        let missing = base.path().join("missing-proj");
+        std::fs::create_dir_all(&missing).unwrap();
+        c.post("/api/projects/add", serde_json::json!({ "path": missing.to_string_lossy() })).await;
+        std::fs::remove_dir_all(&missing).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let (status, _) = c.post("/api/open-path", serde_json::json!({ "target": "project_dir", "path": missing.to_string_lossy() })).await;
+        assert_eq!(status, 400);
+        assert!(!missing.exists(), "project_dir 打开不存在的目录不得重建目录");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_endpoints_list_add_and_security_guards() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git_run(&["init", "-b", "main"]);
+        git_run(&["config", "user.email", "t@example.com"]);
+        git_run(&["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_run(&["add", "."]);
+        git_run(&["commit", "-m", "init"]);
+        git_run(&["branch", "feat-existing"]);
+        let used_wt = base.path().join("wt-used");
+        let used_str = used_wt.to_string_lossy().into_owned();
+        git_run(&["worktree", "add", "-b", "feat-used", &used_str]);
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt).await;
+        let repo_str = repo.to_string_lossy().into_owned();
+        let repo_norm = crate::models::normalize_path(&repo_str);
+        let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": repo_str })).await;
+        assert_eq!(status, 200);
+
+        let enc_root = urlencoding_lite(&repo_norm);
+        let (status, body) = c.get(&format!("/api/projects/worktree/list?root_path={enc_root}")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["is_git"], true);
+        assert_eq!(body["worktrees"].as_array().unwrap().len(), 2);
+        let branches: Vec<&str> = body["branches"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(branches.contains(&"feat-existing") && branches.contains(&"feat-used"));
+        let avail: Vec<&str> = body["available_branches"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(avail.contains(&"feat-existing") && !avail.contains(&"feat-used"), "已检出的分支不可再检出到新 worktree");
+
+        for bad_branch in ["-b", "--force", "bad branch", "bad..branch"] {
+            let (status, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+                "root_path": repo_norm, "mode": "new", "branch": bad_branch, "path": base.path().join("wt-bad").to_string_lossy()
+            })).await;
+            assert_eq!(status, 400, "非法分支名必须拒绝: {bad_branch}");
+        }
+        let inside = repo.join("nested-wt");
+        let (status, body) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "new", "branch": "feat/nested", "path": inside.to_string_lossy()
+        })).await;
+        assert_eq!(status, 400, "禁止建在仓库内部目录: {body}");
+        let existing_dir = base.path().join("existing-target");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let (status, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "new", "branch": "feat/existing", "path": existing_dir.to_string_lossy()
+        })).await;
+        assert_eq!(status, 409);
+
+        let wt1 = base.path().join("wt-alpha");
+        let (status, body) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "new", "branch": "feat/wt-alpha", "path": wt1.to_string_lossy(), "base_ref": "main"
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        let wt1_norm = crate::models::normalize_path(&wt1.to_string_lossy());
+        assert_eq!(body["project"]["root_path"], wt1_norm.as_str());
+        assert_eq!(body["project"]["git_branch"], "feat/wt-alpha");
+        assert_eq!(body["project"]["name"], "repo / feat/wt-alpha");
+        assert!(wt1.join(".git").is_file(), "linked worktree 应有 .git 文件");
+        assert!(wt1.join(".session-trail/TASKS.md").is_file(), "worktree 项目应初始化记忆目录");
+
+        let wt2 = base.path().join("wt-existing");
+        let (status, body) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "existing", "branch": "feat-existing", "path": wt2.to_string_lossy()
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project"]["git_branch"], "feat-existing");
+
+        let wt_busy = base.path().join("wt-busy-branch");
+        let (status, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "existing", "branch": "feat-used", "path": wt_busy.to_string_lossy()
+        })).await;
+        assert_eq!(status, 409, "已检出分支 git 会拒绝并返回错误");
+
+        let (status, plist) = c.get("/api/projects").await;
+        assert_eq!(status, 200);
+        assert!(plist["projects"].as_array().unwrap().iter().any(|p| p["root_path"] == wt1_norm.as_str()));
+    }
+
+    #[cfg(unix)]
+    fn urlencoding_lite(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
+
+    fn write_steer_fake_agent(base: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = base.join("steer_fake_agent.py");
+        let py = r#"#!/usr/bin/env python3
+import sys, json, threading, time
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def delayed(sec, fn):
+    def run():
+        time.sleep(sec)
+        fn()
+    threading.Thread(target=run, daemon=True).start()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    mid = m.get("id")
+    method = m.get("method")
+    params = m.get("params", {}) or {}
+    sid = params.get("sessionId") or "steer-sess-1"
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":sid if params.get("sessionId") else "sess-" + str(mid)}})
+    elif method == "session/load":
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+    elif method == "session/set_config_option" or method == "session/set_mode":
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+    elif method == "session/steer":
+        cid = params.get("clientUserMessageId", "")
+        blocks = params.get("contentBlocks", [])
+        stext = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        send({"jsonrpc":"2.0","id":mid,"result":{"steered": True}})
+        def echo_steer(stext=stext, cid=cid):
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-x","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":stext},"_meta":{"codebuddy.ai/messageId":cid}}}})
+        delayed(0.3, echo_steer)
+    elif method == "session/prompt":
+        txt = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        if "CASE_CB_SLOW" in txt:
+            def cb_main(mid=mid):
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CB_MAIN_DONE"}}}})
+                send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+            delayed(1.8, cb_main)
+        elif "CASE_KIMI_SLOW" in txt:
+            def kimi_main(mid=mid):
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"KIMI_MAIN_DONE"}}}})
+                send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+            delayed(0.7, kimi_main)
+        elif "CASE_CLAUDE_SLOW" in txt:
+            def claude_main(mid=mid):
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CLAUDE_MAIN_DONE"}}}})
+                send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+            delayed(2.5, claude_main)
+        else:
+            def reply(mid=mid, txt=txt):
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"FOLLOWUP:" + txt}}}})
+                send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+            delayed(0.15, reply)
+    elif mid is not None and method:
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+"#;
+        std::fs::write(&script, py).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    async fn start_steer_thread(c: &HttpClient, source: &str, workdir: &std::path::Path, marker_prompt: &str) -> String {
+        let (status, body) = c.post("/api/chat/new", serde_json::json!({
+            "source": source, "workdir": workdir.to_string_lossy(), "respect_quota": false
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        let tid = body["thread"]["id"].as_str().unwrap().to_string();
+        let (status, body) = c.post("/api/chat/send", serde_json::json!({ "thread_id": tid, "prompt": marker_prompt })).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["task_id"].as_str().is_some());
+        tid
+    }
+
+    async fn thread_has_assistant_text(c: &HttpClient, tid: &str, needle: &str) -> Option<Value> {
+        for _ in 0..50 {
+            let (_, body) = c.get(&format!("/api/chat/thread?id={tid}")).await;
+            if let Some(msgs) = body["messages"].as_array() {
+                if msgs.iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains(needle)) {
+                    return Some(body);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_codebuddy_consumes_on_user_chunk_before_main_turn_finishes() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("proj-cb");
+        std::fs::create_dir_all(&proj).unwrap();
+        let script = write_steer_fake_agent(base.path());
+        // create_thread 探测可执行文件用 kimi 名 stub
+        let bin = base.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["codebuddy", "kimi", "claude", "claude-agent-acp"] {
+            std::fs::copy(&script, bin.join(name)).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        rt.chat.as_ref().unwrap().test_acp_override.lock().unwrap().replace(vec![script.to_string_lossy().into_owned()]);
+
+        let tid = start_steer_thread(&c, "codebuddy", &proj, "CASE_CB_SLOW").await;
+        let (status, body) = c.post("/api/chat/steer", serde_json::json!({ "thread_id": tid, "prompt": "CB_STEER_BODY_9911" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["steers"][0]["kind"], "native_steer", "{body}");
+
+        // 等 1.0s：codebuddy 的 user_message_chunk 在 ~0.3s 到达，而主回合 1.8s 才结束
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        let (_, steers) = c.get(&format!("/api/chat/steers?thread_id={tid}")).await;
+        assert_eq!(steers["steers"].as_array().unwrap().len(), 0, "模型接收（user_message_chunk）后插话卡应立即撤下");
+
+        let full = thread_has_assistant_text(&c, &tid, "CB_MAIN_DONE").await.expect("主回合完成");
+        let (_, s_after) = c.get(&format!("/api/chat/steers?thread_id={tid}")).await;
+        for _ in 0..30 {
+            if s_after["active_task_id"].is_null() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let r = c.get(&format!("/api/chat/steers?thread_id={tid}")).await;
+            if r.1["active_task_id"].is_null() { break; }
+        }
+        let (_, s_final) = c.get(&format!("/api/chat/steers?thread_id={tid}")).await;
+        assert!(s_final["active_task_id"].is_null(), "主回合 prompt RPC 必须真正完成收束而非卡在等待");
+        let user_count = full["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["text"] == "CB_STEER_BODY_9911").count();
+        assert_eq!(user_count, 1, "插话用户消息只落库一次");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_claude_concurrent_prompt_and_kimi_queue_turn_fallback() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let script = write_steer_fake_agent(base.path());
+        let bin = base.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["kimi", "claude", "codebuddy", "claude-agent-acp"] {
+            std::fs::copy(&script, bin.join(name)).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        rt.chat.as_ref().unwrap().test_acp_override.lock().unwrap().replace(vec![script.to_string_lossy().into_owned()]);
+
+        // 1) claude-code：并发 session/prompt 立即 resolve → 卡片随 RPC 完成撤下
+        let proj_claude = base.path().join("proj-claude");
+        std::fs::create_dir_all(&proj_claude).unwrap();
+        let tid_c = start_steer_thread(&c, "claude-code", &proj_claude, "CASE_CLAUDE_SLOW").await;
+        let (status, body) = c.post("/api/chat/steer", serde_json::json!({ "thread_id": tid_c, "prompt": "CLAUDE_STEER_BODY" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["steers"][0]["kind"], "native_prompt", "{body}");
+        let full_c = thread_has_assistant_text(&c, &tid_c, "FOLLOWUP:CLAUDE_STEER_BODY").await.expect("claude 并发 prompt 回复落库");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (_, s_c) = c.get(&format!("/api/chat/steers?thread_id={tid_c}")).await;
+        assert_eq!(s_c["steers"].as_array().unwrap().len(), 0, "并发 prompt 回应后卡片撤下");
+        assert!(full_c["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains("CLAUDE_MAIN_DONE")));
+
+        // 2) kimi-code：不支持并发 → 本地多条排队，主回合结束后合并为新回合且用户消息不重复落库
+        let proj_kimi = base.path().join("proj-kimi");
+        std::fs::create_dir_all(&proj_kimi).unwrap();
+        let tid_k = start_steer_thread(&c, "kimi-code", &proj_kimi, "CASE_KIMI_SLOW").await;
+        c.post("/api/chat/steer", serde_json::json!({ "thread_id": tid_k, "prompt": "KIMI_QUEUE_A" })).await;
+        let (status, body) = c.post("/api/chat/steer", serde_json::json!({ "thread_id": tid_k, "prompt": "KIMI_QUEUE_B" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["steers"].as_array().unwrap().len(), 2, "当前回合未结束时两条都保持排队");
+
+        let full_k = thread_has_assistant_text(&c, &tid_k, "FOLLOWUP:KIMI_QUEUE_A").await.expect("本地排队自动发出并回复");
+        // 等二轮收束落盘完
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let (_, detail_k) = c.get(&format!("/api/chat/thread?id={tid_k}")).await;
+        let msgs = detail_k["messages"].as_array().unwrap();
+        let user_a = msgs.iter().filter(|m| m["role"] == "user" && m["text"] == "KIMI_QUEUE_A").count();
+        let user_b = msgs.iter().filter(|m| m["role"] == "user" && m["text"] == "KIMI_QUEUE_B").count();
+        assert_eq!(user_a, 1, "排队插话 A 的用户行不得重复落库: {full_k}");
+        assert_eq!(user_b, 1, "排队插话 B 的用户行不得重复落库");
+        let combined_sent = msgs.iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains("KIMI_QUEUE_A") && m["text"].as_str().unwrap_or("").contains("KIMI_QUEUE_B"));
+        assert!(combined_sent, "多条排队消息应在同一续回合合并下发: {msgs:?}");
+        let (_, s_k2) = c.get(&format!("/api/chat/steers?thread_id={tid_k}")).await;
+        assert!(s_k2["active_task_id"].is_null(), "kimi 排队续回合应真正完成收束");
+        let (_, s_k) = c.get(&format!("/api/chat/steers?thread_id={tid_k}")).await;
+        assert_eq!(s_k["steers"].as_array().unwrap().len(), 0);
+    }
 }
+

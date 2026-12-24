@@ -1,7 +1,7 @@
 //! 项目工作区 HTTP 端点（Rust 桌面版专属，前端以 status.project_actions 探测）。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
@@ -57,7 +57,7 @@ fn manual_roots(state: &SharedState) -> Vec<String> {
     projects::load_manual_roots(&state.runtime.store).unwrap_or_default()
 }
 
-fn known_project_root(state: &SharedState, raw_root: &str) -> Option<String> {
+pub(crate) fn known_project_root(state: &SharedState, raw_root: &str) -> Option<String> {
     let norm = normalize_path(raw_root);
     if norm.is_empty() || projects::is_non_project_root(&norm, &projects::home_normalized()) {
         return None;
@@ -741,4 +741,239 @@ pub async fn organize_memory(
         }
     }
     json_response(out)
+}
+
+pub async fn list_worktrees(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = super::api::parse_query(raw.as_deref());
+    let Some(root_raw) = query.get("root_path").and_then(|v| v.first()).map(String::as_str) else {
+        return invalid();
+    };
+    let Some(root) = known_project_root(&state, root_raw) else {
+        return not_found();
+    };
+    if !projects::is_git_workdir(&root) {
+        return json_response(serde_json::json!({
+            "is_git": false,
+            "worktrees": [],
+            "branches": [],
+            "available_branches": [],
+        }));
+    }
+    match projects::list_git_worktrees(&root) {
+        Ok(list) => {
+            let branches = projects::list_git_branches(&root);
+            let used: std::collections::HashSet<&str> = list
+                .iter()
+                .filter_map(|w| w.branch.as_deref())
+                .collect();
+            let available_branches: Vec<String> = branches
+                .iter()
+                .filter(|b| !used.contains(b.as_str()))
+                .cloned()
+                .collect();
+            let items: Vec<Value> = list
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    serde_json::json!({
+                        "path": w.path,
+                        "branch": w.branch,
+                        "head": w.head,
+                        "detached": w.detached,
+                        "is_main": i == 0,
+                        "is_current": w.path == root,
+                    })
+                })
+                .collect();
+            json_response(serde_json::json!({
+                "is_git": true,
+                "worktrees": items,
+                "branches": branches,
+                "available_branches": available_branches,
+            }))
+        }
+        Err(error) => error_response(StatusCode::BAD_REQUEST, "worktree_list_failed", &error),
+    }
+}
+
+fn valid_worktree_branch_arg(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 120
+        && !value.starts_with('-')
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub async fn add_worktree(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(payload) = body.as_object() else {
+        return invalid();
+    };
+    let Some(raw_root) = payload.get("root_path").and_then(Value::as_str) else {
+        return invalid();
+    };
+    let Some(root) = known_project_root(&state, raw_root) else {
+        return not_found();
+    };
+    if !projects::is_git_workdir(&root) {
+        return error_response(StatusCode::BAD_REQUEST, "not_git_repo", "not a git repository");
+    }
+    let branch = payload
+        .get("branch")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !valid_worktree_branch_arg(branch) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_branch", "invalid branch name");
+    }
+    let mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("new");
+    if mode != "new" && mode != "existing" {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_mode", "mode must be new or existing");
+    }
+    let check_ref = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["check-ref-format", "--branch", branch])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    match check_ref {
+        Ok(out) if out.status.success() => {}
+        _ => return error_response(StatusCode::BAD_REQUEST, "invalid_branch", "invalid branch name"),
+    }
+
+    let base_ref = payload
+        .get("base_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD");
+    if !valid_worktree_branch_arg(base_ref) || base_ref.len() > 200 {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_base_ref", "invalid base ref");
+    }
+
+    let Some(raw_target) = payload.get("path").and_then(Value::as_str).map(str::trim) else {
+        return invalid();
+    };
+    if raw_target.len() > 1000 || !Path::new(raw_target).is_absolute() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_worktree_path", "worktree path must be absolute");
+    }
+    let target_norm = normalize_path(raw_target);
+    if projects::is_non_project_root(&target_norm, &projects::home_normalized()) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_worktree_path", "invalid worktree path");
+    }
+    if target_norm == root || target_norm.starts_with(&format!("{root}/")) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "worktree_inside_repo",
+            "worktree must be outside the main repository directory",
+        );
+    }
+    let target_path = PathBuf::from(&target_norm);
+    if target_path.exists() {
+        return error_response(
+            StatusCode::CONFLICT,
+            "worktree_path_exists",
+            "target directory already exists",
+        );
+    }
+    let parent_ok = target_path
+        .parent()
+        .map(|p| p.is_dir())
+        .unwrap_or(false);
+    if !parent_ok {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "worktree_parent_missing",
+            "parent directory does not exist",
+        );
+    }
+
+    let verify_base = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "--verify", "--quiet", base_ref])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    if !matches!(verify_base, Ok(ref out) if out.status.success()) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_base_ref", "base ref not found");
+    }
+
+    let mut args: Vec<String> = vec![
+        "-C".to_string(),
+        root.clone(),
+        "worktree".to_string(),
+        "add".to_string(),
+    ];
+    if mode == "new" {
+        args.push("-b".to_string());
+        args.push(branch.to_string());
+        args.push(target_norm.clone());
+        args.push(base_ref.to_string());
+    } else {
+        args.push(target_norm.clone());
+        args.push(branch.to_string());
+    }
+    let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new("git")
+            .args(&args_refs)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output(),
+    )
+    .await;
+    let output = match run {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "worktree_add_failed", &e.to_string()),
+        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "worktree_add_timeout", "git worktree add timed out"),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("git worktree add failed");
+        let msg: String = msg.chars().take(300).collect();
+        return error_response(StatusCode::CONFLICT, "worktree_add_failed", &msg);
+    }
+
+    let existing_target_meta = state.runtime.store.get_project_meta(&target_norm).ok().flatten();
+    let parent_meta = state.runtime.store.get_project_meta(&root).ok().flatten();
+    let now = now_iso();
+    let meta = ProjectMeta {
+        root_path: target_norm.clone(),
+        name: existing_target_meta.as_ref().and_then(|m| m.name.clone()),
+        pinned: false,
+        archived: false,
+        default_source: existing_target_meta
+            .as_ref()
+            .and_then(|m| m.default_source.clone())
+            .or_else(|| parent_meta.as_ref().and_then(|m| m.default_source.clone())),
+        manual: true,
+        created_at: existing_target_meta
+            .as_ref()
+            .map(|m| m.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+    if let Err(e) = state.runtime.store.upsert_project_meta(&meta) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &e.to_string());
+    }
+    auto_init_memory_for_workdir(&state, &target_norm);
+    match summary_for(&state, &target_norm) {
+        Some(project) => json_response(serde_json::json!({
+            "project": project,
+            "path": target_norm,
+            "branch": branch,
+        })),
+        None => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "worktree project missing"),
+    }
 }

@@ -83,4 +83,9 @@
   ③子目录交接/会话视图初始化项目记忆统一写到 `project_root_of_workdir` 解析出的项目根（解析不到才退回 workdir），不再在子目录另建一套记忆；
   ④`TaskItem` 增 `last_conclusion`（解析任务下方 `最近结论(...)` 子行，兼容全/半角括号冒号与无时间戳），任务面板行内展示最近结论。
   验证：94/94 cargo test 全绿（含假 ACP 钉死 `test_acp_override` 跑完整整理回合断言落库与 prompt 内容、简报只写一次、结论解析测试）；隔离无头实例 + 真实 Chromium Playwright 验收通过（结论展示、一键整理→假 agent 改 PROJECT.md→直播收束→返回项目自动刷新预览、零 pageerror）。
+- [x] Worktree 创建与列表、项目右键/按钮打开目录、Steering 运行中插话三功能（2026-12-25，随 **0.2.19** 发版）：
+  ①`/api/open-path` 增 `target="project_dir"` 白名单（仅已登记/已识别项目 root_path 且目录已存在，不自动 mkdir）；项目右键菜单首项「用文件管理器打开」+ 项目头部「打开目录」按钮。
+  ②`GET /api/projects/worktree/list`（git worktree list --porcelain + branches + 过滤已检出分支的 available_branches）与 `POST /api/projects/worktree/add`（逐参数 git 调用无 shell 拼接、分支 check-ref-format、禁 `-` 开头、拒绝仓库内嵌套目录/已存在目录/非绝对路径，失败回传 stderr 首行）；worktree 注册为独立手动项目、初始化 `.session-trail`、默认显示名「主仓名 / 分支」（linked worktree `.git` 文件判定）；前端头部按钮 + 对话 Tab 顶部 Worktree 列表 + 动态 `<dialog>` 创建弹窗（新建/已有分支、基准 ref 默认 HEAD、默认同级目录建议、创建后可选新建对话）。
+  ③Steering：`POST /api/chat/steer` + `GET /api/chat/steers`（附 `active_task_id`）；codebuddy 走原生扩展 `session/steer`（`contentBlocks`+`clientUserMessageId`，`steered:true` 后等 `user_message_chunk` 的 `_meta["codebuddy.ai/messageId"]` 或文本匹配才撤卡，附 15s 空闲未消费回退）；claude-code/opencode/minimax-code/codex 并发发 `session/prompt`（独立 `client.request` 不触发主回合看门狗 cancel，RPC 完成撤卡，拒绝/报错回退本地排队）；kimi-code 等不支持并发的走本地 `queue_turn` 排队，由 `SteerDrainGuard` 在回合结束 200ms 后自动排空合并发新回合（`start_turn_with_options(record_user=false)` 防止用户消息二次落库）；前端运行中发送键变「插话」与「停止」并排，输入框上方 `#steer-queue` 显示排队卡，轮询到后端自动新回合自动接流、极快回合结束后自动刷新历史。
+  验证：98/98 cargo test 全绿（open-path 白名单、worktree 安全校验/命名/已有分支、codebuddy 消费撤卡、claude 并发+kimi 排队去重）；隔离无头真实 Chromium 全流程 E2E 通过（中英双语零裸键、零 pageerror）。
 - [ ] 后续候选：原生会话从项目列表「合并成一条」（点击原生卡片同时可跳转对应应用内线程）；项目内子目录 workdir 新建对话入口；修复既有 CSP 首帧内联脚本拦截与 favicon 404。

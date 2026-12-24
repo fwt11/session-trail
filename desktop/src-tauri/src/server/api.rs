@@ -1026,8 +1026,8 @@ pub async fn maintenance_backup(State(state): State<SharedState>) -> Response {
     }
 }
 
-/// POST /api/open-path：在系统文件管理器打开白名单目录（data/uploads/backups/logs）。
-/// 只接受枚举键，路径在服务端解析，不接受客户端任意路径。
+/// POST /api/open-path：在系统文件管理器打开白名单目录（data/uploads/backups/logs）
+/// 或已识别的项目根目录（target="project_dir" 且 path 为已知项目 root_path，目录必须已存在）。
 pub async fn open_path(
     State(state): State<SharedState>,
     body: axum::extract::Json<Value>,
@@ -1035,22 +1035,37 @@ pub async fn open_path(
     let Some(target) = body.get("target").and_then(Value::as_str) else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid request" }))).into_response();
     };
-    let Some(dir) = resolve_maintain_dir(&state, target) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "unknown target" }))).into_response();
-    };
-    // logs 目标是文件：打开其所在目录
-    let dir = if dir.is_file() {
-        dir.parent().map(|parent| parent.to_path_buf()).unwrap_or(dir)
+    let dir = if target == "project_dir" {
+        let Some(raw_path) = body.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 1000) else {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid path" }))).into_response();
+        };
+        let Some(root) = super::projects_api::known_project_root(&state, raw_path) else {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "unknown project root" }))).into_response();
+        };
+        let p = std::path::PathBuf::from(root);
+        if !p.is_dir() {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "directory does not exist" }))).into_response();
+        }
+        p
     } else {
+        let Some(maintain_dir) = resolve_maintain_dir(&state, target) else {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "unknown target" }))).into_response();
+        };
+        // logs 目标是文件：打开其所在目录
+        let dir = if maintain_dir.is_file() {
+            maintain_dir.parent().map(|parent| parent.to_path_buf()).unwrap_or(maintain_dir)
+        } else {
+            maintain_dir
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
         dir
     };
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": error.to_string() })),
-        )
-            .into_response();
-    }
     let result = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(&dir).spawn()
     } else if cfg!(target_os = "windows") {

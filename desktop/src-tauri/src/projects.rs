@@ -44,7 +44,7 @@ pub fn home_normalized() -> String {
         .unwrap_or_default()
 }
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::models::normalize_path;
 
@@ -262,11 +262,13 @@ pub fn list_projects(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let name = alias.clone().unwrap_or_else(|| {
-            Path::new(&root)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| root.clone())
+            worktree_display_name(&root).unwrap_or_else(|| {
+                Path::new(&root)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| root.clone())
+            })
         });
         let acc = acc_by_root.get(&root);
         projects.push(ProjectSummary {
@@ -301,6 +303,107 @@ pub fn list_projects(
         "last_activity_at": inbox_acc.last_activity_at,
     });
     Ok((projects, inbox))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorktreeEntry {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub detached: bool,
+}
+
+fn run_git_lines(root: &str, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git failed");
+        return Err(msg.chars().take(300).collect());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn is_git_workdir(root: &str) -> bool {
+    Path::new(root).join(".git").exists()
+}
+
+pub fn list_git_worktrees(root: &str) -> Result<Vec<WorktreeEntry>, String> {
+    let raw = run_git_lines(root, &["worktree", "list", "--porcelain"])?;
+    let mut out: Vec<WorktreeEntry> = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_head = String::new();
+    let mut cur_branch: Option<String> = None;
+    let mut cur_detached = false;
+    let flush = |cur_path: &mut Option<String>, cur_head: &mut String, cur_branch: &mut Option<String>, cur_detached: &mut bool, out: &mut Vec<WorktreeEntry>| {
+        if let Some(p) = cur_path.take() {
+            out.push(WorktreeEntry {
+                path: normalize_path(&p),
+                branch: cur_branch.take(),
+                head: std::mem::take(cur_head),
+                detached: *cur_detached,
+            });
+            *cur_detached = false;
+        }
+    };
+    for line in raw.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            flush(&mut cur_path, &mut cur_head, &mut cur_branch, &mut cur_detached, &mut out);
+        } else if let Some(rest) = line.strip_prefix("worktree ") {
+            if cur_path.is_some() {
+                flush(&mut cur_path, &mut cur_head, &mut cur_branch, &mut cur_detached, &mut out);
+            }
+            cur_path = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            cur_head = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            cur_branch = Some(rest.trim().trim_start_matches("refs/heads/").to_string());
+        } else if line == "detached" {
+            cur_detached = true;
+        }
+    }
+    flush(&mut cur_path, &mut cur_head, &mut cur_branch, &mut cur_detached, &mut out);
+    Ok(out)
+}
+
+pub fn list_git_branches(root: &str) -> Vec<String> {
+    run_git_lines(root, &["branch", "--format=%(refname:short)"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .map(String::from)
+        .collect()
+}
+
+/// linked worktree（目录下是 .git 文件而非目录）默认显示「主仓名 / 分支」，便于在侧栏区分。
+pub fn worktree_display_name(root: &str) -> Option<String> {
+    if !Path::new(root).join(".git").is_file() {
+        return None;
+    }
+    let branch = read_git_branch(root).unwrap_or_else(|| "worktree".to_string());
+    let main_dir = list_git_worktrees(root)
+        .ok()
+        .and_then(|list| list.into_iter().next())
+        .map(|w| PathBuf::from(w.path));
+    let repo_name = main_dir
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            Path::new(root)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "worktree".to_string())
+        });
+    Some(format!("{repo_name} / {branch}"))
 }
 
 pub const MAX_PROJECT_CONTEXT_BYTES: usize = 60 * 1024;

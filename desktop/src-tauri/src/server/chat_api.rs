@@ -294,6 +294,7 @@ pub async fn chat_thread(
         "thread": thread_value,
         "messages": messages_value,
         "underlay": underlay,
+        "steers": serde_json::to_value(chat.steers_for(&thread_id)).unwrap_or(Value::Array(Vec::new())),
     }))
 }
 
@@ -377,36 +378,54 @@ pub async fn chat_send(
         Some(prompt) if prompt.len() <= super::CHAT_BODY_MAX => prompt,
         _ => return invalid_request(),
     };
-    // Python 版 payload.get("attachments") or []——缺省即空列表
+    let attachments = match parse_chat_attachments(chat, thread_id, payload) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match chat.start_turn(thread_id, prompt, &attachments) {
+        Ok(task_id) => {
+            let mut response = Json(serde_json::json!({ "task_id": task_id })).into_response();
+            super::embed::apply_security_headers(response.headers_mut());
+            response
+        }
+        Err(error) => chat_error(&error.to_string()),
+    }
+}
+
+fn parse_chat_attachments(
+    chat: &crate::chat::manager::ChatManager,
+    thread_id: &str,
+    payload: &serde_json::Map<String, Value>,
+) -> Result<Vec<Value>, Response> {
     let raw_attachments = payload
         .get("attachments")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     if raw_attachments.len() > 8 {
-        return invalid_request();
+        return Err(invalid_request());
     }
     use base64::Engine as _;
     let mut attachments: Vec<Value> = Vec::new();
     let mut total_bytes = 0usize;
     for att in &raw_attachments {
         let Some(att) = att.as_object() else {
-            return invalid_request();
+            return Err(invalid_request());
         };
         let kind = att.get("kind").and_then(Value::as_str);
         let Ok(name) = str_field(att, "name", 200) else {
-            return invalid_request();
+            return Err(invalid_request());
         };
         let mime = match att.get("mime") {
             None | Some(Value::Null) => None,
             Some(Value::String(value)) if value.len() <= 100 => Some(value.as_str()),
-            _ => return invalid_request(),
+            _ => return Err(invalid_request()),
         };
         match kind {
             Some("path") => {
                 // 同机零拷贝：文件浏览器/拖拽给出真实路径，agent 直读原文件
                 let Ok(path_value) = str_field(att, "path", 1024) else {
-                    return invalid_request();
+                    return Err(invalid_request());
                 };
                 let expanded = match path_value.strip_prefix("~/") {
                     Some(rest) => match dirs::home_dir() {
@@ -417,7 +436,7 @@ pub async fn chat_send(
                 };
                 if !expanded.is_file() {
                     // 文件夹 / 已被移动删除的文件：在这挡下
-                    return chat_error("attachment not found");
+                    return Err(chat_error("attachment not found"));
                 }
                 attachments.push(serde_json::json!({
                     "kind": "path",
@@ -429,15 +448,15 @@ pub async fn chat_send(
             Some("upload") => {
                 // 拖拽/粘贴/跨机：浏览器只有内容，落盘到 chat_uploads/<线程>/
                 let Some(data) = att.get("data").and_then(Value::as_str) else {
-                    return invalid_request();
+                    return Err(invalid_request());
                 };
                 let decoded = match base64::engine::general_purpose::STANDARD.decode(data) {
                     Ok(decoded) => decoded,
-                    Err(_) => return invalid_request(),
+                    Err(_) => return Err(invalid_request()),
                 };
                 total_bytes += decoded.len();
                 if total_bytes > 20 * 1024 * 1024 {
-                    return invalid_request();
+                    return Err(invalid_request());
                 }
                 match chat.save_upload(thread_id, name, &decoded) {
                     Ok(saved) => {
@@ -448,20 +467,68 @@ pub async fn chat_send(
                             "mime": mime.unwrap_or(""),
                         }));
                     }
-                    Err(error) => return chat_error(&error.to_string()),
+                    Err(error) => return Err(chat_error(&error.to_string())),
                 }
             }
-            _ => return invalid_request(),
+            _ => return Err(invalid_request()),
         }
     }
-    match chat.start_turn(thread_id, prompt, &attachments) {
-        Ok(task_id) => {
-            let mut response = Json(serde_json::json!({ "task_id": task_id })).into_response();
+    Ok(attachments)
+}
+
+/// POST /api/chat/steer：运行中插话（原生 steer / 并发 prompt / 本地排队回退）
+pub async fn chat_steer(
+    State(state): State<SharedState>,
+    body: axum::extract::Json<Value>,
+) -> Response {
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return chat_unavailable();
+    };
+    let Ok(payload) = payload_object(&body) else {
+        return invalid_request();
+    };
+    let Ok(thread_id) = str_field(payload, "thread_id", 128) else {
+        return invalid_request();
+    };
+    let prompt = match payload.get("prompt").and_then(Value::as_str) {
+        Some(prompt) if prompt.len() <= super::CHAT_BODY_MAX => prompt,
+        _ => return invalid_request(),
+    };
+    let attachments = match parse_chat_attachments(chat, thread_id, payload) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match chat.send_steer(thread_id, prompt, &attachments).await {
+        Ok(steers) => {
+            let value = serde_json::to_value(steers).unwrap_or(Value::Array(Vec::new()));
+            let mut response = Json(serde_json::json!({ "steers": value })).into_response();
             super::embed::apply_security_headers(response.headers_mut());
             response
         }
         Err(error) => chat_error(&error.to_string()),
     }
+}
+
+/// GET /api/chat/steers?thread_id=：查询某线程尚未被模型消费的插话队列
+pub async fn chat_steers(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = super::api::parse_query(raw.as_deref());
+    let Some(thread_id) = one(&query, "thread_id").ok().flatten() else {
+        return invalid_request();
+    };
+    if thread_id.len() > 128 {
+        return invalid_request();
+    }
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return chat_unavailable();
+    };
+    let value = serde_json::to_value(chat.steers_for(&thread_id)).unwrap_or(Value::Array(Vec::new()));
+    let active_task_id = chat.active_task_id_for(&thread_id);
+    let mut response = Json(serde_json::json!({ "steers": value, "active_task_id": active_task_id })).into_response();
+    super::embed::apply_security_headers(response.headers_mut());
+    response
 }
 
 /// POST /api/chat/cancel

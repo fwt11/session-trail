@@ -155,3 +155,10 @@
   - **交接/会话视图的记忆初始化锚定项目根**：统一用 `project_root_of_workdir` 解析项目根再写 `.session-trail/`，避免子目录工作区另建记忆目录与项目主记忆分裂。
   - **「整理记忆」只手动触发、走真实 Agent 回合而非硬编码脚本**：固定规则容易误删上下文，交给 Agent 按明确约束改（先读后改不推倒重写、DECISIONS append-only、TASKS 保留未完成原文和全部 `<!-- thread:... -->` 标记及结论子行、已完成项可集中移底部）；默认不开每轮自动跑 LLM。整理结束复用任务直播流，回项目记忆 Tab 时刷新预览。
   - **测试隔离教训（再次实证）**：桌面启动 `pathenv` 会把 `~/.kimi-code/bin` 前置进进程 PATH，`kimi` ACP 命令在 Unix 又保持裸名 `kimi` 由子进程 PATH 解析——测试只改 `PATH` 环境变量可能仍命中真机 `kimi` 跑真模型（本次无头验收因此误起真 kimi，且新单测一度只断言 `started=true` 没发现回合未收束）。涉及回合行为的测试必须用 `chat.test_acp_override` 绝对路径钉死 ACP 命令，并轮询断言 assistant 回复落库，不能只断言 `started=true`。
+- 2026-12-25 Steering 各 Agent ACP 行为地面真值与分层策略（真机探针 + 二进制源码取证）：
+  - **codebuddy**：原生扩展 RPC `session/steer`（参数 `sessionId` + `contentBlocks` + `clientUserMessageId`），立即回 `{steered:true}`（不可 steer 或空闲时回 `{steered:false, reason:"idle"}`）；**消费信号 = `user_message_chunk` 通知的 `_meta["codebuddy.ai/messageId"]` 等于我们传入的 `clientUserMessageId`**（探针实测消费后才推该回执并继续同回合推理），卡片因此能做到「模型真正读到才撤下」。普通并发 `session/prompt` 在 codebuddy 会立即假回 `end_turn` 不可依赖，必须用 `session/steer`。
+  - **claude-code（claude-agent-acp）**：并发 `session/prompt` 进入 SDK 输入流，SDK 回放用户消息（模型已接收）时 resolve 该 RPC——RPC 响应即消费信号。
+  - **opencode**：并发 `session/prompt` 融进当前回合，两条 RPC 同刻结束；minimax/codex：内部排队在下一回合执行。均用 `client.request("session/prompt", ...)` 等待响应撤卡（不走 `prompt_blocks` 的 300s 空闲看门狗以免误 cancel 主会话）。
+  - **kimi-code / 其它未知 agent**：kimi ACP 对并发 prompt 立即报 `-32600 turn.agent_busy` 且 ACP 层未暴露自家 steer 接口——不硬塞并发，客户端本地排队卡片置「排队中」，当前回合 `finish()` 后由 `SteerDrainGuard` 自动合并为一个续回合发送；用户消息在入队时已落库，续回合用 `record_user=false` 防重复落库。
+  - Worktree 沿用「一个 worktree 一个独立项目根」隔离模型（互不踩工作区），显示名默认 `主仓名 / 分支`；禁止建在主仓库目录内部（防 glob/索引重复扫描），不提供删除 worktree 按钮（避免未提交改动误删）。`/api/open-path` 对项目目录只认已知项目 `root_path` 且不自动创建缺失目录，守住路径白名单边界。
+  - 测试桩教训（两条实证）：①Python 假 ACP 服务里用 `threading.Timer` 延迟回 `session/prompt` 时必须 `def fn(mid=mid, txt=txt)` 绑定参数，否则闭包晚绑定会用后续请求的 `id` 去回包导致主回合悬挂（5s checkpoint 落库会掩盖这一悬挂，断言必须检查 `active_task_id` 已归零）；②测试 `claude-code` ACP 分支必须在 PATH 提供 `claude-agent-acp` 桩，否则 `resolve_acp_command()` 返回 None 静默退化成 one-shot。

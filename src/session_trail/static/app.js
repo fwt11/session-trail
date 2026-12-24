@@ -2070,6 +2070,10 @@ function renderProjectSidebarList() {
 function attachProjectContextMenu(item, project) {
   const entries = () => [
     {
+      label: t("project.open_in_fm"),
+      run: () => openProjectDirInFileManager(project.root_path).catch(() => {}),
+    },
+    {
       label: project.pinned ? t("project.unpin") : t("project.pin"),
       run: () => updateProjectMeta(project.root_path, { pinned: !project.pinned }).catch(() => {}),
     },
@@ -2084,6 +2088,251 @@ function attachProjectContextMenu(item, project) {
     event.stopPropagation();
     openThreadMenu(event.clientX, event.clientY, entries());
   });
+}
+
+async function openProjectDirInFileManager(root) {
+  try {
+    await api("/api/open-path", {
+      method: "POST",
+      body: JSON.stringify({ target: "project_dir", path: root }),
+    });
+  } catch (error) {
+    showToast(error.payload?.error || error.payload?.message || t("project.open_in_fm"));
+  }
+}
+
+async function loadProjectWorktreesInto(host, root) {
+  let data;
+  try {
+    data = await api(`/api/projects/worktree/list?root_path=${encodeURIComponent(root)}`);
+  } catch (error) {
+    host.hidden = true;
+    return;
+  }
+  if (!host.isConnected || chatState.mode !== "project" || projectState.tab !== "threads" || projectState.selectedRoot !== root) return;
+  if (!data.is_git) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  host.hidden = false;
+  host.replaceChildren();
+  const head = element("div", "worktree-head-row");
+  head.append(element("span", "project-section-hint", `${t("project.worktrees")} · ${t("project.worktrees_hint")}`));
+  const addBtn = element("button", "chip-toggle", t("project.new_worktree"));
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => openNewWorktreeDialog(root).catch(() => {}));
+  head.append(addBtn);
+  host.append(head);
+  const list = element("div", "worktree-list");
+  for (const wt of data.worktrees || []) {
+    const row = element("div", "worktree-row");
+    const main = element("div", "worktree-main");
+    const titleLine = element("div", "worktree-title-line");
+    titleLine.append(element("span", "", wt.branch || (wt.detached ? (wt.head || "").slice(0, 8) : "detached")));
+    if (wt.is_main) titleLine.append(element("span", "project-branch", t("project.wt_main_tag")));
+    if (wt.is_current) titleLine.append(element("span", "project-branch", t("project.wt_current_tag")));
+    main.append(titleLine, element("code", "worktree-path", wt.path));
+    main.querySelector(".worktree-path").title = wt.path;
+    row.append(main);
+    const actions = element("div", "worktree-row-actions");
+    if (!wt.is_current) {
+      const openBtn = element("button", "chip-toggle", t("project.wt_open_project"));
+      openBtn.type = "button";
+      openBtn.addEventListener("click", async () => {
+        try {
+          const res = await api("/api/projects/add", {
+            method: "POST",
+            body: JSON.stringify({ path: wt.path }),
+          });
+          await Promise.all([loadProjects(), loadChatThreads()]);
+          await openProject(res.project.root_path);
+        } catch (error) {
+          showToast(error.payload?.message || t("project.add_failed"));
+        }
+      });
+      actions.append(openBtn);
+    }
+    const fmBtn = element("button", "chip-toggle", t("project.open_in_fm"));
+    fmBtn.type = "button";
+    fmBtn.addEventListener("click", () => openProjectDirInFileManager(wt.path).catch(() => {}));
+    actions.append(fmBtn);
+    row.append(actions);
+    list.append(row);
+  }
+  host.append(list);
+}
+
+async function openNewWorktreeDialog(root) {
+  let data;
+  try {
+    data = await api(`/api/projects/worktree/list?root_path=${encodeURIComponent(root)}`);
+  } catch (error) {
+    showToast(error.payload?.message || t("project.wt_failed"));
+    return;
+  }
+  if (!data.is_git) {
+    showToast(t("project.wt_failed"));
+    return;
+  }
+  const dialog = element("dialog", "session-rename-dialog worktree-dialog");
+  const top = element("div", "dialog-topline");
+  top.append(element("h3", "section-title", t("project.wt_modal_title")));
+  const closeBtn = element("button", "text-button", t("dialog.close"));
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => dialog.close());
+  top.append(closeBtn);
+  dialog.append(top);
+
+  const modeRow = element("div", "wt-mode-row");
+  const modeNewLabel = element("label");
+  const radioNew = document.createElement("input");
+  radioNew.type = "radio";
+  radioNew.name = "wt-mode";
+  radioNew.checked = true;
+  modeNewLabel.append(radioNew, document.createTextNode(t("project.wt_mode_new")));
+  const modeExistingLabel = element("label");
+  const radioExisting = document.createElement("input");
+  radioExisting.type = "radio";
+  radioExisting.name = "wt-mode";
+  modeExistingLabel.append(radioExisting, document.createTextNode(t("project.wt_mode_existing")));
+  modeRow.append(modeNewLabel, modeExistingLabel);
+  dialog.append(modeRow);
+
+  const branchField = element("label", "field");
+  branchField.append(element("span", "", t("project.wt_branch_label")));
+  const branchInput = document.createElement("input");
+  branchInput.type = "text";
+  branchInput.placeholder = t("project.wt_branch_placeholder");
+  branchInput.maxLength = 120;
+  branchInput.autocomplete = "off";
+  branchField.append(branchInput);
+  dialog.append(branchField);
+
+  const existingField = element("label", "field");
+  existingField.hidden = true;
+  existingField.append(element("span", "", t("project.wt_mode_existing")));
+  const existingSelect = document.createElement("select");
+  for (const b of data.available_branches || []) {
+    const opt = document.createElement("option");
+    opt.value = b;
+    opt.textContent = b;
+    existingSelect.append(opt);
+  }
+  existingField.append(existingSelect);
+  dialog.append(existingField);
+
+  const baseField = element("label", "field");
+  baseField.append(element("span", "", t("project.wt_base_label")));
+  const baseInput = document.createElement("input");
+  baseInput.type = "text";
+  baseInput.value = "HEAD";
+  baseInput.maxLength = 200;
+  baseInput.autocomplete = "off";
+  baseField.append(baseInput);
+  dialog.append(baseField);
+
+  const pathField = element("label", "field");
+  pathField.append(element("span", "", t("project.wt_target_label")));
+  const pathInput = document.createElement("input");
+  pathInput.type = "text";
+  pathInput.autocomplete = "off";
+  pathField.append(pathInput, element("small", "project-section-hint", t("project.wt_target_hint")));
+  dialog.append(pathField);
+
+  const cbLabel = element("label", "wt-mode-row");
+  const createThreadCb = document.createElement("input");
+  createThreadCb.type = "checkbox";
+  createThreadCb.checked = true;
+  cbLabel.append(createThreadCb, document.createTextNode(t("project.wt_create_thread")));
+  dialog.append(cbLabel);
+
+  const errEl = element("p", "dialog-error");
+  errEl.hidden = true;
+  dialog.append(errEl);
+
+  const actions = element("div", "dialog-actions");
+  const cancelBtn = element("button", "button", t("dialog.cancel"));
+  cancelBtn.type = "button";
+  cancelBtn.addEventListener("click", () => dialog.close());
+  const submitBtn = element("button", "button button-accent", t("project.new_worktree"));
+  submitBtn.type = "button";
+  actions.append(cancelBtn, submitBtn);
+  dialog.append(actions);
+
+  let pathEdited = false;
+  const currentBranch = () => (radioNew.checked ? branchInput.value.trim() : existingSelect.value);
+  const currentMode = () => (radioNew.checked ? "new" : "existing");
+  const suggestPath = () => {
+    const sep = root.includes("\\") ? "\\" : "/";
+    const trimmedRoot = root.replace(/[\\/]$/, "");
+    const idx = trimmedRoot.lastIndexOf(sep);
+    const parent = idx >= 0 ? trimmedRoot.slice(0, idx) : trimmedRoot;
+    const mainPath = (data.worktrees && data.worktrees[0] && data.worktrees[0].path) || root;
+    const repoBase = mainPath.split(/[\\/]/).filter(Boolean).pop() || "wt";
+    const rawBranch = currentBranch() || "branch";
+    const slug = rawBranch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "branch";
+    pathInput.value = `${parent}${sep}${repoBase}-${slug}`;
+  };
+  const syncMode = () => {
+    branchField.hidden = !radioNew.checked;
+    baseField.hidden = !radioNew.checked;
+    existingField.hidden = radioNew.checked;
+    if (!radioNew.checked && !(data.available_branches || []).length) {
+      errEl.textContent = t("project.wt_existing_empty");
+      errEl.hidden = false;
+      submitBtn.disabled = true;
+    } else {
+      errEl.hidden = true;
+      submitBtn.disabled = false;
+    }
+    if (!pathEdited) suggestPath();
+  };
+  radioNew.addEventListener("change", syncMode);
+  radioExisting.addEventListener("change", syncMode);
+  branchInput.addEventListener("input", () => { if (!pathEdited) suggestPath(); });
+  existingSelect.addEventListener("change", () => { if (!pathEdited) suggestPath(); });
+  pathInput.addEventListener("input", () => { pathEdited = true; });
+  suggestPath();
+
+  submitBtn.addEventListener("click", async () => {
+    const branch = currentBranch();
+    if (!branch) {
+      errEl.textContent = t("project.wt_branch_placeholder");
+      errEl.hidden = false;
+      return;
+    }
+    submitBtn.disabled = true;
+    submitBtn.textContent = t("project.wt_creating");
+    errEl.hidden = true;
+    try {
+      const result = await api("/api/projects/worktree/add", {
+        method: "POST",
+        body: JSON.stringify({
+          root_path: root,
+          branch,
+          mode: currentMode(),
+          base_ref: baseInput.value.trim() || "HEAD",
+          path: pathInput.value.trim(),
+        }),
+      });
+      await Promise.all([loadProjects(), loadChatThreads()]);
+      dialog.close();
+      showToast(t("project.wt_created"));
+      if (createThreadCb.checked) startNewThreadInProject(result.project.root_path);
+      else await openProject(result.project.root_path);
+    } catch (error) {
+      errEl.textContent = error.payload?.message || t("project.wt_failed");
+      errEl.hidden = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = t("project.new_worktree");
+    }
+  });
+
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+  branchInput.focus();
 }
 
 async function updateProjectMeta(root, patch, options = {}) {
@@ -2178,6 +2427,10 @@ async function renderProjectWorkspace() {
       if (await copyText(root)) showToast(t("project.copied"));
     });
     pathRow.append(copyBtn);
+    const openDirBtn = element("button", "chip-toggle", t("project.open_dir"));
+    openDirBtn.type = "button";
+    openDirBtn.addEventListener("click", () => openProjectDirInFileManager(root).catch(() => {}));
+    pathRow.append(openDirBtn);
     hero.append(pathRow);
   } else {
     hero.append(element("p", "project-section-hint", t("project.inbox_hint")));
@@ -2188,6 +2441,12 @@ async function renderProjectWorkspace() {
   newBtn.type = "button";
   newBtn.addEventListener("click", () => startNewThreadInProject(isInbox ? null : root));
   actions.append(newBtn);
+  if (!isInbox && project?.git_branch) {
+    const wtBtn = element("button", "chip-toggle", t("project.new_worktree"));
+    wtBtn.type = "button";
+    wtBtn.addEventListener("click", () => openNewWorktreeDialog(root).catch(() => {}));
+    actions.append(wtBtn);
+  }
   if (!isInbox) {
     const pinBtn = element("button", "chip-toggle", project?.pinned ? t("project.unpin") : t("project.pin"));
     pinBtn.type = "button";
@@ -2266,11 +2525,14 @@ async function renderProjectTabBody(host, root, isInbox) {
     const approvalsWrap = element("div", "project-section");
     approvalsWrap.id = "project-approvals-wrap";
     approvalsWrap.hidden = true;
+    const wtWrap = element("div", "project-section worktree-section");
+    wtWrap.hidden = true;
     const threadsWrap = element("div", "project-section");
     threadsWrap.id = "project-threads-wrap";
-    host.append(approvalsWrap, threadsWrap);
+    host.append(approvalsWrap, wtWrap, threadsWrap);
     renderProjectThreadsInto(threadsWrap, root);
     loadProjectApprovalsInto(approvalsWrap, root).catch(() => {});
+    loadProjectWorktreesInto(wtWrap, root).catch(() => {});
     return;
   }
   if (projectState.tab === "history") {
@@ -3112,6 +3374,9 @@ async function selectThread(threadId) {
   chatState.thoughtNode = null;
   chatState.stepsNode = null;
   document.getElementById("chat-approvals").replaceChildren();
+  if (!chatState.steers) chatState.steers = {};
+  chatState.steers[threadId] = Array.isArray(result.steers) ? result.steers : [];
+  renderSteerQueue();
   // 打开线程即轮询审批（此前只在发消息时启动——挂着审批的线程重开后
   // 卡片永远不出现，正是 2026-12-08 事故里用户看不见审批的洞之一）
   startApprovalPolling(threadId);
@@ -4137,6 +4402,10 @@ function makeAssistantBlocksNode(blocks, { streaming = false, agent = null, show
 // 流式事件按线程路由：累计进该线程的 stream.blocks 缓冲，只有"正在查看这个线程"
 // 才写 DOM。切到别的线程时其他线程的回合照跑，切回来由 selectThread 用缓冲恢复。
 function handleChatEvent(threadId, event) {
+  if (event.type === "steer") {
+    if (threadId) loadSteers(threadId).catch(() => {});
+    return;
+  }
   const stream = chatState.streams[threadId];
   if (!stream) return;
   if (!Array.isArray(stream.blocks)) stream.blocks = [];
@@ -4226,15 +4495,123 @@ function syncComposerState() {
   const stream = chatState.streams[chatState.activeThreadId];
   const sendBtn = document.getElementById("chat-send");
   const stopBtn = document.getElementById("chat-stop");
-  sendBtn.disabled = !!stream;
-  sendBtn.hidden = !!stream;
+  sendBtn.disabled = false;
+  sendBtn.hidden = false;
+  const key = stream ? "chat.steer_send" : "chat.send";
+  sendBtn.dataset.i18n = key;
+  sendBtn.textContent = t(key);
   stopBtn.hidden = !stream;
+}
+
+function renderSteerQueue() {
+  const host = document.getElementById("steer-queue");
+  if (!host) return;
+  const list = chatState.activeThreadId && Array.isArray(chatState.steers?.[chatState.activeThreadId])
+    ? chatState.steers[chatState.activeThreadId] : [];
+  if (!list.length) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  host.hidden = false;
+  host.replaceChildren();
+  host.append(element("div", "steer-queue-title", t("chat.steer_queue_title", { n: list.length })));
+  for (const item of list) {
+    const card = element("div", "steer-item");
+    const stateLabel = item.state === "queued" ? t("chat.steer_state_queued") : t("chat.steer_state_sending");
+    card.append(element("span", "steer-state-chip", stateLabel));
+    card.append(element("span", "steer-item-text", item.text || ""));
+    host.append(card);
+  }
+}
+
+async function loadSteers(threadId) {
+  const result = await api(`/api/chat/steers?thread_id=${encodeURIComponent(threadId)}`);
+  if (!chatState.steers) chatState.steers = {};
+  const prevCount = Array.isArray(chatState.steers[threadId]) ? chatState.steers[threadId].length : 0;
+  const nextList = Array.isArray(result.steers) ? result.steers : [];
+  chatState.steers[threadId] = nextList;
+  if (chatState.activeThreadId === threadId) renderSteerQueue();
+  // 本地排队的插话由后端在回合结束后自动开新回合：检测到有新活动回合而前端未接流时自动接上
+  const activeTaskId = result.active_task_id;
+  const cur = chatState.streams[threadId];
+  if (activeTaskId && !cur) {
+    const s = { taskId: activeTaskId, abort: null, cancelTimer: null, text: "", thinking: "", blocks: [] };
+    chatState.streams[threadId] = s;
+    if (chatState.activeThreadId === threadId) {
+      syncComposerState();
+      startApprovalPolling(threadId);
+      showTypingIndicator();
+    }
+    consumeTaskStream(threadId).catch(() => {});
+    return;
+  }
+  // 续回合极快时可能在下一次轮询前已跑完：队列卡清空且当前无线程在跑流时重拉持久化消息补齐展示
+  if (!activeTaskId && !cur && prevCount > nextList.length && chatState.activeThreadId === threadId && chatState.mode === "thread") {
+    selectThread(threadId).catch(() => {});
+  }
+}
+
+async function readAttachmentPayload() {
+  const out = [];
+  try {
+    for (const att of chatState.attachments) {
+      if (att.kind === "path") out.push({ kind: "path", name: att.name, path: att.path });
+      else out.push(await readUploadAttachment(att));
+    }
+    return out;
+  } catch (error) {
+    return null;
+  }
+}
+
+async function sendSteerPrompt(prompt) {
+  const threadId = chatState.activeThreadId;
+  const input = document.getElementById("chat-input");
+  const attachmentsPayload = await readAttachmentPayload();
+  if (!attachmentsPayload) {
+    showToast(t("chat.attachment_failed"));
+    return;
+  }
+  const bubble = makeMessageNode("user", markdownToHtml(prompt), { ts: new Date().toISOString() });
+  renderMessageAttachments(bubble, attachmentsPayload, { previewByUrl: false });
+  const container = document.getElementById("chat-messages");
+  container.append(bubble);
+  if (chatNearBottom()) container.scrollTop = container.scrollHeight;
+  const savedAtt = chatState.attachments.slice();
+  input.value = "";
+  chatState.attachments = [];
+  renderAttachList();
+  try {
+    const result = await api("/api/chat/steer", {
+      method: "POST",
+      body: JSON.stringify({
+        thread_id: threadId,
+        prompt,
+        attachments: attachmentsPayload.length ? attachmentsPayload : undefined,
+      }),
+    });
+    if (!chatState.steers) chatState.steers = {};
+    chatState.steers[threadId] = Array.isArray(result.steers) ? result.steers : [];
+    if (chatState.activeThreadId === threadId) renderSteerQueue();
+    loadChatThreads().catch(() => {});
+  } catch (error) {
+    bubble.remove();
+    input.value = prompt;
+    chatState.attachments = savedAtt;
+    renderAttachList();
+    showToast(error.payload?.message ? tb(error.payload.message) : t("chat.send_failed"));
+  }
 }
 
 async function sendPrompt() {
   const input = document.getElementById("chat-input");
   const prompt = input.value.trim();
-  if ((!prompt && !chatState.attachments.length) || chatState.streams[chatState.activeThreadId]) return;
+  if (!prompt && !chatState.attachments.length) return;
+  if (chatState.activeThreadId && chatState.streams[chatState.activeThreadId]) {
+    await sendSteerPrompt(prompt);
+    return;
+  }
   // AionUI 式直达：不先建线程，直接输入即开聊（按当前选中 Agent 创建）。
   if (!chatState.activeThreadId) {
     const thread = await createThread();
@@ -4336,6 +4713,7 @@ async function consumeTaskStream(threadId) {
       clearTimeout(stream.cancelTimer);
       stream.cancelTimer = null;
     }
+    if (chatState.streams[threadId] !== stream) return;
     delete chatState.streams[threadId];
     syncComposerState();
     stopApprovalPolling(threadId);
@@ -4377,6 +4755,7 @@ async function stopChat() {
 function startApprovalPolling(threadId) {
   stopApprovalPolling(threadId);
   const poll = async () => {
+    loadSteers(threadId).catch(() => {});
     let result;
     try {
       result = await api(`/api/chat/approvals?thread_id=${encodeURIComponent(threadId)}`);

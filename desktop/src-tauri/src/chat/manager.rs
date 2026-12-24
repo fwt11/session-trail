@@ -635,6 +635,17 @@ pub struct PendingSession {
     pub last_used: Instant,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SteerItem {
+    pub id: String,
+    pub thread_id: String,
+    pub text: String,
+    pub attachments: Vec<Value>,
+    pub state: String,
+    pub kind: String,
+    pub created_at: String,
+}
+
 pub struct ChatManager {
     self_weak: Mutex<std::sync::Weak<ChatManager>>,
     #[cfg(test)]
@@ -648,6 +659,7 @@ pub struct ChatManager {
     #[allow(dead_code)]
     pub probe_configs: bool,
     turns: Mutex<HashMap<String, TurnHandle>>,
+    steers: Mutex<HashMap<String, Vec<SteerItem>>>,
     starting_threads: Mutex<HashSet<String>>,
     acp_clients: Mutex<HashMap<String, (AcpClient, Instant)>>,
     thread_init_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -699,6 +711,7 @@ impl ChatManager {
             memory_enabled,
             probe_configs,
             turns: Mutex::new(HashMap::new()),
+            steers: Mutex::new(HashMap::new()),
             starting_threads: Mutex::new(HashSet::new()),
             acp_clients: Mutex::new(HashMap::new()),
             thread_init_locks: Mutex::new(HashMap::new()),
@@ -1088,6 +1101,16 @@ impl ChatManager {
         prompt: &str,
         attachments: &[Value],
     ) -> Result<String, ChatError> {
+        self.start_turn_with_options(thread_id, prompt, attachments, true)
+    }
+
+    fn start_turn_with_options(
+        &self,
+        thread_id: &str,
+        prompt: &str,
+        attachments: &[Value],
+        record_user: bool,
+    ) -> Result<String, ChatError> {
         let thread = self.get_thread(thread_id)?;
         let backend = self.backend(&thread.source)?;
         let executable = backend
@@ -1162,7 +1185,7 @@ impl ChatManager {
             .unwrap()
             .insert(thread_id.to_string());
 
-        let result = self.begin_turn(&thread, &backend, executable, prompt, user_attachments);
+        let result = self.begin_turn(&thread, &backend, executable, prompt, user_attachments, record_user);
         if result.is_err() {
             self.starting_threads.lock().unwrap().remove(thread_id);
         }
@@ -1176,6 +1199,7 @@ impl ChatManager {
         executable: String,
         prompt: &str,
         user_attachments: Vec<Value>,
+        record_user: bool,
     ) -> Result<String, ChatError> {
         let thread_id = thread.id.clone();
         // 区分「用户本轮附件」与「系统上下文种子附件」：
@@ -1243,17 +1267,19 @@ impl ChatManager {
         } else {
             Some(Value::Array(user_attachments.clone()))
         };
-        self.store
-            .append_chat_message(
-                &thread_id,
-                "user",
-                prompt,
-                &crate::store::utc_now(),
-                attachments_value.as_ref(),
-                "",
-                None,
-            )
-            .map_err(|error| ChatError(error.to_string()))?;
+        if record_user {
+            self.store
+                .append_chat_message(
+                    &thread_id,
+                    "user",
+                    prompt,
+                    &crate::store::utc_now(),
+                    attachments_value.as_ref(),
+                    "",
+                    None,
+                )
+                .map_err(|error| ChatError(error.to_string()))?;
+        }
         // 长会话治理：自上次 [compaction-point] 以来每满阈值条非系统消息记一次 marker
         let all_msgs = self
             .store
@@ -2037,6 +2063,396 @@ impl ChatManager {
 
     // ---- ACP 更新 / 审批 ----
 
+    pub fn steers_for(&self, thread_id: &str) -> Vec<SteerItem> {
+        self.steers
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn emit_steer_update(&self, thread_id: &str) {
+        if let Some(turn) = self.active_turn_for(thread_id) {
+            turn.emit(json!({"type": "steer"}));
+        }
+    }
+
+    fn remove_steer_item(&self, thread_id: &str, steer_id: &str) -> bool {
+        let mut map = self.steers.lock().unwrap();
+        let mut removed = false;
+        if let Some(list) = map.get_mut(thread_id) {
+            let before = list.len();
+            list.retain(|item| item.id != steer_id);
+            removed = list.len() != before;
+            if list.is_empty() {
+                map.remove(thread_id);
+            }
+        }
+        removed
+    }
+
+    fn mark_steer_consumed(&self, thread_id: &str, steer_id: &str) {
+        if self.remove_steer_item(thread_id, steer_id) {
+            crate::logging::info(&format!(
+                "chat steer consumed: thread={thread_id} steer={steer_id}"
+            ));
+            self.emit_steer_update(thread_id);
+        }
+    }
+
+    fn handle_steer_user_chunk(&self, thread_id: &str, update: &Value) {
+        let msg_id = update
+            .get("_meta")
+            .and_then(|m| m.get("codebuddy.ai/messageId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let text = update
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let target_id = {
+            let map = self.steers.lock().unwrap();
+            let Some(list) = map.get(thread_id) else {
+                return;
+            };
+            let found = list.iter().find(|item| {
+                if item.kind != "native_steer" {
+                    return false;
+                }
+                if !msg_id.is_empty() && item.id == msg_id {
+                    return true;
+                }
+                !text.is_empty() && (item.text == text || (item.text.chars().count() >= 8 && text.contains(&item.text)))
+            });
+            found.map(|item| item.id.clone())
+        };
+        if let Some(id) = target_id {
+            self.mark_steer_consumed(thread_id, &id);
+        }
+    }
+
+    fn put_steer_item(&self, item: SteerItem) {
+        let mut map = self.steers.lock().unwrap();
+        let list = map.entry(item.thread_id.clone()).or_default();
+        if let Some(existing) = list.iter_mut().find(|e| e.id == item.id) {
+            *existing = item;
+        } else {
+            list.push(item);
+        }
+    }
+
+    pub async fn send_steer(
+        &self,
+        thread_id: &str,
+        prompt: &str,
+        attachments: &[Value],
+    ) -> Result<Vec<SteerItem>, ChatError> {
+        let thread = self.get_thread(thread_id)?;
+        let prompt = prompt.trim();
+        if prompt.is_empty() && attachments.is_empty() {
+            return Err(ChatError("empty prompt".to_string()));
+        }
+        let max_chars = self.max_prompt_chars(&thread.source);
+        if prompt.chars().count() > max_chars {
+            return Err(ChatError(format!("prompt exceeds {max_chars} characters")));
+        }
+        if attachments.len() > MAX_USER_ATTACHMENTS {
+            return Err(ChatError("too many attachments".to_string()));
+        }
+        let mut user_attachments: Vec<Value> = Vec::new();
+        for att in attachments {
+            let Some(path_value) = att.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+                return Err(ChatError("invalid attachment path".to_string()));
+            };
+            let path_obj = expand_user(path_value);
+            if !path_obj.is_file() {
+                return Err(ChatError("attachment missing".to_string()));
+            }
+            user_attachments.push(json!({
+                "kind": att.get("kind").and_then(Value::as_str).unwrap_or("path"),
+                "name": att.get("name").and_then(Value::as_str).unwrap_or(""),
+                "path": path_value,
+                "mime": att.get("mime").and_then(Value::as_str).unwrap_or(""),
+            }));
+        }
+        let attachments_value = if user_attachments.is_empty() {
+            None
+        } else {
+            Some(Value::Array(user_attachments.clone()))
+        };
+        self.store
+            .append_chat_message(
+                thread_id,
+                "user",
+                prompt,
+                &crate::store::utc_now(),
+                attachments_value.as_ref(),
+                "",
+                None,
+            )
+            .map_err(|error| ChatError(error.to_string()))?;
+
+        let item = SteerItem {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            thread_id: thread_id.to_string(),
+            text: prompt.to_string(),
+            attachments: user_attachments,
+            state: "queued".to_string(),
+            kind: "queue_turn".to_string(),
+            created_at: crate::store::utc_now(),
+        };
+        self.put_steer_item(item.clone());
+
+        let busy = self.active_turn_for(thread_id).is_some();
+        let mut client = self
+            .acp_clients
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .map(|(c, _)| c.clone());
+        if busy && client.is_none() {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                client = self
+                    .acp_clients
+                    .lock()
+                    .unwrap()
+                    .get(thread_id)
+                    .map(|(c, _)| c.clone());
+                if client.is_some() || self.active_turn_for(thread_id).is_none() {
+                    break;
+                }
+            }
+        }
+        let busy = self.active_turn_for(thread_id).is_some();
+
+        if busy {
+            if let Some(client) = client {
+                match thread.source.as_str() {
+                    "codebuddy" => {
+                        let mut updated = item.clone();
+                        updated.kind = "native_steer".to_string();
+                        updated.state = "sending".to_string();
+                        self.put_steer_item(updated);
+                        let manager = self.arc();
+                        tokio::spawn(async move {
+                            manager.run_codebuddy_steer(client, item).await;
+                        });
+                    }
+                    "claude-code" | "opencode" | "minimax-code" | "codex" => {
+                        let mut updated = item.clone();
+                        updated.kind = "native_prompt".to_string();
+                        updated.state = "sending".to_string();
+                        self.put_steer_item(updated);
+                        let manager = self.arc();
+                        tokio::spawn(async move {
+                            manager.run_concurrent_prompt_steer(client, item).await;
+                        });
+                    }
+                    _ => {
+                        self.emit_steer_update(thread_id);
+                    }
+                }
+            } else {
+                self.emit_steer_update(thread_id);
+            }
+        } else {
+            self.drain_local_steers(thread_id);
+        }
+        Ok(self.steers_for(thread_id))
+    }
+
+    async fn run_codebuddy_steer(self: Arc<Self>, client: crate::chat::acp::AcpClient, item: SteerItem) {
+        let Some(session_id) = client.session_id() else {
+            self.enqueue_fallback_steer(&item);
+            return;
+        };
+        let blocks: Vec<Value> = content_blocks(&item.text, &item.attachments)
+            .into_iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .collect();
+        let resp = client
+            .request(
+                "session/steer",
+                &json!({
+                    "sessionId": session_id,
+                    "contentBlocks": blocks,
+                    "clientUserMessageId": item.id,
+                }),
+                Some(Duration::from_secs(15)),
+            )
+            .await;
+        let accepted = resp
+            .as_ref()
+            .ok()
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("steered"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !accepted {
+            crate::logging::info(&format!(
+                "chat codebuddy steer not accepted, fallback to queue: thread={} accepted=false",
+                item.thread_id
+            ));
+            self.enqueue_fallback_steer(&item);
+            return;
+        }
+        self.emit_steer_update(&item.thread_id);
+        let manager = self;
+        let thread_id = item.thread_id.clone();
+        let steer_id = item.id.clone();
+        tokio::spawn(async move {
+            let mut idle_ticks = 0;
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let still_pending = manager
+                    .steers
+                    .lock()
+                    .unwrap()
+                    .get(&thread_id)
+                    .map(|list| list.iter().any(|i| i.id == steer_id))
+                    .unwrap_or(false);
+                if !still_pending {
+                    return;
+                }
+                if manager.active_turn_for(&thread_id).is_none() {
+                    idle_ticks += 1;
+                    if idle_ticks >= 3 {
+                        if manager.remove_steer_item(&thread_id, &steer_id) {
+                            crate::logging::warn(&format!(
+                                "chat steer fallback after idle without consume receipt: thread={thread_id} steer={steer_id}"
+                            ));
+                            let mut fallback_item = item.clone();
+                            fallback_item.kind = "queue_turn".to_string();
+                            fallback_item.state = "queued".to_string();
+                            if manager.dispatch_queued_items(&thread_id, std::slice::from_ref(&fallback_item)).is_err() {
+                                manager.put_steer_item(fallback_item);
+                            }
+                        }
+                        return;
+                    }
+                } else {
+                    idle_ticks = 0;
+                }
+            }
+        });
+    }
+
+    fn enqueue_fallback_steer(&self, item: &SteerItem) {
+        let mut fallback = item.clone();
+        fallback.kind = "queue_turn".to_string();
+        fallback.state = "queued".to_string();
+        self.put_steer_item(fallback);
+        self.emit_steer_update(&item.thread_id);
+        self.drain_local_steers(&item.thread_id);
+    }
+
+    async fn run_concurrent_prompt_steer(self: Arc<Self>, client: crate::chat::acp::AcpClient, item: SteerItem) {
+        let Some(session_id) = client.session_id() else {
+            self.enqueue_fallback_steer(&item);
+            return;
+        };
+        let blocks = content_blocks(&item.text, &item.attachments);
+        let resp = client
+            .request(
+                "session/prompt",
+                &json!({"sessionId": session_id, "prompt": blocks}),
+                Some(Duration::from_secs(4 * 3600)),
+            )
+            .await;
+        match &resp {
+            Ok(v) if !v.is_null() && v.get("error").map(|e| e.is_null()).unwrap_or(true) => {
+                self.mark_steer_consumed(&item.thread_id, &item.id);
+            }
+            Err(e) => {
+                crate::logging::warn(&format!(
+                    "chat concurrent prompt steer error, fallback to queue: thread={} err={e}",
+                    item.thread_id
+                ));
+                self.enqueue_fallback_steer(&item);
+            }
+            Ok(v) => {
+                let text = v.to_string();
+                crate::logging::warn(&format!(
+                    "chat concurrent prompt steer not completed cleanly, fallback to queue: thread={} resp={}",
+                    item.thread_id,
+                    text.chars().take(160).collect::<String>()
+                ));
+                self.enqueue_fallback_steer(&item);
+            }
+        }
+        self.emit_steer_update(&item.thread_id);
+    }
+
+    pub fn drain_local_steers(&self, thread_id: &str) {
+        if self.active_turn_for(thread_id).is_some() {
+            return;
+        }
+        let items: Vec<SteerItem> = {
+            let mut map = self.steers.lock().unwrap();
+            let Some(list) = map.get_mut(thread_id) else {
+                return;
+            };
+            let (queued, rest): (Vec<SteerItem>, Vec<SteerItem>) = list
+                .drain(..)
+                .partition(|i| i.kind == "queue_turn");
+            if !rest.is_empty() {
+                map.insert(thread_id.to_string(), rest);
+            } else {
+                map.remove(thread_id);
+            }
+            queued
+        };
+        if items.is_empty() {
+            return;
+        }
+        if let Err(error) = self.dispatch_queued_items(thread_id, &items) {
+            crate::logging::warn(&format!(
+                "chat drain steers failed (requeue): thread={thread_id} err={error}"
+            ));
+            for mut item in items {
+                item.kind = "queue_turn".to_string();
+                item.state = "queued".to_string();
+                self.put_steer_item(item);
+            }
+            self.emit_steer_update(thread_id);
+        }
+    }
+
+    fn dispatch_queued_items(&self, thread_id: &str, items: &[SteerItem]) -> Result<String, ChatError> {
+        let texts: Vec<&str> = items
+            .iter()
+            .map(|i| i.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut atts: Vec<Value> = Vec::new();
+        for item in items {
+            for a in &item.attachments {
+                let path = a.get("path").and_then(Value::as_str).unwrap_or("");
+                if !path.is_empty()
+                    && !atts.iter().any(|x| x.get("path").and_then(Value::as_str) == Some(path))
+                    && atts.len() < MAX_USER_ATTACHMENTS
+                {
+                    atts.push(a.clone());
+                }
+            }
+        }
+        let prompt = texts.join("\n\n");
+        let task_id = self.start_turn_with_options(thread_id, &prompt, &atts, false)?;
+        crate::logging::info(&format!(
+            "chat steer queue dispatched: thread={thread_id} count={} task={task_id}",
+            items.len()
+        ));
+        self.emit_steer_update(thread_id);
+        Ok(task_id)
+    }
+
+    pub fn active_task_id_for(&self, thread_id: &str) -> Option<String> {
+        self.active_turn_for(thread_id).map(|t| t.task_id.clone())
+    }
+
     fn active_turn_for(&self, thread_id: &str) -> Option<TurnHandle> {
         let turns = self.turns.lock().unwrap();
         turns
@@ -2052,6 +2468,9 @@ impl ChatManager {
         #[cfg(test)]
         eprintln!("[dbg update] thread={} kind={:?}", thread_id, update.get("sessionUpdate"));
         self.touch_acp(thread_id);
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk") {
+            self.handle_steer_user_chunk(thread_id, update);
+        }
         let Some(turn) = self.active_turn_for(thread_id) else {
             // 无活动回合 ≠ agent 没在干活。2026-12-23 现场（kimi）：长跑命令被放进
             // detached 后台任务，ACP 的 session/prompt 已经回了 end_turn，agent 之后
@@ -3096,6 +3515,24 @@ fn spawn_checkpoint(turn: TurnHandle, store: Arc<Store>, thread_id: String) -> C
 
 /// ACP 回合：复用线程的长驻会话，prompt 阻塞至 stopReason。
 #[allow(clippy::too_many_arguments)]
+struct SteerDrainGuard {
+    manager: Arc<ChatManager>,
+    thread_id: String,
+}
+
+impl Drop for SteerDrainGuard {
+    fn drop(&mut self) {
+        let manager = self.manager.clone();
+        let thread_id = self.thread_id.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                manager.drain_local_steers(&thread_id);
+            });
+        }
+    }
+}
+
 async fn run_acp_turn(
     manager: Arc<ChatManager>,
     turn: TurnHandle,
@@ -3106,6 +3543,10 @@ async fn run_acp_turn(
     attachments: Vec<Value>,
 ) {
     let thread_id = thread.id.clone();
+    let _steer_drain = SteerDrainGuard {
+        manager: manager.clone(),
+        thread_id: thread_id.clone(),
+    };
     let _task_progress = TaskProgressGuard {
         manager: manager.clone(),
         thread_id: thread_id.clone(),
@@ -3301,6 +3742,10 @@ async fn run_oneshot_turn(
     attachments: Vec<Value>,
 ) {
     let thread_id = thread.id.clone();
+    let _steer_drain = SteerDrainGuard {
+        manager: manager.clone(),
+        thread_id: thread_id.clone(),
+    };
     let _task_progress = TaskProgressGuard {
         manager: manager.clone(),
         thread_id: thread_id.clone(),
