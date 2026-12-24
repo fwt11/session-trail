@@ -1919,6 +1919,7 @@ const projectState = {
   tasks: [],
   taskCounts: { todo: 0, done: 0, blocked: 0 },
   tasksEnabled: true,
+  organizing: false,
 };
 
 function applyProjectSidebarLabels() {
@@ -2425,6 +2426,14 @@ function renderMemoryPanelContent(host, root) {
     host.append(element("p", "project-empty-note", t("project.memory_disabled_hint")));
     return;
   }
+  const topBar = element("div", "memory-top-bar");
+  topBar.append(element("p", "project-section-hint", t("project.organize_hint")));
+  const orgBtn = element("button", "button button-accent", projectState.organizing ? t("project.organizing") : t("project.organize_memory"));
+  orgBtn.type = "button";
+  orgBtn.disabled = projectState.organizing;
+  orgBtn.addEventListener("click", () => organizeProjectMemory(host, root).catch(() => {}));
+  topBar.append(orgBtn);
+  host.append(topBar);
   const subtabs = element("div", "memory-subtabs");
   for (const name of ["PROJECT.md", "DECISIONS.md", "TASKS.md"]) {
     const btn = element("button", "chip-toggle" + (projectState.memoryTab === name ? " is-active" : ""), name);
@@ -2637,6 +2646,11 @@ function renderProjectTasksContent(host, root) {
     };
     titleSpan.addEventListener("dblclick", startEdit);
     main.append(titleSpan);
+    if (task.last_conclusion) {
+      const conclEl = element("div", "task-conclusion", `${t("project.task_conclusion_label")}${task.last_conclusion}`);
+      conclEl.title = task.last_conclusion;
+      main.append(conclEl);
+    }
 
     if (task.thread_id) {
       const linkedLine = element("div", "task-linked-line");
@@ -2713,6 +2727,44 @@ async function dispatchProjectTask(root, task, source) {
     if (result.task_id) consumeTaskStream(result.thread.id).catch(() => {});
   } catch (error) {
     showToast(error.payload?.message || t("project.task_save_failed"));
+  }
+}
+
+async function organizeProjectMemory(host, root) {
+  if (projectState.organizing) return;
+  projectState.organizing = true;
+  if (host && host.isConnected) renderMemoryPanelContent(host, root);
+  try {
+    const agentSel = document.querySelector("#project-tasks-host .task-dispatch-select");
+    const result = await api("/api/projects/memory/organize", {
+      method: "POST",
+      body: JSON.stringify({ root_path: root, source: agentSel?.value || undefined }),
+    });
+    if (result.thread.source && result.thread.source !== (agentSel?.value || result.thread.source)) {
+      showToast(t("chat.quota_switched", { agent: sourceLabel(result.thread.source) }));
+    } else if (!result.warning) {
+      showToast(t("project.organize_started"));
+    }
+    if (result.warning) showToast(t("project.dispatch_manual"));
+    if (result.task_id) {
+      chatState.streams[result.thread.id] = { taskId: result.task_id, abort: null, cancelTimer: null, text: "", thinking: "", blocks: [] };
+    }
+    await selectThread(result.thread.id);
+    if (result.task_id) {
+      consumeTaskStream(result.thread.id).catch(() => {}).finally(() => {
+        projectState.organizing = false;
+        const curHost = document.querySelector(".memory-panel-host");
+        if (curHost && chatState.mode === "project" && projectState.tab === "memory" && projectState.selectedRoot === root && !projectState.memoryEditing) {
+          loadProjectMemoryInto(curHost, root).catch(() => {});
+        }
+      });
+    } else {
+      projectState.organizing = false;
+    }
+  } catch (error) {
+    projectState.organizing = false;
+    if (host && host.isConnected) renderMemoryPanelContent(host, root);
+    showToast(error.payload?.message || t("project.organize_failed"));
   }
 }
 

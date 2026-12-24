@@ -2647,11 +2647,16 @@ impl ChatManager {
         std::fs::write(&transcript_path, &result.transcript)
             .map_err(|error| ChatError(error.to_string()))?;
 
-        // 项目记忆三件套：交接驱动初始化（不覆盖已有）+ TASKS 追加
+        // 项目记忆三件套：统一写到项目根（子目录交接不另建记忆目录），写入来源简报；
+        // 不再往 TASKS.md 塞「处理源会话遗留 N 条待办」假任务（TASKS.md 是结构化任务真相源）
         let mut memory_created: Vec<String> = Vec::new();
         if self.memory_enabled && session.is_some() {
+            let mem_root = self
+                .project_root_of_workdir(&directory.to_string_lossy())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| directory.clone());
             let created_paths = crate::project_memory::initialize_memory(
-                &directory,
+                &mem_root,
                 &format!(
                     "{} {}",
                     session.as_ref().unwrap().source,
@@ -2667,16 +2672,7 @@ impl ChatManager {
                         .unwrap_or_default()
                 })
                 .collect();
-            crate::project_memory::sync_native_memory(&directory);
-            if let Some(todos) = result.stats.get("todos").and_then(Value::as_i64) {
-                if todos > 0 {
-                    crate::project_memory::append_task_notes(
-                        &directory,
-                        &[format!("处理源会话遗留的 {todos} 条待办（详见交接简报）")],
-                        &session.as_ref().unwrap().source,
-                    );
-                }
-            }
+            crate::project_memory::sync_native_memory(&mem_root);
         }
 
         let prompt = "这是一个从其他 agent 交接过来的任务。请先阅读附件 handoff.md（交接简报）了解任务背景与待办，需要细节时阅读 transcript.md（全量对话记录）。然后检查工作区当前状态，按待办继续推进。不要向用户复述本说明。";
@@ -2821,12 +2817,16 @@ impl ChatManager {
         std::fs::write(&overlay_path, &markdown).map_err(|error| ChatError(error.to_string()))?;
 
         if self.memory_enabled {
+            let mem_root = self
+                .project_root_of_workdir(&directory.to_string_lossy())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| directory.clone());
             crate::project_memory::initialize_memory(
-                &directory,
+                &mem_root,
                 "会话视图",
                 &markdown.chars().take(400).collect::<String>(),
             );
-            crate::project_memory::sync_native_memory(&directory);
+            crate::project_memory::sync_native_memory(&mem_root);
         }
 
         let prompt = "你接手了本项目。请先阅读附件 overlay-context.md（会话视图）：其中是其他助手此前在本项目的历史对话，把它们当作自己的工作经历来理解。然后检查工作区当前状态，继续推进。不要向用户复述本说明。";

@@ -45,12 +45,18 @@ pub fn initialize_memory(workdir: &Path, source_label: &str, brief: &str) -> Vec
 
     let project_path = base.join(PROJECT_FILE);
     if !project_path.exists() {
+        let brief_excerpt: String = brief.trim().chars().take(12000).collect();
+        let brief_section = if brief_excerpt.is_empty() {
+            String::new()
+        } else {
+            format!("\n## 来源简报\n\n{brief_excerpt}\n")
+        };
         let content = format!(
             "# 项目状态\n\n\
-             - 初始化：{}（由 {} 的交接创建）\n\
+             - 初始化：{}（由 {} 创建）\n\
              - 来源会话简报见交接线程附件\n\n\
              ## 当前状态\n\n（由接管 agent 在了解现状后更新）\n\n\
-             ## 下一步\n\n（待补充）\n",
+             ## 下一步\n\n（待补充）\n{brief_section}",
             fmt_now(),
             source_label
         );
@@ -75,11 +81,7 @@ pub fn initialize_memory(workdir: &Path, source_label: &str, brief: &str) -> Vec
 
     let tasks_path = base.join(TASKS_FILE);
     if !tasks_path.exists() {
-        let content = format!(
-            "# 待办\n\n\
-             <!-- 语法：- [ ] 待办 / - [x] 已完成 / - [!] 受阻: 原因 -->\n\n\
-             - [ ] 阅读交接简报与全量记录，确认任务现状\n"
-        );
+        let content = "# 待办\n\n<!-- 语法：- [ ] 待办 / - [x] 已完成 / - [!] 受阻: 原因 -->\n\n";
         if std::fs::write(&tasks_path, content).is_ok() {
             created.push(tasks_path);
         }
@@ -159,26 +161,6 @@ fn sync_native_memory_inner(workdir: &Path, create_missing: bool) -> Map<String,
 /// 返回 {file: action}。
 pub fn sync_native_memory(workdir: &Path) -> Map<String, Value> {
     sync_native_memory_inner(workdir, true)
-}
-
-/// append_task_notes：交接收束时把待办增量追加进 TASKS.md（存在才写）
-pub fn append_task_notes(workdir: &Path, notes: &[String], source_label: &str) -> bool {
-    if notes.is_empty() {
-        return false;
-    }
-    let tasks_path = resolve_memory_dir(workdir).join(TASKS_FILE);
-    if !tasks_path.is_file() {
-        return false;
-    }
-    let lines: Vec<String> = notes
-        .iter()
-        .map(|note| format!("- [ ] {}（来自 {} 交接）", note, source_label))
-        .collect();
-    let Ok(existing) = std::fs::read_to_string(&tasks_path) else {
-        return false;
-    };
-    let content = format!("{}\n{}\n", existing.trim_end_matches('\n'), lines.join("\n"));
-    std::fs::write(&tasks_path, content).is_ok()
 }
 
 pub const FILE_NAMES: [&str; 3] = [PROJECT_FILE, DECISIONS_FILE, TASKS_FILE];
@@ -354,6 +336,8 @@ pub struct TaskItem {
     pub status: String,
     pub text: String,
     pub thread_id: Option<String>,
+    /// 关联任务下方回写的最近结论（不含行号）
+    pub last_conclusion: Option<String>,
 }
 
 pub fn parse_task_line(line_no: usize, line: &str) -> Option<TaskItem> {
@@ -409,6 +393,7 @@ pub fn parse_task_line(line_no: usize, line: &str) -> Option<TaskItem> {
         status: status.to_string(),
         text,
         thread_id,
+        last_conclusion: None,
     })
 }
 
@@ -439,11 +424,44 @@ fn write_task_lines(workdir: &Path, lines: &[String]) -> Result<(), &'static str
 }
 
 pub fn read_tasks(workdir: &Path) -> Vec<TaskItem> {
-    read_task_lines(workdir)
-        .iter()
-        .enumerate()
-        .filter_map(|(i, line)| parse_task_line(i + 1, line))
-        .collect()
+    let lines = read_task_lines(workdir);
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(mut task) = parse_task_line(i + 1, line) {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            let child_indent = format!("{indent} ");
+            for sub in lines.iter().skip(i + 1) {
+                if !sub.starts_with(&child_indent) && !sub.starts_with('\t') {
+                    break;
+                }
+                let trimmed_sub = sub.trim_start();
+                if trimmed_sub.starts_with("- 最近结论") {
+                    let Some(pos) = trimmed_sub.find("最近结论") else {
+                        continue;
+                    };
+                    let rest = &trimmed_sub[pos + "最近结论".len()..];
+                    let rest = rest.trim_start().trim_start_matches(['(', '（']);
+                    let after_paren = rest
+                        .find('）')
+                        .map(|p| &rest[p + '）'.len_utf8()..])
+                        .or_else(|| rest.find(')').map(|p| &rest[p + 1..]));
+                    let summary = match after_paren {
+                        Some(s) => s,
+                        None => rest,
+                    };
+                    let summary = summary
+                        .trim_start()
+                        .trim_start_matches(['：', ':'])
+                        .trim();
+                    if !summary.is_empty() {
+                        task.last_conclusion = Some(summary.to_string());
+                    }
+                }
+            }
+            out.push(task);
+        }
+    }
+    out
 }
 
 pub fn tasks_payload(workdir: &Path) -> Value {
@@ -676,13 +694,12 @@ mod task_tests {
         let wd = dir.path();
         ensure_project_memory(wd);
         let initial = read_tasks(wd);
-        assert_eq!(initial.len(), 1, "HTML 注释里的语法示例不能被解析成任务");
-        assert_eq!(initial[0].text, "阅读交接简报与全量记录，确认任务现状");
+        assert_eq!(initial.len(), 0, "新模板不预置占位待办，HTML 注释里的语法示例也不被解析成任务");
 
         let t1 = add_task(wd, "实现登录\n修复 token 刷新").unwrap();
-        assert_eq!(t1.line_no, initial[0].line_no + 1);
         assert_eq!(t1.text, "实现登录 修复 token 刷新", "任务文本内换行折叠为空格");
         let t2 = add_task(wd, "补端到端测试").unwrap();
+        assert!(t2.line_no > t1.line_no);
 
         assert_eq!(
             set_task_status(wd, t1.line_no, Some("过期文本"), "done"),
@@ -716,16 +733,50 @@ mod task_tests {
         assert!(!writeback_task_conclusion(wd, "unlinked-thread", "无关线程"), "未关联任务不回写");
 
         let after = tasks_payload(wd);
-        assert_eq!(after["counts"]["todo"], 1, "模板自带默认任务仍为 todo");
+        assert_eq!(after["counts"]["todo"], 0);
+        let tasks_vec = read_tasks(wd);
+        let t2_loaded = tasks_vec.iter().find(|t| t.line_no == t2.line_no).unwrap();
+        assert_eq!(t2_loaded.last_conclusion.as_deref(), Some("第二版 已修复边界问题"), "结构化任务携带最近结论");
         assert_eq!(after["counts"]["done"], 1);
         assert_eq!(after["counts"]["blocked"], 1);
 
         remove_task(wd, t2.line_no, Some("补端到端测试（含浏览器截图）")).unwrap();
-        assert_eq!(read_tasks(wd).len(), 2, "剩模板默认任务与已完成的 t1");
+        assert_eq!(read_tasks(wd).len(), 1, "只剩已完成的 t1");
         assert_eq!(
             remove_task(wd, 999, None),
             Err("task_not_found"),
             "越界行号安全返回错误"
         );
+    }
+    #[test]
+    fn initialize_memory_writes_brief_once_without_overwriting_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        let brief = "源会话正在做项目中心改造，已完成身份层，下一步补任务面板。";
+        let created = initialize_memory(wd, "kimi-code s1", brief);
+        assert_eq!(created.len(), 3);
+        let p1 = std::fs::read_to_string(resolve_memory_dir(wd).join(PROJECT_FILE)).unwrap();
+        assert!(p1.contains("## 来源简报") && p1.contains(brief), "初始化时把简报写入 PROJECT.md 而非丢弃");
+        std::fs::write(resolve_memory_dir(wd).join(PROJECT_FILE), "用户改过的 PROJECT").unwrap();
+        let again = initialize_memory(wd, "kimi-code s1", brief);
+        assert!(again.is_empty());
+        assert_eq!(std::fs::read_to_string(resolve_memory_dir(wd).join(PROJECT_FILE)).unwrap(), "用户改过的 PROJECT");
+    }
+
+    #[test]
+    fn read_tasks_accepts_halfwidth_and_fullwidth_conclusion_parens() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        ensure_project_memory(wd);
+        std::fs::write(
+            resolve_memory_dir(wd).join(TASKS_FILE),
+            "# 待办\n\n- [ ] 任务A\n  - 最近结论(12-24 10:00）：全角收尾\n- [ ] 任务B\n  - 最近结论(12-24 10:01): 半角冒号\n- [ ] 任务C\n  - 最近结论：无时间戳\n",
+        )
+        .unwrap();
+        let tasks = read_tasks(wd);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].last_conclusion.as_deref(), Some("全角收尾"));
+        assert_eq!(tasks[1].last_conclusion.as_deref(), Some("半角冒号"));
+        assert_eq!(tasks[2].last_conclusion.as_deref(), Some("无时间戳"));
     }
 }

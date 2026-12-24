@@ -201,6 +201,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/projects/tasks", get(projects_api::get_tasks))
         .route("/api/projects/tasks/update", post(projects_api::update_project_task))
         .route("/api/projects/tasks/dispatch", post(projects_api::dispatch_project_task))
+        .route("/api/projects/memory/organize", post(projects_api::organize_memory))
         .route("/", get(embed::index))
         .route("/styles.css", get(embed::styles_css))
         .route("/app.js", get(embed::app_js))
@@ -1021,7 +1022,7 @@ for line in sys.stdin:
         let (status, body) = client.get(&format!("/api/projects/tasks?root_path={}", enc(&proj_norm))).await;
         assert_eq!(status, 200);
         assert_eq!(body["enabled"], true);
-        assert_eq!(body["counts"]["todo"], 1, "模板默认任务计为 todo");
+        assert_eq!(body["counts"]["todo"], 0, "新模板不预置默认任务");
 
         let (status, body) = client.post("/api/projects/tasks/update", serde_json::json!({
             "root_path": proj_norm, "action": "add", "text": "修复登录跳转并回归测试"
@@ -1122,6 +1123,116 @@ for line in sys.stdin:
         let (status, body) = c2.post("/api/projects/tasks/update", serde_json::json!({
             "root_path": proj_norm, "action": "add", "text": "x"
         })).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "memory_disabled");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_memory_organize_starts_agent_turn_and_respects_disabled() {
+        use std::os::unix::fs::PermissionsExt;
+        struct PathGuard(String);
+        impl Drop for PathGuard {
+            fn drop(&mut self) { std::env::set_var("PATH", &self.0); }
+        }
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let kimi = bin.join("kimi");
+        let py = r#"#!/usr/bin/env python3
+import sys, json, os
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for l in sys.stdin:
+    m = json.loads(l)
+    r = m.get("id")
+    t = m.get("method")
+    if t == "initialize":
+        out = {"jsonrpc":"2.0","id":r,"result":{"protocolVersion":1}}
+    elif t == "session/new":
+        out = {"jsonrpc":"2.0","id":r,"result":{"sessionId":"org-s1"}}
+    elif t == "session/prompt":
+        prompt_text = "".join(b.get("text", "") for b in m.get("params", {}).get("prompt", []) if b.get("type") == "text")
+        with open(os.path.join(os.getcwd(), "organize_prompt_received.txt"), "w", encoding="utf-8") as f:
+            f.write(prompt_text)
+        p = os.path.join(os.getcwd(), ".session-trail", "PROJECT.md")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("\nE2E_ORGANIZED\n")
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":m.get("params",{}).get("sessionId"),"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"记忆已整理完毕"}}}})
+        out = {"jsonrpc":"2.0","id":r,"result":{"stopReason":"end_turn"}}
+    elif r is not None and t:
+        out = {"jsonrpc":"2.0","id":r,"result":{}}
+    else:
+        continue
+    send(out)
+"#;
+        std::fs::write(&kimi, py).unwrap();
+        std::fs::set_permissions(&kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let _pg = PathGuard(old_path);
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_norm = crate::models::normalize_path(&proj.to_string_lossy());
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        if let Some(chat) = rt.chat.as_ref() {
+            chat.test_acp_override
+                .lock()
+                .unwrap()
+                .replace(vec![kimi.to_string_lossy().into_owned()]);
+        }
+        let c = HttpClient::new(rt.clone()).await;
+        let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": proj.to_string_lossy() })).await;
+        assert_eq!(status, 200);
+        let (status, body) = c.post("/api/projects/memory/organize", serde_json::json!({ "root_path": proj_norm })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["started"], true, "{body}");
+        assert_eq!(body["thread"]["workdir"], proj_norm.as_str());
+        assert_eq!(body["thread"]["title"], "整理项目记忆");
+        assert!(proj.join(".session-trail/TASKS.md").is_file());
+
+        let tid = body["thread"]["id"].as_str().unwrap().to_string();
+        let mut finished = false;
+        for _ in 0..60 {
+            let (_, detail) = c.get(&format!("/api/chat/thread?id={tid}")).await;
+            let has_reply = detail["messages"]
+                .as_array()
+                .map(|msgs| {
+                    msgs.iter().any(|msg| {
+                        msg["role"] == "assistant"
+                            && msg["text"].as_str().unwrap_or("").contains("记忆已整理完毕")
+                    })
+                })
+                .unwrap_or(false);
+            if has_reply {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(finished, "整理回合应由假 ACP agent 完成并落库回复");
+        let proj_md = std::fs::read_to_string(proj.join(".session-trail/PROJECT.md")).unwrap();
+        assert!(proj_md.contains("E2E_ORGANIZED"));
+        let got_prompt = std::fs::read_to_string(proj.join("organize_prompt_received.txt")).unwrap();
+        assert!(got_prompt.contains("DECISIONS.md") && got_prompt.contains("TASKS.md") && got_prompt.contains("thread:"));
+
+        let rt2 = Arc::new(Runtime::start(home.path(), data.path(), false, true, false).unwrap());
+        if let Some(chat) = rt2.chat.as_ref() {
+            chat.test_acp_override
+                .lock()
+                .unwrap()
+                .replace(vec![kimi.to_string_lossy().into_owned()]);
+        }
+        let c2 = HttpClient::new(rt2).await;
+        let (status, body) = c2.post("/api/projects/memory/organize", serde_json::json!({ "root_path": proj_norm })).await;
         assert_eq!(status, 409);
         assert_eq!(body["code"], "memory_disabled");
     }

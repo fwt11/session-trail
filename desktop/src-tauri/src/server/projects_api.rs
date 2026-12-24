@@ -660,3 +660,85 @@ pub async fn dispatch_project_task(
     }
     json_response(out)
 }
+
+/// 手动「一键整理记忆」：起一个项目内 Agent 对话去读并更新三件套（默认不开每轮自动 record turn）。
+pub async fn organize_memory(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.runtime.memory_enabled {
+        return memory_disabled();
+    }
+    let (root, _) = match task_root_and_enabled(
+        &state,
+        body.get("root_path").and_then(Value::as_str),
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return error_response(StatusCode::CONFLICT, "chat_unavailable", "chat is disabled");
+    };
+    let workdir = Path::new(&root);
+    crate::project_memory::ensure_project_memory(workdir);
+    let preferred = body
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 100)
+        .map(String::from)
+        .or_else(|| {
+            state
+                .runtime
+                .store
+                .get_project_meta(&root)
+                .ok()
+                .flatten()
+                .and_then(|m| m.default_source)
+        })
+        .unwrap_or_else(|| "kimi-code".to_string());
+    let actual_source = match chat.pick_available_agent(&preferred) {
+        Ok(s) => s,
+        Err(e) => return super::chat_api::chat_error(&e.to_string()),
+    };
+    let thread = match chat.create_thread(
+        &actual_source,
+        Some(&root),
+        Some("整理项目记忆"),
+        &serde_json::Map::new(),
+        false,
+    ) {
+        Ok(t) => t,
+        Err(e) => return super::chat_api::chat_error(&e.to_string()),
+    };
+
+    let mem_dir = crate::project_memory::resolve_memory_dir(workdir);
+    let prompt = format!(
+        "请整理本项目的共享记忆文件（先读取现有内容再修改，保留有效信息，不要推倒重写）：\n\
+         1. {proj_md}：结合项目最近工作摘要（稍后随本说明一并附上）和必要的仓库现状检查（如 git log -n 5），\
+         更新「当前状态」与「下一步」小节，去掉过时占位文字，保留仍有用的背景。\n\
+         2. {dec_md}：这是 append-only 决策记录，只在确有新决策时追加条目，绝不删改已有条目。\n\
+         3. {tasks_md}：保持 `- [ ]` / `- [x]` / `- [!]` 语法；保留所有未完成任务的原文与行末 `<!-- thread:... -->` 标记（一个标记都不能丢、不能改），\
+         保留任务下的「最近结论」子行；已完成的条目可集中移到文件底部「## 已完成」小节。\n\
+         完成后用不超过 5 行简要汇报改了哪几个文件、主要变化。",
+        proj_md = mem_dir.join(crate::project_memory::PROJECT_FILE).display(),
+        dec_md = mem_dir.join(crate::project_memory::DECISIONS_FILE).display(),
+        tasks_md = mem_dir.join(crate::project_memory::TASKS_FILE).display(),
+    );
+    let mut out = serde_json::json!({
+        "thread": serde_json::to_value(&thread).unwrap_or(Value::Null),
+        "started": false,
+        "task_id": Value::Null,
+        "warning": Value::Null,
+    });
+    match chat.start_turn(&thread.id, &prompt, &[]) {
+        Ok(task_id) => {
+            out["started"] = Value::Bool(true);
+            out["task_id"] = Value::from(task_id);
+        }
+        Err(error) => {
+            out["warning"] = Value::from(error.to_string());
+        }
+    }
+    json_response(out)
+}

@@ -1807,3 +1807,11 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 .task-row-actions { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px; }
 .memory-section-divider { border-top: 1px solid var(--hairline); margin: 22px 0 16px; }
+
+.task-conclusion {
+  margin-top: 5px; padding: 4px 8px; border-left: 2px solid var(--forest);
+  background: var(--white); color: var(--muted); font-size: 11.5px; line-height: 1.5;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.memory-top-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.memory-top-bar .project-section-hint { margin: 0; flex: 1 1 260px; }

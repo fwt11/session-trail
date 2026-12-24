@@ -150,3 +150,8 @@
   - TASKS.md 任务以文件为唯一真相源：关联写 HTML 注释 `<!-- thread:<id> -->`（markdown 渲染不可见、重解析保留），前端写操作带 `expected_text` 乐观校验，不一致返回 409 `tasks_changed` 让前端刷新重试，绝不盲写覆盖 agent 并发改动。
   - 任务回合收束回写结论放在回合函数 RAII `TaskProgressGuard::drop`（成功/失败/取消早退都覆盖），只在任务关联行下方原地更新 `  - 最近结论(...)` 子行（不刷屏），**不自动把任务勾成 `[x]`**——回合结束不等于任务已被验证完成，勾选留给用户确认。
   - 真·额度避让：`pick_available_agent` 把 `[preferred, ...其余可执行后端（按 key 排序）]` 交给 `prefer_not_limited`；无额度快照或 preferred 未受限时保持原选择（零行为变化）；全受限返回明确错误 `all_agents_rate_limited`。应用到 `create_thread(respect_quota=true)`、`set_thread_agent` 与任务 dispatch；UI 在自动换选时提示实际 Agent。
+- 2026-12-24 记忆整理与交接清理约定（未发版）：
+  - **不再把交接简报的 `todos` 计数转成 TASKS.md 假任务**：简报里的待办统计来自历史快照，写入「处理源会话遗留 N 条待办」会反复制造无法核销的僵尸待办（本仓库 TASKS.md 曾被塞 3 条）。`TASKS.md` 只承载用户/Agent 显式添加的结构化任务，新模板零预置任务；交接简报正文只作为「来源简报」在首次创建时写入 `PROJECT.md`。
+  - **交接/会话视图的记忆初始化锚定项目根**：统一用 `project_root_of_workdir` 解析项目根再写 `.session-trail/`，避免子目录工作区另建记忆目录与项目主记忆分裂。
+  - **「整理记忆」只手动触发、走真实 Agent 回合而非硬编码脚本**：固定规则容易误删上下文，交给 Agent 按明确约束改（先读后改不推倒重写、DECISIONS append-only、TASKS 保留未完成原文和全部 `<!-- thread:... -->` 标记及结论子行、已完成项可集中移底部）；默认不开每轮自动跑 LLM。整理结束复用任务直播流，回项目记忆 Tab 时刷新预览。
+  - **测试隔离教训（再次实证）**：桌面启动 `pathenv` 会把 `~/.kimi-code/bin` 前置进进程 PATH，`kimi` ACP 命令在 Unix 又保持裸名 `kimi` 由子进程 PATH 解析——测试只改 `PATH` 环境变量可能仍命中真机 `kimi` 跑真模型（本次无头验收因此误起真 kimi，且新单测一度只断言 `started=true` 没发现回合未收束）。涉及回合行为的测试必须用 `chat.test_acp_override` 绝对路径钉死 ACP 命令，并轮询断言 assistant 回复落库，不能只断言 `started=true`。
