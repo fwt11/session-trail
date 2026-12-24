@@ -137,3 +137,10 @@
 - 2026-12-23 审批行的「内存等待者」与「库中状态」必须同生共死：进程重启后残留的 pending 行既不会被决策也不会被超时收束（超时定时器也随进程没了），前端每 2s 轮询会把它反复加回来。因此启动即把残留 pending 行收束为 orphaned；决策接口遇到无等待者的孤儿行要就地落库收束，而不是回 unknown_approval 让前端乐观移除后又被轮询加回。
 - 2026-12-23 审批卡必须带「依据」：ACP 的 `session/request_permission` 里 agent 会把要执行的细节放在 `toolCall.content`（文本块）与 `toolCall.rawInput`（结构化入参），我们必须原样保留并展示——只显示 `toolCall.title`（"Bash"）等于让用户盲批。提取逻辑放在 agent 无关层：content 文本与 rawInput 都存，UI 优先展示文本、回落结构化入参；**不做「按包含关系去冗余」的启发式裁剪**——那会把真正的命令行当成包装语删掉（如 `cd /tmp/workdir && rm -f x` 含 `cd /tmp/workdir`），正确性优先于观感，冗余一行摘要无害、漏掉命令是致命的。
 - 2026-12-23 回合外活动（agent 在 ACP prompt 返回之后仍在继续工作）必须被接住并显性提示：「没有活动回合」不等于「agent 没在干活」——agent 可以把长跑工作放进 detached 后台任务，后台任务完成会驱动新的内部回合并继续发 session/update。内容落**独立的 assistant 行**（原回合的「完成于/耗时」是既成事实，混行会让时间戳说谎）；提示放两处（侧栏条目标记 + 输入框上方横幅），因为用户可能正在看别的线程。静默判定窗口取 600s（现场实测最长静默近 5 分钟）——**不用更短的空闲超时**：那会把「还在跑」误判成「跑完了」，正是本次要消灭的坑；也**不依赖「工具调用未收束」做信号**：kimi 的 detached 任务不给终态（tool_call 永远停在 in_progress），据此判断会把早已结束的会话长期标成在跑。
+- 2026-12-24 应用中心从「对话」改为「项目」（P0 首批落地，未提交/未发版）：
+  - 顶栏入口 `data-view="chat"` / localStorage 键值保持不变（减少兼容面），标签改为「项目 / Projects」，顺序改为「项目 / 时间线 / 技能」，默认落地项目视图；项目内聊天单元仍叫「对话/线程」。
+  - 项目身份与归集：新增 `projects` 表（root_path 主键，name/pinned/archived/default_source/manual）与 `projects.rs` 实时归集——手动根最长前缀匹配优先，其次向上找 `.git`（兼容 worktree `.git` 文件），再退普通目录；家目录、文件系统根、空串一律归「收件箱」（不建项目、不写记忆）；工作区/线程的 `project_root` 实时计算而非落列冗余。
+  - 审批与隐藏线程：项目待审批计数和 `/api/chat/approvals?project=<root|none>` 均覆盖隐藏线程（归档对话不能让审批请求静默消失）；无 `thread_id` 且无 `project` 参数返回 400。
+  - 项目记忆三件套：只在「项目内新建对话（`/api/chat/new` 且 workdir 可解析为项目根）」与手动「初始化项目记忆」两个时机初始化（`/api/projects/add` 不主动建文件，方便先看状态再决定）；桥接只更新已存在的原生记忆文件（AGENTS.md 有则原位更新标记段，绝不自动新建 CLAUDE.md/KIMI.md）；保存走白名单文件名 + 512KB 业务上限 + 临时文件原子替换，路由 body limit 提到 1MB 以避开外层 64KB 拦截。
+  - `chat/new` 自动初始化记忆已在 `chat.new` 响应前同步完成；项目概览 Tab 为「对话（含审批收件箱）/ 历史足迹（`/api/sessions?workdir_tree=`）/ 记忆与任务（预览+编辑）」。
+  - 教训：rust-embed 前端嵌入重编保险 `SESSION_TRAIL_UI_HASH` 必须在源码里真实经 `env!()` 引用（已在 `server/embed.rs` 补 `UI_CONTENT_HASH` 常量），只写 `println!("cargo:rustc-env=...")` 而代码不读，rustc 不会把它算作重编条件。

@@ -964,9 +964,9 @@ impl ChatManager {
     /// None=可见线程；Some(true)=只看隐藏（侧栏恢复面板用）
     pub fn list_threads(&self, hidden: Option<bool>) -> Result<Vec<ChatThread>, ChatError> {
         let result = if hidden == Some(true) {
-            self.store.list_hidden_threads(100)
+            self.store.list_hidden_threads(1_000_000)
         } else {
-            self.store.list_threads(100)
+            self.store.list_threads(1_000_000)
         };
         result.map_err(|error| ChatError(error.to_string()))
     }
@@ -3625,10 +3625,10 @@ pub fn content_blocks(prompt: &str, attachments: &[Value]) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod e2e_tests {
+pub(crate) mod e2e_tests {
     use super::*;
     /// PATH 是进程级环境变量：e2e 测试必须串行执行
-    static E2E_MUTEX: Mutex<()> = Mutex::new(());
+    pub(crate) static E2E_MUTEX: Mutex<()> = Mutex::new(());
 
     fn write_fake_agent(home: &Path) -> PathBuf {
         let bin = home.join("bin");

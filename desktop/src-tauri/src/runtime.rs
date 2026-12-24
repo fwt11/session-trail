@@ -27,6 +27,7 @@ pub struct Runtime {
     pub content_enabled: bool,
     #[allow(dead_code)] // api.rs status 端点读取
     pub chat_enabled: bool,
+    pub memory_enabled: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -78,6 +79,7 @@ impl Runtime {
             data_dir: Some(data_dir.to_path_buf()),
             content_enabled: content,
             chat_enabled: true,
+            memory_enabled,
             stop: Arc::new(AtomicBool::new(false)),
         };
         runtime.initial_pass();

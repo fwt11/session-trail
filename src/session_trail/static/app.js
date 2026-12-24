@@ -118,7 +118,7 @@ const state = {
   statuses: [],
   groups: [],
   activeSession: null,
-  workbench: { content_enabled: true, chat_enabled: true, session_actions: false },
+  workbench: { content_enabled: true, chat_enabled: true, session_actions: false, project_actions: false, memory_enabled: true },
   // 渲染保状态（阶段 1）：上次渲染的会话集指纹 + 展开中的工作段（重建后回放）
   // null = 尚未渲染过（空数组的指纹是 ""，不能用空串当哨兵，否则 0 会话永远跳过首帧渲染）
   renderedFingerprint: null,
@@ -613,7 +613,12 @@ async function loadStatus() {
     chat_enabled: Boolean(status.chat_enabled),
     session_actions: Boolean(status.session_actions),
     thread_actions: Boolean(status.thread_actions),
+    project_actions: Boolean(status.project_actions),
+    memory_enabled: status.memory_enabled !== false,
   };
+  projectState.enabled = Boolean(state.workbench.project_actions && state.workbench.chat_enabled);
+  projectState.memoryEnabled = state.workbench.memory_enabled;
+  applyProjectSidebarLabels();
   loadGroups();
   loadHiddenSessions().catch(() => {});
   loadArchivedThreads().catch(() => {});
@@ -1688,11 +1693,16 @@ function switchView(view) {
   }
   if (view === "chat") {
     startActivityPolling();
+    if (projectState.enabled) loadProjects().catch(() => {});
     refreshChat()
       .then(() => {
-        if (!chatState.activeThreadId) {
+        if (chatState.activeThreadId) return;
+        if (projectState.enabled) {
+          const target = projectState.selectedRoot ||
+            projectState.projects.find((p) => !p.archived)?.root_path || "none";
+          openProject(target).catch(() => {});
+        } else {
           setChatMode("start");
-          loadStartConfig().catch(() => {});
         }
       })
       .catch(() => {});
@@ -1712,6 +1722,8 @@ const chatState = {
   handoffSource: null,
   activeThreadId: null,
   activeThread: null,
+  mode: "start",
+  presetProjectRoot: null,
   threadQuery: "",
   // 每个线程自己的进行中回合：threadId → { taskId, abort, text, thinking }
   // 后端每线程独立 ACP 会话，多线程并发跑是常态；UI 按线程路由渲染。
@@ -1728,15 +1740,24 @@ const chatState = {
 // 选中线程后切换到 thread 模式（头部 + 消息流）。
 function setChatMode(mode) {
   const startMode = mode === "start";
+  const projectMode = mode === "project";
+  chatState.mode = mode;
   document.getElementById("chat-area").classList.toggle("is-start", startMode);
-  document.getElementById("chat-header").hidden = startMode;
+  document.getElementById("chat-area").classList.toggle("is-project", projectMode);
+  document.getElementById("chat-header").hidden = mode !== "thread";
   document.getElementById("chat-start").hidden = !startMode;
-  document.getElementById("chat-messages").hidden = startMode;
+  document.getElementById("chat-messages").hidden = mode !== "thread";
+  const projectWorkspace = document.getElementById("project-workspace");
+  if (projectWorkspace) projectWorkspace.hidden = !projectMode;
+  const composer = document.getElementById("chat-composer");
+  if (composer) composer.hidden = projectMode;
   document.getElementById("workdir-toggle").hidden = !startMode;
-  if (startMode) {
+  if (startMode || projectMode) {
+    document.getElementById("chat-breadcrumb").hidden = true;
     document.getElementById("chat-agent-switch").hidden = true;
     document.getElementById("chat-agent-switch-menu").hidden = true;
-    document.getElementById("workdir-row").hidden = !chatState.workdirExpanded;
+    document.getElementById("workdir-row").hidden = projectMode || !chatState.workdirExpanded;
+    if (projectMode) document.getElementById("workdir-history").hidden = true;
     chatState.activeThread = null;
     chatState.activeThreadId = null;
     document.getElementById("chat-title").textContent = t("chat.title");
@@ -1746,10 +1767,16 @@ function setChatMode(mode) {
     chatState.thoughtNode = null;
     chatState.stepsNode = null;
     syncComposerState(); // 起始页没有"当前线程"，按钮状态按无回合复位
-    checkWorkdirHistory().catch(() => {}); // 交接面板的来源/计数会过期，进起始页时刷新
   } else {
     document.getElementById("workdir-row").hidden = true;
     document.getElementById("workdir-history").hidden = true;
+  }
+  if (startMode) {
+    renderStartProjectBanner();
+    checkWorkdirHistory().catch(() => {}); // 交接面板的来源/计数会过期，进起始页时刷新
+  } else {
+    const banner = document.getElementById("start-project-banner");
+    if (banner) banner.hidden = true;
   }
   updateComposerPlaceholder();
   if (startMode) loadStartConfig().catch(() => {});
@@ -1814,10 +1841,15 @@ async function loadChatThreads() {
   }
   chatState.threads = result.threads || [];
   renderThreadList();
+  refreshProjectThreadsBox();
 }
 
-// 线程列表渲染（搜索框为纯前端过滤：标题/目录即输即滤，两版后端都可用）
+// 侧栏列表渲染：项目中心模式渲染项目列表，否则回退到原扁平线程列表（搜索框纯前端过滤）
 function renderThreadList() {
+  if (projectState.enabled) {
+    renderProjectSidebarList();
+    return;
+  }
   const query = chatState.threadQuery.trim().toLowerCase();
   const visible = query
     ? chatState.threads.filter(
@@ -1829,48 +1861,726 @@ function renderThreadList() {
   const list = document.getElementById("thread-list");
   list.replaceChildren();
   document.getElementById("threads-empty").hidden = visible.length !== 0;
-  for (const thread of visible) {
-    const item = element("div", "thread-item");
-    item.tabIndex = 0;
-    item.setAttribute("role", "button");
-    item.dataset.threadId = thread.id;
-    if (thread.id === chatState.activeThreadId) item.classList.add("is-active");
-    const body = element("span", "thread-body");
-    const titleEl = element("span", "thread-title", thread.title || t("chat.title"));
-    titleEl.title = thread.title || t("chat.title");
-    const pathLine = element("span", "thread-path", thread.workdir || "");
-    pathLine.title = thread.workdir || "";
-    if (!thread.workdir) pathLine.hidden = true;
-    // 审批可见性：挂起审批的线程在 meta 行前置醒目提示（阶段 1 接线）
-    const pending = thread.approvals_pending ?? 0;
-    let metaText = `${sourceLabel(thread.source)} · ${formatTime(thread.updated_at)}`;
-    if (pending > 0) {
-      metaText = `${t("chat.approvals_pending_badge", { n: pending })} · ${metaText}`;
-      item.title = t("chat.approvals_pending_badge", { n: pending });
-      item.setAttribute("aria-label", metaText);
+  for (const thread of visible) list.append(makeThreadSidebarItem(thread));
+  applyActivityBadges();
+}
+
+function makeThreadSidebarItem(thread) {
+  const item = element("div", "thread-item");
+  item.tabIndex = 0;
+  item.setAttribute("role", "button");
+  item.dataset.threadId = thread.id;
+  if (thread.id === chatState.activeThreadId) item.classList.add("is-active");
+  const body = element("span", "thread-body");
+  const titleEl = element("span", "thread-title", thread.title || t("chat.title"));
+  titleEl.title = thread.title || t("chat.title");
+  const pathLine = element("span", "thread-path", thread.workdir || "");
+  pathLine.title = thread.workdir || "";
+  if (!thread.workdir) pathLine.hidden = true;
+  const pending = thread.approvals_pending ?? 0;
+  let metaText = `${sourceLabel(thread.source)} · ${formatTime(thread.updated_at)}`;
+  if (pending > 0) {
+    metaText = `${t("chat.approvals_pending_badge", { n: pending })} · ${metaText}`;
+    item.title = t("chat.approvals_pending_badge", { n: pending });
+    item.setAttribute("aria-label", metaText);
+  }
+  const running = element("span", "thread-running", t("chat.background_badge"));
+  running.hidden = true;
+  body.append(
+    titleEl,
+    pathLine,
+    running,
+    element("span", "thread-meta" + (pending > 0 ? " has-approval" : ""), metaText),
+  );
+  item.append(makeToolMark(thread.source), body);
+  item.addEventListener("click", () => selectThread(thread.id).catch(() => {}));
+  item.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectThread(thread.id).catch(() => {});
     }
-    // 「后台运行中」标记：agent 在本回合结束后仍在继续工作（2026-12-23 现场：
-    // 界面显示「完成」而 agent 还在后台干活，用户差点直接关掉软件）
-    const running = element("span", "thread-running", t("chat.background_badge"));
-    running.hidden = true;
-    body.append(
-      titleEl,
-      pathLine,
-      running,
-      element("span", "thread-meta" + (pending > 0 ? " has-approval" : ""), metaText),
+  });
+  attachThreadContextMenu(item, thread, titleEl);
+  return item;
+}
+
+// ---- 项目中心工作台 ----
+
+const projectState = {
+  enabled: false,
+  projects: [],
+  inbox: { thread_count: 0, approvals_pending: 0, background_count: 0 },
+  memoryEnabled: true,
+  selectedRoot: null,
+  tab: "threads",
+  memoryTab: "PROJECT.md",
+  memoryFiles: [],
+  memoryEditing: false,
+};
+
+function applyProjectSidebarLabels() {
+  const heading = document.getElementById("threads-heading");
+  const empty = document.getElementById("threads-empty");
+  const addBtn = document.getElementById("project-add");
+  if (heading) heading.textContent = t(projectState.enabled ? "project.heading" : "chat.threads");
+  if (empty) empty.textContent = t(projectState.enabled ? "project.empty" : "chat.threads_empty");
+  if (addBtn) addBtn.hidden = !projectState.enabled;
+}
+
+async function loadProjects() {
+  if (!projectState.enabled) return;
+  let result;
+  try {
+    result = await api("/api/projects");
+  } catch (error) {
+    return;
+  }
+  projectState.projects = result.projects || [];
+  projectState.inbox = result.inbox || projectState.inbox;
+  if (typeof result.memory_enabled === "boolean") projectState.memoryEnabled = result.memory_enabled;
+  renderProjectArchivePanel();
+  renderThreadList();
+}
+
+function renderProjectArchivePanel() {
+  const panel = document.getElementById("project-archive-panel");
+  const list = document.getElementById("project-archive-list");
+  if (!panel || !list) return;
+  const archived = projectState.projects.filter((p) => p.archived);
+  panel.hidden = archived.length === 0;
+  document.getElementById("project-archive-count").textContent = archived.length ? String(archived.length) : "";
+  list.replaceChildren();
+  for (const project of archived) {
+    const row = element("div", "hidden-row");
+    const main = element("button", "hidden-main");
+    main.type = "button";
+    main.title = project.root_path;
+    main.append(
+      element("span", "hidden-title", project.name),
+      element("span", "hidden-meta", project.root_path),
     );
-    item.append(makeToolMark(thread.source), body);
-    item.addEventListener("click", () => selectThread(thread.id).catch(() => {}));
-    item.addEventListener("keydown", (event) => {
+    main.addEventListener("click", () => openProject(project.root_path).catch(() => {}));
+    const restore = element("button", "text-button hidden-restore", t("project.unarchive"));
+    restore.type = "button";
+    restore.addEventListener("click", () => updateProjectMeta(project.root_path, { archived: false }).catch(() => {}));
+    row.append(main, restore);
+    list.append(row);
+  }
+}
+
+function projectThreadsFor(root) {
+  return chatState.threads.filter((thread) =>
+    root === "none" ? !thread.project_root : thread.project_root === root,
+  );
+}
+
+function projectDisplayName(root) {
+  if (root === "none") return t("project.inbox");
+  const found = projectState.projects.find((p) => p.root_path === root);
+  if (found) return found.name;
+  const tail = String(root || "").replace(/\/+$/, "").split("/").pop();
+  return tail || root || "";
+}
+
+function makeProjectSidebarItem(opts) {
+  const item = element("div", "thread-item project-item" + (opts.isInbox ? " is-inbox" : ""));
+  item.tabIndex = 0;
+  item.setAttribute("role", "button");
+  item.dataset.projectRoot = opts.root;
+  if (projectState.selectedRoot === opts.root) item.classList.add("is-active");
+  const body = element("span", "thread-body");
+  const titleRow = element("span", "project-title-row");
+  titleRow.append(element("span", "thread-title", opts.name));
+  if (opts.gitBranch) titleRow.append(element("span", "project-branch", opts.gitBranch));
+  const pathLine = element("span", "thread-path", opts.pathText);
+  pathLine.title = opts.pathText;
+  const badges = element("span", "project-badges");
+  badges.append(element("span", "", t("project.thread_count", { n: opts.threadCount })));
+  if (opts.approvals > 0) {
+    badges.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: opts.approvals })));
+  }
+  if (opts.bgCount > 0) {
+    badges.append(element("span", "project-badge-bg", t("chat.background_badge")));
+  }
+  badges.append(element("span", "", formatTime(opts.lastAt || "")));
+  body.append(titleRow, pathLine, badges);
+  item.append(element("span", "project-mark", opts.isInbox ? "▤" : "▣"), body);
+  const open = () => openProject(opts.root).catch(() => {});
+  item.addEventListener("click", open);
+  item.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      open();
+    }
+  });
+  if (opts.project) attachProjectContextMenu(item, opts.project);
+  return item;
+}
+
+function renderProjectSidebarList() {
+  const query = chatState.threadQuery.trim().toLowerCase();
+  const active = projectState.projects.filter((p) => !p.archived);
+  const visible = query
+    ? active.filter((p) =>
+        p.name.toLowerCase().includes(query) ||
+        p.root_path.toLowerCase().includes(query) ||
+        projectThreadsFor(p.root_path).some((th) => (th.title || "").toLowerCase().includes(query)),
+      )
+    : active;
+  const list = document.getElementById("thread-list");
+  list.replaceChildren();
+  const empty = document.getElementById("threads-empty");
+  empty.hidden = visible.length !== 0 || query.length > 0;
+  for (const project of visible) {
+    list.append(makeProjectSidebarItem({
+      root: project.root_path,
+      name: project.name,
+      gitBranch: project.git_branch,
+      project,
+      pathText: project.root_path,
+      threadCount: project.thread_count,
+      approvals: project.approvals_pending,
+      bgCount: project.background_count,
+      lastAt: project.last_activity_at,
+    }));
+  }
+  const inboxThreads = projectThreadsFor("none");
+  const inboxMatch = !query ||
+    inboxThreads.some((th) => (th.title || "").toLowerCase().includes(query)) ||
+    t("project.inbox").toLowerCase().includes(query);
+  if (inboxMatch) {
+    const inbox = projectState.inbox || {};
+    list.append(makeProjectSidebarItem({
+      root: "none",
+      isInbox: true,
+      name: t("project.inbox"),
+      pathText: t("project.inbox_hint"),
+      threadCount: inbox.thread_count ?? inboxThreads.length,
+      approvals: inbox.approvals_pending || 0,
+      bgCount: inbox.background_count || 0,
+      lastAt: inbox.last_activity_at || "",
+    }));
+  }
+}
+
+function attachProjectContextMenu(item, project) {
+  const entries = () => [
+    {
+      label: project.pinned ? t("project.unpin") : t("project.pin"),
+      run: () => updateProjectMeta(project.root_path, { pinned: !project.pinned }).catch(() => {}),
+    },
+    { label: t("project.rename"), run: () => openProjectNameDialog(project) },
+    {
+      label: t("project.archive"),
+      run: () => archiveProjectByRoot(project.root_path).catch(() => {}),
+    },
+  ];
+  item.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openThreadMenu(event.clientX, event.clientY, entries());
+  });
+}
+
+async function updateProjectMeta(root, patch, options = {}) {
+  try {
+    await api("/api/projects/update", {
+      method: "POST",
+      body: JSON.stringify({ root_path: root, ...patch }),
+    });
+  } catch (error) {
+    showToast(error.payload?.message || t("project.save_failed"));
+    return false;
+  }
+  await loadProjects();
+  if (options.toast !== false) showToast(t("project.saved"));
+  if (chatState.mode === "project" && projectState.selectedRoot === root && !projectState.memoryEditing && options.rerender !== false) {
+    renderProjectWorkspace().catch(() => {});
+  }
+  return true;
+}
+
+async function archiveProjectByRoot(root) {
+  const ok = await updateProjectMeta(root, { archived: true }, { rerender: false });
+  if (!ok) return;
+  if (projectState.selectedRoot === root && chatState.mode === "project") {
+    const next = projectState.projects.find((p) => !p.archived && p.root_path !== root);
+    await openProject(next ? next.root_path : "none");
+  }
+}
+
+function openProjectNameDialog(project) {
+  const dialog = document.getElementById("project-name-dialog");
+  const input = document.getElementById("project-name-input");
+  dialog.dataset.root = project.root_path;
+  input.value = project.alias || "";
+  document.getElementById("project-name-save").onclick = async () => {
+    const name = input.value.trim() || null;
+    if (await updateProjectMeta(project.root_path, { name }, { rerender: true })) dialog.close();
+  };
+  dialog.showModal();
+  input.focus();
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (error) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (err) { ok = false; }
+    area.remove();
+    return ok;
+  }
+}
+
+async function openProject(root, options = {}) {
+  const changed = projectState.selectedRoot !== root;
+  projectState.selectedRoot = root;
+  if (changed) projectState.memoryEditing = false;
+  projectState.tab = options.tab || (changed || root === "none" ? "threads" : projectState.tab);
+  if (root === "none") projectState.tab = "threads";
+  setChatMode("project");
+  renderThreadList();
+  await renderProjectWorkspace();
+}
+
+async function renderProjectWorkspace() {
+  const container = document.getElementById("project-workspace");
+  const root = projectState.selectedRoot;
+  if (!container || !root || chatState.mode !== "project") return;
+  const isInbox = root === "none";
+  const project = isInbox ? null : projectState.projects.find((p) => p.root_path === root);
+  const name = isInbox ? t("project.inbox") : (project?.name || projectDisplayName(root));
+  const frag = document.createDocumentFragment();
+
+  const hero = element("div", "project-hero");
+  hero.append(element("p", "project-eyebrow", isInbox ? "INBOX" : "PROJECT"));
+  const titleRow = element("div", "project-hero-title-row");
+  titleRow.append(element("h2", "project-hero-title", name));
+  if (project?.git_branch) titleRow.append(element("span", "project-branch", project.git_branch));
+  hero.append(titleRow);
+
+  if (!isInbox) {
+    const pathRow = element("div", "project-hero-path-row");
+    pathRow.append(element("code", "project-hero-path", root));
+    const copyBtn = element("button", "chip-toggle", t("project.copy_path"));
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", async () => {
+      if (await copyText(root)) showToast(t("project.copied"));
+    });
+    pathRow.append(copyBtn);
+    hero.append(pathRow);
+  } else {
+    hero.append(element("p", "project-section-hint", t("project.inbox_hint")));
+  }
+
+  const actions = element("div", "project-hero-actions");
+  const newBtn = element("button", "button button-accent", isInbox ? t("chat.new") : t("project.new_in_project"));
+  newBtn.type = "button";
+  newBtn.addEventListener("click", () => startNewThreadInProject(isInbox ? null : root));
+  actions.append(newBtn);
+  if (!isInbox) {
+    const pinBtn = element("button", "chip-toggle", project?.pinned ? t("project.unpin") : t("project.pin"));
+    pinBtn.type = "button";
+    pinBtn.addEventListener("click", () => updateProjectMeta(root, { pinned: !project?.pinned }).catch(() => {}));
+    const renameBtn = element("button", "chip-toggle", t("project.rename"));
+    renameBtn.type = "button";
+    renameBtn.addEventListener("click", () => openProjectNameDialog(project || { root_path: root, alias: null }));
+    const archiveBtn = element("button", "chip-toggle", project?.archived ? t("project.unarchive") : t("project.archive"));
+    archiveBtn.type = "button";
+    archiveBtn.addEventListener("click", async () => {
+      if (project?.archived) await updateProjectMeta(root, { archived: false }).catch(() => {});
+      else await archiveProjectByRoot(root).catch(() => {});
+    });
+    const agentLabel = element("label", "project-default-agent");
+    agentLabel.append(element("span", "", t("project.default_agent")));
+    const select = document.createElement("select");
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = t("project.default_agent_auto");
+    select.append(autoOpt);
+    for (const agent of chatState.agents) {
+      if (!agent.available && agent.source !== project?.default_source) continue;
+      const opt = document.createElement("option");
+      opt.value = agent.source;
+      opt.textContent = sourceLabel(agent.source);
+      select.append(opt);
+    }
+    select.value = project?.default_source || "";
+    select.addEventListener("change", () => {
+      updateProjectMeta(root, { default_source: select.value || null }, { rerender: false }).catch(() => {});
+    });
+    agentLabel.append(select);
+    actions.append(pinBtn, renameBtn, archiveBtn, agentLabel);
+  }
+  hero.append(actions);
+  if (!isInbox && project) {
+    const strip = element("div", "project-stat-strip");
+    strip.append(
+      element("span", "", t("project.thread_count", { n: projectThreadsFor(root).length || project.thread_count })),
+      element("span", "", t("project.session_count", { n: project.session_count })),
+    );
+    hero.append(strip);
+  }
+  frag.append(hero);
+
+  const tabsBar = element("div", "project-tabs");
+  tabsBar.setAttribute("role", "tablist");
+  const tabDefs = isInbox
+    ? [["threads", `${t("project.tab_threads")} (${projectThreadsFor("none").length})`]]
+    : [
+        ["threads", `${t("project.tab_threads")} (${projectThreadsFor(root).length})`],
+        ["history", t("project.tab_history")],
+        ["memory", t("project.tab_memory")],
+      ];
+  for (const [key, label] of tabDefs) {
+    const btn = element("button", "project-tab" + (projectState.tab === key ? " is-active" : ""), label);
+    btn.type = "button";
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", String(projectState.tab === key));
+    btn.addEventListener("click", () => {
+      projectState.tab = key;
+      projectState.memoryEditing = false;
+      renderProjectWorkspace().catch(() => {});
+    });
+    tabsBar.append(btn);
+  }
+  frag.append(tabsBar);
+  const body = element("div", "project-tab-body");
+  frag.append(body);
+  container.replaceChildren(frag);
+  await renderProjectTabBody(body, root, isInbox);
+}
+
+async function renderProjectTabBody(host, root, isInbox) {
+  if (projectState.tab === "threads") {
+    const approvalsWrap = element("div", "project-section");
+    approvalsWrap.id = "project-approvals-wrap";
+    approvalsWrap.hidden = true;
+    const threadsWrap = element("div", "project-section");
+    threadsWrap.id = "project-threads-wrap";
+    host.append(approvalsWrap, threadsWrap);
+    renderProjectThreadsInto(threadsWrap, root);
+    loadProjectApprovalsInto(approvalsWrap, root).catch(() => {});
+    return;
+  }
+  if (projectState.tab === "history") {
+    host.append(element("p", "project-empty-note", t("loading.text")));
+    let result;
+    try {
+      result = await api(`/api/sessions?workdir_tree=${encodeURIComponent(root)}&limit=100`);
+    } catch (error) {
+      result = { sessions: [] };
+    }
+    if (chatState.mode !== "project" || projectState.tab !== "history" || projectState.selectedRoot !== root) return;
+    host.replaceChildren();
+    const sessions = result.sessions || [];
+    if (!sessions.length) {
+      host.append(element("p", "project-empty-note", t("project.no_sessions")));
+      return;
+    }
+    for (const session of sessions) {
+      const row = element("button", "project-session-row");
+      row.type = "button";
+      const main = element("span", "project-session-main");
+      const sub = session.workdir && root && session.workdir.startsWith(`${root}/`)
+        ? session.workdir.slice(root.length + 1) : "";
+      main.append(
+        element("span", "project-session-title", sessionTitle(session)),
+        element("span", "project-session-meta",
+          `${session.workdir || ""}${sub ? ` · ${t("project.relative_dir", { path: sub })}` : ""} · ${formatTime(session.updated_at)}`),
+      );
+      row.append(main, makeSourceBadge(session.source));
+      row.addEventListener("click", () => showDetails(session));
+      host.append(row);
+    }
+    return;
+  }
+  if (projectState.tab === "memory") {
+    host.append(element("p", "project-section-hint", t("project.memory_intro")));
+    const memoryHost = element("div", "memory-panel-host");
+    host.append(memoryHost);
+    await loadProjectMemoryInto(memoryHost, root);
+  }
+}
+
+function renderProjectThreadsInto(wrap, root) {
+  wrap.replaceChildren();
+  const threads = projectThreadsFor(root);
+  if (!threads.length) {
+    wrap.append(element("p", "project-empty-note", t("project.no_threads")));
+    return;
+  }
+  const list = element("div", "project-thread-list");
+  for (const thread of threads) {
+    const row = element("div", "project-thread-row");
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    const main = element("div", "project-thread-main");
+    const titleEl = element("span", "project-thread-title", thread.title || t("chat.title"));
+    const rel = thread.workdir && root !== "none" && thread.workdir.startsWith(`${root}/`)
+      ? thread.workdir.slice(root.length + 1) : "";
+    const pathText = root === "none" ? (thread.workdir || "") : (rel ? t("project.relative_dir", { path: rel }) : "");
+    main.append(
+      titleEl,
+      element("span", "project-thread-sub",
+        `${sourceLabel(thread.source)}${pathText ? " · " + pathText : ""} · ${formatFullTime(thread.updated_at)}`),
+    );
+    const side = element("div", "project-thread-side");
+    const pending = thread.approvals_pending ?? 0;
+    if (pending > 0) side.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: pending })));
+    if (thread.background?.active || chatState.streams[thread.id]) {
+      side.append(element("span", "project-badge-bg", t("chat.background_badge")));
+    }
+    row.append(main, side);
+    row.addEventListener("click", () => selectThread(thread.id).catch(() => {}));
+    row.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         selectThread(thread.id).catch(() => {});
       }
     });
-    attachThreadContextMenu(item, thread, titleEl);
-    list.append(item);
+    attachThreadContextMenu(row, thread, titleEl);
+    list.append(row);
   }
-  applyActivityBadges();
+  wrap.append(list);
+}
+
+function refreshProjectThreadsBox() {
+  const wrap = document.getElementById("project-threads-wrap");
+  if (wrap && chatState.mode === "project" && projectState.selectedRoot) {
+    renderProjectThreadsInto(wrap, projectState.selectedRoot);
+    const firstTab = document.querySelector("#project-workspace .project-tab");
+    if (firstTab) firstTab.textContent = `${t("project.tab_threads")} (${projectThreadsFor(projectState.selectedRoot).length})`;
+  }
+}
+
+async function loadProjectApprovalsInto(wrap, root) {
+  let result;
+  try {
+    result = await api(`/api/chat/approvals?project=${encodeURIComponent(root)}`);
+  } catch (error) {
+    return;
+  }
+  if (chatState.mode !== "project" || projectState.tab !== "threads" || projectState.selectedRoot !== root) return;
+  const approvals = result.approvals || [];
+  const signature = approvals.map((a) => a.id).sort().join(",");
+  if (wrap.dataset.signature === signature) return;
+  wrap.dataset.signature = signature;
+  wrap.replaceChildren();
+  if (!approvals.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const box = element("div", "project-approval-box");
+  const head = element("div", "project-section-head");
+  head.append(element("h3", "project-section-title", `${t("project.approval_inbox")} (${approvals.length})`));
+  box.append(head, element("p", "project-section-hint", t("project.approval_inbox_hint")));
+  for (const approval of approvals) {
+    const holder = element("div");
+    if (approval.thread_title) holder.append(element("div", "project-approval-thread", approval.thread_title));
+    holder.append(buildApprovalCard(approval, () => {
+      wrap.dataset.signature = "";
+      loadProjectApprovalsInto(wrap, root).catch(() => {});
+      loadProjects().catch(() => {});
+    }));
+    box.append(holder);
+  }
+  wrap.append(box);
+}
+
+async function loadProjectMemoryInto(host, root) {
+  let result;
+  try {
+    result = await api(`/api/projects/memory?root_path=${encodeURIComponent(root)}`);
+  } catch (error) {
+    if (host.isConnected) host.replaceChildren(element("p", "project-empty-note", t("project.memory_save_failed")));
+    return;
+  }
+  if (projectState.selectedRoot !== root) return;
+  projectState.memoryFiles = result.files || [];
+  projectState.memoryEnabled = result.enabled !== false;
+  renderMemoryPanelContent(host, root);
+}
+
+function renderMemoryPanelContent(host, root) {
+  host.replaceChildren();
+  if (!projectState.memoryEnabled) {
+    host.append(element("p", "project-empty-note", t("project.memory_disabled_hint")));
+    return;
+  }
+  const subtabs = element("div", "memory-subtabs");
+  for (const name of ["PROJECT.md", "DECISIONS.md", "TASKS.md"]) {
+    const btn = element("button", "chip-toggle" + (projectState.memoryTab === name ? " is-active" : ""), name);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      projectState.memoryTab = name;
+      projectState.memoryEditing = false;
+      renderMemoryPanelContent(host, root);
+    });
+    subtabs.append(btn);
+  }
+  host.append(subtabs);
+
+  const name = projectState.memoryTab;
+  const entry = projectState.memoryFiles.find((f) => f.name === name) ||
+    { name, content: "", exists: false, mtime_ms: null, path: "" };
+  const panel = element("div", "memory-file-panel");
+  const metaRow = element("div", "memory-file-meta");
+  metaRow.append(element("code", "", entry.path || name));
+  const right = element("span");
+  if (entry.mtime_ms) right.append(element("span", "", t("project.memory_mtime", { time: formatFullTime(entry.mtime_ms) }) + " "));
+  const editBtn = element("button", "chip-toggle", t("project.memory_edit"));
+  editBtn.type = "button";
+  editBtn.addEventListener("click", () => {
+    projectState.memoryEditing = true;
+    renderMemoryPanelContent(host, root);
+  });
+  const initBtn = element("button", "chip-toggle", t("project.memory_init"));
+  initBtn.type = "button";
+  initBtn.addEventListener("click", async () => {
+    initBtn.disabled = true;
+    try {
+      await api("/api/projects/memory/init", {
+        method: "POST",
+        body: JSON.stringify({ root_path: root }),
+      });
+      showToast(t("project.memory_init_done"));
+      projectState.memoryEditing = false;
+      await loadProjectMemoryInto(host, root);
+    } catch (error) {
+      showToast(error.payload?.message || t("project.memory_init_failed"));
+      initBtn.disabled = false;
+    }
+  });
+  if (entry.exists || projectState.memoryEditing) right.append(editBtn);
+  if (entry.mtime_ms || projectState.memoryFiles.some((f) => !f.exists)) right.append(initBtn);
+  metaRow.append(right);
+  panel.append(metaRow);
+
+  if (projectState.memoryEditing) {
+    editBtn.hidden = true;
+    const textarea = document.createElement("textarea");
+    textarea.className = "memory-editor";
+    textarea.value = entry.content || "";
+    const actions = element("div", "memory-actions");
+    const saveBtn = element("button", "button button-accent", t("project.memory_save"));
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      try {
+        const res = await api("/api/projects/memory/save", {
+          method: "POST",
+          body: JSON.stringify({ root_path: root, file: name, content: textarea.value }),
+        });
+        const idx = projectState.memoryFiles.findIndex((f) => f.name === name);
+        if (idx >= 0) projectState.memoryFiles[idx] = res.file;
+        else projectState.memoryFiles.push(res.file);
+        projectState.memoryEditing = false;
+        showToast(t("project.memory_saved"));
+        renderMemoryPanelContent(host, root);
+      } catch (error) {
+        showToast(error.payload?.message || t("project.memory_save_failed"));
+        saveBtn.disabled = false;
+      }
+    });
+    const cancelBtn = element("button", "button", t("project.memory_cancel"));
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => {
+      projectState.memoryEditing = false;
+      renderMemoryPanelContent(host, root);
+    });
+    actions.append(saveBtn, cancelBtn);
+    panel.append(textarea, actions);
+  } else if (entry.exists) {
+    const body = element("div", "memory-file-body md-body");
+    body.innerHTML = markdownToHtml(entry.content || "");
+    panel.append(body);
+  } else {
+    panel.append(element("p", "project-empty-note", t("project.memory_not_exists")));
+  }
+  host.append(panel);
+  if (projectState.memoryEditing) {
+    const area = panel.querySelector(".memory-editor");
+    if (area) area.focus();
+  }
+}
+
+function startNewThreadInProject(root) {
+  if (root && root !== "none") {
+    chatState.presetProjectRoot = root;
+    chatState.workdirExpanded = false;
+    const project = projectState.projects.find((p) => p.root_path === root);
+    if (project?.default_source && chatState.agents.some((a) => a.source === project.default_source && a.available)) {
+      chatState.selectedAgent = project.default_source;
+      for (const pill of document.querySelectorAll("#agent-pills .agent-pill")) {
+        pill.classList.toggle("is-active", pill.dataset.source === chatState.selectedAgent);
+      }
+    }
+  } else {
+    chatState.presetProjectRoot = null;
+    chatState.workdirExpanded = true;
+  }
+  document.getElementById("chat-workdir").value = chatState.presetProjectRoot || "";
+  setChatMode("start");
+  document.getElementById("chat-input").focus();
+}
+
+function renderStartProjectBanner() {
+  const banner = document.getElementById("start-project-banner");
+  if (!banner) return;
+  document.getElementById("workdir-toggle").hidden = Boolean(projectState.enabled && chatState.presetProjectRoot);
+  if (!projectState.enabled || !chatState.presetProjectRoot) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  const clearBtn = element("button", "chip-toggle", t("chat.clear_preset"));
+  clearBtn.type = "button";
+  clearBtn.addEventListener("click", () => {
+    chatState.presetProjectRoot = null;
+    chatState.workdirExpanded = true;
+    document.getElementById("chat-workdir").value = "";
+    setChatMode("start");
+    document.getElementById("chat-workdir").focus();
+  });
+  banner.replaceChildren(
+    element("span", "", t("chat.preset_project", { name: projectDisplayName(chatState.presetProjectRoot) })),
+    clearBtn,
+  );
+}
+
+async function addProjectFlow() {
+  fsState.mode = "dir";
+  fsState.onChoose = (entry) => {
+    addProjectByPath(entry.path).catch(() => {});
+  };
+  const title = document.getElementById("fs-title");
+  if (title) title.textContent = t("project.pick_dir");
+  const initial = projectState.selectedRoot && projectState.selectedRoot !== "none"
+    ? projectState.selectedRoot : null;
+  fsNavigate(initial).catch(() => {});
+  document.getElementById("fs-dialog").showModal();
+}
+
+async function addProjectByPath(path) {
+  try {
+    const result = await api("/api/projects/add", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    });
+    await Promise.all([loadProjects(), loadChatThreads()]);
+    showToast(t("project.added", { name: result.project.name }));
+    await openProject(result.project.root_path);
+  } catch (error) {
+    showToast(error.payload?.message || t("project.add_failed"));
+  }
 }
 
 // ---- 回合外活动（agent 在本回合结束后仍在继续工作）----
@@ -1956,11 +2666,20 @@ function renderBackgroundNotice() {
 function startActivityPolling() {
   if (chatState.activityTimer) return;
   loadChatActivity().catch(() => {});
+  let tick = 0;
   chatState.activityTimer = setInterval(() => {
     if (document.hidden) return;
     const view = document.getElementById("view-chat");
     if (view && view.hidden) return;
     loadChatActivity().catch(() => {});
+    if (projectState.enabled) {
+      loadProjects().catch(() => {});
+      tick += 1;
+      if (tick % 2 === 0 && chatState.mode === "project" && projectState.tab === "threads") {
+        const wrap = document.getElementById("project-approvals-wrap");
+        if (wrap && projectState.selectedRoot) loadProjectApprovalsInto(wrap, projectState.selectedRoot).catch(() => {});
+      }
+    }
   }, 4000);
 }
 
@@ -2034,6 +2753,7 @@ function renameThreadInline(item, thread, titleEl) {
     const title = input.value.trim();
     if (!title || title === thread.title) {
       renderThreadList();
+      refreshProjectThreadsBox();
       return;
     }
     try {
@@ -2049,10 +2769,12 @@ function renameThreadInline(item, thread, titleEl) {
         if (chatState.activeThread) chatState.activeThread.title = title;
       }
       renderThreadList();
+      refreshProjectThreadsBox();
       showToast(t("toast.thread_renamed"));
     } catch (error) {
       showToast(t("toast.thread_rename_failed"));
       renderThreadList();
+      refreshProjectThreadsBox();
     }
   };
   input.addEventListener("click", (event) => event.stopPropagation());
@@ -2080,10 +2802,28 @@ async function selectThread(threadId) {
   }
   setChatMode("thread");
   for (const item of document.querySelectorAll(".thread-item")) {
-    item.classList.toggle("is-active", item.dataset.threadId === threadId);
+    if (item.dataset.threadId) item.classList.toggle("is-active", item.dataset.threadId === threadId);
   }
   const thread = result.thread;
   chatState.activeThread = thread;
+  if (projectState.enabled) {
+    projectState.selectedRoot = thread.project_root || "none";
+    renderThreadList();
+  }
+  const breadcrumb = document.getElementById("chat-breadcrumb");
+  if (breadcrumb) {
+    breadcrumb.hidden = !projectState.enabled;
+    breadcrumb.replaceChildren();
+    if (projectState.enabled) {
+      const backBtn = element("button", "chat-breadcrumb-btn",
+        t("chat.breadcrumb_back", { name: projectDisplayName(projectState.selectedRoot) }));
+      backBtn.type = "button";
+      backBtn.addEventListener("click", () => {
+        openProject(projectState.selectedRoot || "none").catch(() => {});
+      });
+      breadcrumb.append(backBtn);
+    }
+  }
   const header = document.getElementById("chat-header");
   const headerInner = header.querySelector(".chat-header-inner") || header;
   const existingMark = headerInner.querySelector(".tool-mark");
@@ -2387,7 +3127,7 @@ async function createThread() {
     showToast(t("chat.no_agent"));
     return null;
   }
-  const workdir = document.getElementById("chat-workdir").value.trim();
+  const workdir = chatState.presetProjectRoot || document.getElementById("chat-workdir").value.trim();
   try {
     const result = await api("/api/chat/new", {
       method: "POST",
@@ -2398,7 +3138,9 @@ async function createThread() {
         respect_quota: true,
       }),
     });
+    chatState.presetProjectRoot = null;
     await loadChatThreads();
+    if (projectState.enabled) loadProjects().catch(() => {});
     await selectThread(result.thread.id);
     return result.thread;
   } catch (error) {
@@ -2820,6 +3562,13 @@ function bindFsDialog() {
   }
   document.getElementById("fs-choose").addEventListener("click", () => {
     if (fsState.path) {
+      if (fsState.mode === "dir" && fsState.onChoose) {
+        const cb = fsState.onChoose;
+        fsState.onChoose = null;
+        dialog.close();
+        cb({ path: fsState.path, name: fsState.path.split("/").pop() });
+        return;
+      }
       const workdirInput = document.getElementById("chat-workdir");
       workdirInput.value = fsState.path;
       // 程序赋值不触发 change：手动派发，目录感知面板（其他 agent 历史提示）才会出现
@@ -3413,6 +4162,50 @@ function approvalDetailLines(approval) {
   return lines;
 }
 
+function buildApprovalCard(approval, onDecided) {
+  const card = element("div", "chat-approval");
+  card.dataset.approvalId = approval.id;
+  const head = element("div", "chat-approval-head");
+  head.append(
+    element("span", "chat-approval-title", `${t("chat.approval_title")}: ${approval.title}`),
+  );
+  card.append(head);
+  // 依据块夹在标题与按钮之间：用户先看到要跑什么，再决定批不批
+  const detailLines = approvalDetailLines(approval);
+  if (detailLines.length) {
+    card.append(element("pre", "chat-approval-detail", detailLines.join("\n")));
+  }
+  const actions = element("div", "chat-approval-actions");
+  const options = Array.isArray(approval.options) && approval.options.length
+    ? approval.options
+    : [{ optionId: "allow", kind: "allow_once", name: t("chat.approve_once") }, { optionId: "reject", kind: "reject_once", name: t("chat.reject") }];
+  for (const option of options) {
+    const button = element(
+      "button",
+      `button ${option.kind && option.kind.startsWith("allow") ? "button-accent" : "button-danger"} chat-approval-button`,
+      option.name || option.optionId,
+    );
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api("/api/chat/approvals/decision", {
+          method: "POST",
+          body: JSON.stringify({ id: approval.id, option_id: option.optionId }),
+        });
+        card.remove();
+        if (onDecided) onDecided(approval);
+      } catch (error) {
+        button.disabled = false;
+        showToast(t("chat.approval_failed"));
+      }
+    });
+    actions.append(button);
+  }
+  card.append(actions);
+  return card;
+}
+
 function renderApprovals(approvals) {
   const container = document.getElementById("chat-approvals");
   if (!container) return;
@@ -3424,51 +4217,16 @@ function renderApprovals(approvals) {
       existing.delete(approval.id);
       continue;
     }
-    const card = element("div", "chat-approval");
-    card.dataset.approvalId = approval.id;
-    const head = element("div", "chat-approval-head");
-    head.append(
-      element("span", "chat-approval-title", `${t("chat.approval_title")}: ${approval.title}`),
-    );
-    card.append(head);
-    // 依据块夹在标题与按钮之间：用户先看到要跑什么，再决定批不批
-    const detailLines = approvalDetailLines(approval);
-    if (detailLines.length) {
-      card.append(element("pre", "chat-approval-detail", detailLines.join("\n")));
-    }
-    const actions = element("div", "chat-approval-actions");
-    for (const option of approval.options || []) {
-      const button = element(
-        "button",
-        `button ${option.kind && option.kind.startsWith("allow") ? "button-accent" : "button-danger"} chat-approval-button`,
-        option.name || option.optionId,
-      );
-      button.type = "button";
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        try {
-          await api("/api/chat/approvals/decision", {
-            method: "POST",
-            body: JSON.stringify({ id: approval.id, option_id: option.optionId }),
-          });
-          card.remove();
-          // 侧栏角标即时同步：挂起计数减一（下一轮 threads 拉取会以服务端为准校正）
-          const activeThread = chatState.threads.find(
-            (item) => item.id === chatState.activeThreadId,
-          );
-          if (activeThread && (activeThread.approvals_pending ?? 0) > 0) {
-            activeThread.approvals_pending -= 1;
-            if (activeThread.approvals_pending <= 0) delete activeThread.approvals_pending;
-            renderThreadList();
-          }
-        } catch (error) {
-          button.disabled = false;
-          showToast(t("chat.approval_failed"));
-        }
-      });
-      actions.append(button);
-    }
-    card.append(actions);
+    const card = buildApprovalCard(approval, (item) => {
+      // 侧栏角标即时同步：挂起计数减一（下一轮 threads 拉取会以服务端为准校正）
+      const thread = chatState.threads.find((entry) => entry.id === item.thread_id) ||
+        chatState.threads.find((entry) => entry.id === chatState.activeThreadId);
+      if (thread && (thread.approvals_pending ?? 0) > 0) {
+        thread.approvals_pending -= 1;
+        if (thread.approvals_pending <= 0) delete thread.approvals_pending;
+      }
+      renderThreadList();
+    });
     container.append(card);
     container.scrollIntoView({ block: "nearest" });
   }
@@ -3659,10 +4417,38 @@ function showToast(message) {
 
 function bindControls() {
   for (const tab of document.querySelectorAll(".view-tab")) {
-    tab.addEventListener("click", () => switchView(tab.dataset.view));
+    tab.addEventListener("click", () => {
+      switchView(tab.dataset.view);
+      if (tab.dataset.view === "chat" && projectState.enabled) {
+        const target = projectState.selectedRoot ||
+          projectState.projects.find((p) => !p.archived)?.root_path || "none";
+        openProject(target).catch(() => {});
+      }
+    });
   }
   bindGlobalSearch();
+  const projectAddBtn = document.getElementById("project-add");
+  if (projectAddBtn) projectAddBtn.addEventListener("click", () => addProjectFlow());
+  const projectNameDialog = document.getElementById("project-name-dialog");
+  if (projectNameDialog) {
+    document.getElementById("project-name-close").addEventListener("click", () => projectNameDialog.close());
+    projectNameDialog.addEventListener("click", (event) => {
+      if (event.target === event.currentTarget) event.currentTarget.close();
+    });
+    document.getElementById("project-name-input").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        document.getElementById("project-name-save").click();
+      }
+    });
+  }
   document.getElementById("chat-new").addEventListener("click", () => {
+    if (projectState.enabled) {
+      const preset = projectState.selectedRoot && projectState.selectedRoot !== "none"
+        ? projectState.selectedRoot : null;
+      startNewThreadInProject(preset);
+      return;
+    }
     setChatMode("start");
     document.getElementById("chat-input").focus();
   });

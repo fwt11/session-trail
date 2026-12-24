@@ -129,6 +129,8 @@ pub async fn status(State(state): State<SharedState>) -> Response {
         "chat_enabled": runtime.chat_enabled,
         "session_actions": true,
         "thread_actions": true,
+        "project_actions": true,
+        "memory_enabled": runtime.memory_enabled,
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -164,6 +166,13 @@ pub async fn sessions(
         Ok(value) => value,
         Err(response) => return response,
     };
+    let workdir_tree = match one(&raw, "workdir_tree") {
+        Ok(value) => value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| crate::models::normalize_path(&v)),
+        Err(response) => return response,
+    };
     let text = match one(&raw, "query") {
         Ok(value) => value,
         Err(response) => return response,
@@ -189,6 +198,7 @@ pub async fn sessions(
         hidden,
         sources,
         workdir,
+        workdir_tree,
         query: text,
         limit,
         offset,

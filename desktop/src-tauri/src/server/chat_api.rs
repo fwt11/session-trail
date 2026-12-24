@@ -154,10 +154,9 @@ pub async fn chat_threads(
         .transpose()
         .unwrap_or_default()
         .unwrap_or_default();
-    let threads: Vec<Value> = threads
-        .iter()
-        .map(|thread| serde_json::to_value(thread).unwrap_or(Value::Null))
-        .collect();
+    let manual_roots = crate::projects::load_manual_roots(&state.runtime.store).unwrap_or_default();
+    let home_norm = crate::projects::home_normalized();
+    let mut git_cache = HashMap::new();
     // 审批可见性（阶段 1）：每线程挂起审批数，侧栏红点据此渲染
     let approval_counts = state
         .runtime
@@ -166,11 +165,17 @@ pub async fn chat_threads(
         .unwrap_or_default();
     let threads: Vec<Value> = threads
         .into_iter()
-        .map(|mut thread| {
-            if let (Some(id), Some(object)) = (
-                thread.get("id").and_then(Value::as_str).map(String::from),
-                thread.as_object_mut(),
-            ) {
+        .map(|t| {
+            let project_root = crate::projects::resolve_project_root(
+                &t.workdir,
+                &home_norm,
+                &manual_roots,
+                &mut git_cache,
+            );
+            let id = t.id.clone();
+            let mut thread = serde_json::to_value(t).unwrap_or(Value::Null);
+            if let Some(object) = thread.as_object_mut() {
+                object.insert("project_root".to_string(), Value::from(project_root));
                 if let Some(count) = approval_counts.get(&id) {
                     object.insert("approvals_pending".to_string(), Value::from(*count));
                 }
@@ -272,8 +277,20 @@ pub async fn chat_thread(
             .map(|layers| chat.collect_underlay(&layers, &thread.workdir))
             .unwrap_or_default()
     };
+    let manual_roots = crate::projects::load_manual_roots(&state.runtime.store).unwrap_or_default();
+    let mut git_cache = HashMap::new();
+    let project_root = crate::projects::resolve_project_root(
+        &thread.workdir,
+        &crate::projects::home_normalized(),
+        &manual_roots,
+        &mut git_cache,
+    );
+    let mut thread_value = serde_json::to_value(thread).unwrap_or(Value::Null);
+    if let Some(object) = thread_value.as_object_mut() {
+        object.insert("project_root".to_string(), Value::from(project_root));
+    }
     json_response(serde_json::json!({
-        "thread": serde_json::to_value(thread).unwrap_or(Value::Null),
+        "thread": thread_value,
         "messages": messages_value,
         "underlay": underlay,
     }))
@@ -329,6 +346,7 @@ pub async fn chat_new(
     let respect_quota = payload.get("respect_quota").and_then(Value::as_bool).unwrap_or(false);
     match chat.create_thread(source, workdir, title, &settings, respect_quota) {
         Ok(thread) => {
+            super::projects_api::auto_init_memory_for_workdir(&state, &thread.workdir);
             let mut response = Json(
                 serde_json::json!({ "thread": serde_json::to_value(thread).unwrap_or(Value::Null) }),
             )
@@ -554,21 +572,53 @@ pub async fn chat_activity(State(state): State<SharedState>) -> Response {
     json_response(serde_json::json!({ "threads": threads }))
 }
 
-/// GET /api/chat/approvals?thread_id=
+/// GET /api/chat/approvals?thread_id= 或 ?project=<root|none>（项目审批收件箱）
 pub async fn chat_approvals(
     State(state): State<SharedState>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let query = super::api::parse_query(raw.as_deref());
-    let Some(thread_id) = one(&query, "thread_id").ok().flatten() else {
+    if let Ok(Some(thread_id)) = one(&query, "thread_id") {
+        let approvals = state
+            .runtime
+            .chat
+            .as_ref()
+            .map(|chat| chat.pending_approvals(&thread_id))
+            .unwrap_or_default();
+        return json_response(serde_json::json!({ "approvals": approvals }));
+    }
+    let Ok(Some(scope)) = one(&query, "project") else {
         return invalid_request();
     };
-    let approvals = state
+    let Some(ids) = super::projects_api::thread_ids_in_project_scope(&state, &scope) else {
+        return invalid_request();
+    };
+    let mut approvals = state
         .runtime
-        .chat
-        .as_ref()
-        .map(|chat| chat.pending_approvals(&thread_id))
+        .store
+        .list_pending_approvals_for_threads(&ids)
         .unwrap_or_default();
+    let mut titles = HashMap::new();
+    for item in approvals.iter_mut() {
+        if let Some(tid) = item.get("thread_id").and_then(Value::as_str) {
+            let title = titles
+                .entry(tid.to_string())
+                .or_insert_with(|| {
+                    state
+                        .runtime
+                        .store
+                        .get_thread(tid)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.title)
+                        .unwrap_or_default()
+                })
+                .clone();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("thread_title".to_string(), Value::from(title));
+            }
+        }
+    }
     json_response(serde_json::json!({ "approvals": approvals }))
 }
 

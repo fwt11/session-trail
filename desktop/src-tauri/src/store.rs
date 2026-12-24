@@ -176,6 +176,16 @@ impl Store {
                 PRIMARY KEY (source, session_id)
             );
             CREATE INDEX IF NOT EXISTS session_overlays_group ON session_overlays(group_id);
+            CREATE TABLE IF NOT EXISTS projects (
+                root_path TEXT PRIMARY KEY,
+                name TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                default_source TEXT,
+                manual INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
         ",
         )?;
         // 旧库追加列（SQLite 无 ADD COLUMN IF NOT EXISTS，重复执行报错即列已存在）
@@ -311,6 +321,15 @@ impl Store {
         if let Some(workdir) = &filters.workdir {
             clauses.push("s.workdir_normalized = ?".to_string());
             parameters.push(SqlValue::from(workdir.clone()));
+        }
+        if let Some(tree_root) = filters.workdir_tree.as_deref().filter(|r| !r.is_empty()) {
+            clauses.push(
+                "(s.workdir_normalized = ? OR substr(s.workdir_normalized, 1, length(?)) = ?)".to_string(),
+            );
+            let root_slash = format!("{tree_root}/");
+            parameters.push(SqlValue::from(tree_root.to_string()));
+            parameters.push(SqlValue::from(root_slash.clone()));
+            parameters.push(SqlValue::from(root_slash));
         }
         if let Some(query) = filters.query.as_deref().filter(|q| !q.is_empty()) {
             let escaped = escape_like(query);
@@ -750,6 +769,144 @@ impl Store {
             })
         })?;
         rows.collect()
+    }
+
+    const PROJECT_META_COLUMNS: &'static str =
+        "root_path, name, pinned, archived, default_source, manual, created_at, updated_at";
+
+    fn project_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::projects::ProjectMeta> {
+        Ok(crate::projects::ProjectMeta {
+            root_path: row.get(0)?,
+            name: row.get(1)?,
+            pinned: row.get::<_, i64>(2)? != 0,
+            archived: row.get::<_, i64>(3)? != 0,
+            default_source: row.get(4)?,
+            manual: row.get::<_, i64>(5)? != 0,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
+    pub fn list_project_meta(&self) -> Result<Vec<crate::projects::ProjectMeta>, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(&format!(
+            "SELECT {} FROM projects ORDER BY created_at, root_path",
+            Self::PROJECT_META_COLUMNS
+        ))?;
+        let rows = statement.query_map([], Self::project_meta_from_row)?;
+        rows.collect()
+    }
+
+    pub fn get_project_meta(
+        &self,
+        root_path: &str,
+    ) -> Result<Option<crate::projects::ProjectMeta>, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(&format!(
+            "SELECT {} FROM projects WHERE root_path = ?",
+            Self::PROJECT_META_COLUMNS
+        ))?;
+        let mut rows = statement.query_map([root_path], Self::project_meta_from_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_project_meta(
+        &self,
+        meta: &crate::projects::ProjectMeta,
+    ) -> Result<(), rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "INSERT INTO projects (root_path, name, pinned, archived, default_source, manual, created_at, updated_at) \
+             VALUES (?,?,?,?,?,?,?,?) \
+             ON CONFLICT(root_path) DO UPDATE SET \
+             name=excluded.name, pinned=excluded.pinned, archived=excluded.archived, \
+             default_source=excluded.default_source, manual=excluded.manual, updated_at=excluded.updated_at",
+            params_from_iter([
+                SqlValue::from(meta.root_path.clone()),
+                SqlValue::from(meta.name.clone()),
+                SqlValue::from(if meta.pinned { 1_i64 } else { 0_i64 }),
+                SqlValue::from(if meta.archived { 1_i64 } else { 0_i64 }),
+                SqlValue::from(meta.default_source.clone()),
+                SqlValue::from(if meta.manual { 1_i64 } else { 0_i64 }),
+                SqlValue::from(meta.created_at.clone()),
+                SqlValue::from(meta.updated_at.clone()),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    pub fn list_thread_workdir_map(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare("SELECT id, workdir FROM chat_threads")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    pub fn list_workdir_session_stats(
+        &self,
+    ) -> Result<Vec<(String, i64, String)>, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT s.workdir_normalized, COUNT(*), COALESCE(MAX(s.updated_at), '') \
+             FROM sessions s \
+             LEFT JOIN session_overlays o ON o.source = s.source AND o.session_id = s.session_id \
+             WHERE COALESCE(o.hidden, 0) = 0 AND COALESCE(s.workdir_normalized, '') != '' \
+             GROUP BY s.workdir_normalized",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect()
+    }
+
+    pub fn list_pending_approvals_for_threads(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<Vec<Value>, rusqlite::Error> {
+        if thread_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection.lock().unwrap();
+        let mut all: Vec<Value> = Vec::new();
+        for chunk in thread_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = connection.prepare(&format!(
+                "SELECT id, thread_id, title, kind, options_json, detail_json, created_at \
+                 FROM chat_approvals WHERE status='pending' AND thread_id IN ({placeholders})"
+            ))?;
+            let params = chunk.iter().map(|id| SqlValue::from(id.clone()));
+            let rows = statement.query_map(params_from_iter(params), |row| {
+                let options_json: String = row.get(4)?;
+                let detail_json: Option<String> = row.get(5)?;
+                Ok(serde_json::json!({
+                    "id": row.get::<_, String>(0)?,
+                    "thread_id": row.get::<_, String>(1)?,
+                    "title": row.get::<_, String>(2)?,
+                    "kind": row.get::<_, Option<String>>(3)?,
+                    "options": serde_json::from_str::<Value>(&options_json).unwrap_or(Value::Null),
+                    "detail": detail_json
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .unwrap_or(Value::Null),
+                    "created_at": row.get::<_, String>(6)?,
+                }))
+            })?;
+            for row in rows {
+                all.push(row?);
+            }
+        }
+        all.sort_by(|a, b| {
+            let ca = a["created_at"].as_str().unwrap_or("");
+            let cb = b["created_at"].as_str().unwrap_or("");
+            ca.cmp(cb).then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+        Ok(all)
     }
 
     /// 删除线程及其全部消息/审批（应用自有数据，物理删除）；返回删除行数（0=不存在）。
@@ -1891,5 +2048,197 @@ mod tests {
         assert_eq!(store.search_content("unique_token", 10).unwrap().len(), 1);
         store.set_session_hidden("codex", "s1", true).unwrap();
         assert_eq!(store.search_content("unique_token", 10).unwrap().len(), 0, "隐藏会话正文不应命中");
+    }
+
+    fn sample_thread_row(id: &str, workdir: &str) -> crate::models::ChatThread {
+        crate::models::ChatThread {
+            id: id.to_string(),
+            source: "kimi-code".to_string(),
+            title: format!("线程 {id}"),
+            workdir: workdir.to_string(),
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+        }
+    }
+
+    #[test]
+    fn project_meta_table_crud_and_upsert_preserves_created_at() {
+        let (_dir, mut store) = temp_store("index.sqlite");
+        assert!(store.list_project_meta().unwrap().is_empty());
+        assert!(store.get_project_meta("/home/u/proj").unwrap().is_none());
+
+        let meta = crate::projects::ProjectMeta {
+            root_path: "/home/u/proj".to_string(),
+            name: None,
+            pinned: false,
+            archived: false,
+            default_source: None,
+            manual: false,
+            created_at: "2026-12-24T01:00:00+00:00".to_string(),
+            updated_at: "2026-12-24T01:00:00+00:00".to_string(),
+        };
+        store.upsert_project_meta(&meta).unwrap();
+        let got = store.get_project_meta("/home/u/proj").unwrap().unwrap();
+        assert_eq!(got, meta);
+
+        let updated = crate::projects::ProjectMeta {
+            name: Some("我的项目".to_string()),
+            pinned: true,
+            archived: true,
+            default_source: Some("kimi-code".to_string()),
+            created_at: "2099-01-01T00:00:00+00:00".to_string(),
+            updated_at: "2026-12-24T02:00:00+00:00".to_string(),
+            ..meta.clone()
+        };
+        store.upsert_project_meta(&updated).unwrap();
+        let list = store.list_project_meta().unwrap();
+        assert_eq!(list.len(), 1, "同一 root_path 必须 upsert 而不是插重复行");
+        assert_eq!(list[0].name.as_deref(), Some("我的项目"));
+        assert!(list[0].pinned && list[0].archived);
+        assert_eq!(list[0].default_source.as_deref(), Some("kimi-code"));
+        assert_eq!(list[0].created_at, "2026-12-24T01:00:00+00:00", "冲突更新必须保留原 created_at");
+        assert!(!list[0].manual);
+
+        // 模拟旧库无 projects 表：重建 schema 不影响已有业务表数据
+        store.create_thread(&sample_thread_row("keep1", "/home/u/proj")).unwrap();
+        {
+            let conn = store.connection.lock().unwrap();
+            conn.execute("DROP TABLE projects", []).unwrap();
+        }
+        store.create_schema().unwrap();
+        assert!(store.list_project_meta().unwrap().is_empty());
+        assert!(store.get_thread("keep1").unwrap().is_some());
+        store.upsert_project_meta(&meta).unwrap();
+        assert!(store.get_project_meta("/home/u/proj").unwrap().is_some());
+    }
+
+    #[test]
+    fn workdir_tree_matches_subtree_boundaries_and_unicode() {
+        let (_dir, store) = temp_store("index.sqlite");
+        let dirs = [
+            ("s1", "/repo"),
+            ("s2", "/repo/sub"),
+            ("s3", "/repo2"),
+            ("s4", "/re%po_x"),
+            ("s5", "/re%po_x/sub"),
+            ("s6", "/tmp/项目甲"),
+            ("s7", "/tmp/项目甲/子"),
+            ("s8", "/tmp/项目甲二"),
+            ("s9", "/reXpoY"),
+        ];
+        let sessions: Vec<ActivitySession> = dirs
+            .iter()
+            .enumerate()
+            .map(|(i, (sid, dir))| {
+                sample_session("codex", sid, dir, &format!("2026-01-{:02}T08:00:00+00:00", i + 1))
+            })
+            .collect();
+        store.replace_source("codex", &sessions, Some("f1"), "t").unwrap();
+
+        let ids_for = |filter: &SessionFilter| -> Vec<String> {
+            let mut rows: Vec<String> = store
+                .list_sessions(filter)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.session_id)
+                .collect();
+            rows.sort();
+            rows
+        };
+
+        let tree_repo = SessionFilter {
+            workdir_tree: Some("/repo".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(ids_for(&tree_repo), vec!["s1", "s2"]);
+
+        let tree_like_chars = SessionFilter {
+            workdir_tree: Some("/re%po_x".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(
+            ids_for(&tree_like_chars),
+            vec!["s4", "s5"],
+            "workdir_tree 不得把 % 或 _ 当 LIKE 通配符，也不得匹配 /reXpoY"
+        );
+
+        let tree_cn = SessionFilter {
+            workdir_tree: Some("/tmp/项目甲".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(ids_for(&tree_cn), vec!["s6", "s7"], "中文路径按字符截断且边界为 /");
+
+        let exact = SessionFilter {
+            workdir: Some("/repo".to_string()),
+            limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(ids_for(&exact), vec!["s1"], "原 workdir 精确匹配语义不变");
+
+        // 项目会话统计：隐藏会话不计入；按 workdir_normalized 预聚合
+        let stats = store.list_workdir_session_stats().unwrap();
+        let stat_for = |wd: &str| -> (i64, String) {
+            let norm = crate::models::normalize_path(wd);
+            stats
+                .iter()
+                .find(|(k, _, _)| k == &norm)
+                .map(|(_, c, last)| (*c, last.clone()))
+                .unwrap_or((0, String::new()))
+        };
+        assert_eq!(stat_for("/repo").0, 1, "预聚合按 workdir_normalized 分组而非子树合并");
+        assert_eq!(stat_for("/repo/sub").0, 1, "子目录单独成桶，由上层按项目求和");
+        assert_eq!(stat_for("/repo2").0, 1);
+        assert_eq!(stat_for("/tmp/项目甲").0, 1);
+        assert_eq!(stat_for("/tmp/项目甲/子").0, 1);
+        store.set_session_hidden("codex", "s1", true).unwrap();
+        let stats_after = store.list_workdir_session_stats().unwrap();
+        let norm_repo = crate::models::normalize_path("/repo");
+        assert!(stats_after.iter().all(|(k, _, _)| k != &norm_repo), "全部隐藏后该桶不计入统计");
+    }
+
+    #[test]
+    fn thread_workdir_map_and_pending_approvals_for_threads() {
+        let (_dir, store) = temp_store("index.sqlite");
+        for (id, wd) in [("t1", "/repo/a"), ("t2", "/home/u"), ("t3", "/repo/b")] {
+            store.create_thread(&sample_thread_row(id, wd)).unwrap();
+        }
+        store.set_thread_hidden("t3", true).unwrap();
+
+        let map = store.list_thread_workdir_map().unwrap();
+        assert_eq!(map.len(), 3, "workdir map 含隐藏线程");
+        assert_eq!(map.get("t3").map(String::as_str), Some("/repo/b"));
+
+        store.create_approval("ap1", "t1", "Bash", "execute", "[]", "{\"texts\":[\"ls -la\"]}").unwrap();
+        store.create_approval("ap2", "t3", "Write", "edit", "[]", "{}").unwrap();
+        store.create_approval("ap3", "t3", "Bash", "execute", "[]", "{}").unwrap();
+        assert!(store.resolve_pending_approval("ap2", Some("opt1")).unwrap());
+
+        assert!(store.list_pending_approvals_for_threads(&[]).unwrap().is_empty());
+
+        let t1_only = store.list_pending_approvals_for_threads(&["t1".to_string()]).unwrap();
+        assert_eq!(t1_only.len(), 1);
+        assert_eq!(t1_only[0]["id"], "ap1");
+        assert_eq!(t1_only[0]["thread_id"], "t1");
+        assert_eq!(t1_only[0]["detail"]["texts"][0], "ls -la");
+
+        let ids: Vec<String> = std::iter::once("t1".to_string())
+            .chain((0..600).map(|i| format!("missing-{i}")))
+            .chain(std::iter::once("t3".to_string()))
+            .collect();
+        let mut rows = store.list_pending_approvals_for_threads(&ids).unwrap();
+        rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        let got_ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(got_ids, vec!["ap1", "ap3"], "含隐藏线程 t3 的 ap3；已决议 ap2 排除；>500 分批不报错");
     }
 }

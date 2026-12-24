@@ -12,6 +12,7 @@ pub mod api;
 pub mod auth;
 pub mod chat_api;
 pub mod embed;
+pub mod projects_api;
 
 /// chat send 的 prompt 上限（Python CHAT_BODY_MAX）
 pub const CHAT_BODY_MAX: usize = 64 * 1024;
@@ -188,6 +189,15 @@ fn router(state: SharedState) -> Router {
         .route("/api/maintenance/vacuum", post(api::maintenance_vacuum))
         .route("/api/maintenance/backup", post(api::maintenance_backup))
         .route("/api/open-path", post(api::open_path))
+        .route("/api/projects", get(projects_api::list_projects))
+        .route("/api/projects/add", post(projects_api::add_project))
+        .route("/api/projects/update", post(projects_api::update_project))
+        .route("/api/projects/memory", get(projects_api::get_memory))
+        .route("/api/projects/memory/init", post(projects_api::init_memory))
+        .route(
+            "/api/projects/memory/save",
+            post(projects_api::save_memory).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/", get(embed::index))
         .route("/styles.css", get(embed::styles_css))
         .route("/app.js", get(embed::app_js))
@@ -213,6 +223,7 @@ fn generate_key() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn send_raw(port: u16, request: &str) -> String {
@@ -490,5 +501,445 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         let resp = get("/api/sessions?group=none".into()).await;
         assert!(body_of(&resp).contains("\"session_id\":\"s1\""), "{resp}");
+    }
+
+    struct HttpClient {
+        port: u16,
+        host: String,
+        base: String,
+        key: String,
+    }
+
+    impl HttpClient {
+        async fn new(runtime: Arc<Runtime>) -> Self {
+            let url = start_server(0, runtime).await.expect("start server");
+            let (base, key) = url.split_once("/?key=").expect("url has key");
+            let port: u16 = base.rsplit_once(':').unwrap().1.parse().unwrap();
+            Self {
+                port,
+                host: format!("127.0.0.1:{port}"),
+                base: base.to_string(),
+                key: key.to_string(),
+            }
+        }
+
+        async fn raw(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+            with_key: bool,
+            with_origin: bool,
+        ) -> String {
+            let mut req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+                self.host
+            );
+            if with_key {
+                req.push_str(&format!("X-Session-Trail-Key: {}\r\n", self.key));
+            }
+            if with_origin {
+                req.push_str(&format!(
+                    "Origin: {}\r\nContent-Type: application/json\r\n",
+                    self.base
+                ));
+            }
+            match body {
+                Some(b) => {
+                    req.push_str(&format!("Content-Length: {}\r\n\r\n", b.len()));
+                    req.push_str(b);
+                }
+                None => req.push_str("\r\n"),
+            }
+            send_raw(self.port, &req).await
+        }
+
+        fn parse(resp: &str) -> (u16, Value) {
+            let status: u16 = resp
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let body_str = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").trim();
+            let value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+            (status, value)
+        }
+
+        async fn get(&self, path: &str) -> (u16, Value) {
+            Self::parse(&self.raw("GET", path, None, true, false).await)
+        }
+
+        async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+            let text = body.to_string();
+            Self::parse(&self.raw("POST", path, Some(&text), true, true).await)
+        }
+    }
+
+    fn enc(value: &str) -> String {
+        form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    }
+
+    fn proj_test_session(sid: &str, workdir: &str) -> crate::models::ActivitySession {
+        crate::models::ActivitySession {
+            source: "kimi-code".to_string(),
+            session_id: sid.to_string(),
+            workdir: workdir.to_string(),
+            workdir_normalized: crate::models::normalize_path(workdir),
+            title: Some(format!("会话 {sid}")),
+            title_source: "native".to_string(),
+            created_at: None,
+            updated_at: "2026-12-24T00:00:00+00:00".to_string(),
+            additions: None,
+            deletions: None,
+            files_changed: None,
+            source_locator: format!("/tmp/{sid}.jsonl"),
+            resume_kind: "cli".to_string(),
+            resume_ref: Some(sid.to_string()),
+            source_missing: false,
+            archived: false,
+            adapter_version: 1,
+            source_fingerprint: "fp".to_string(),
+            last_scanned_at: "2026-12-24T00:00:00+00:00".to_string(),
+            group_id: None,
+        }
+    }
+
+    fn proj_test_thread(id: &str, workdir: &str) -> crate::models::ChatThread {
+        crate::models::ChatThread {
+            id: id.to_string(),
+            source: "kimi-code".to_string(),
+            title: format!("线程 {id}"),
+            workdir: workdir.to_string(),
+            created_at: "2026-12-24T00:00:00+00:00".to_string(),
+            updated_at: "2026-12-24T00:00:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn project_endpoints_crud_threads_project_root_and_tree_filter() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let repo = base_dir.path().join("repo");
+        let repo_sub = repo.join("sub");
+        std::fs::create_dir_all(&repo_sub).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/dev\n").unwrap();
+        let repo2 = base_dir.path().join("repo2");
+        std::fs::create_dir_all(&repo2).unwrap();
+        let empty_manual = base_dir.path().join("empty-manual");
+        std::fs::create_dir_all(&empty_manual).unwrap();
+        let auto_proj = base_dir.path().join("auto-proj");
+        std::fs::create_dir_all(&auto_proj).unwrap();
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let repo_norm = crate::models::normalize_path(&repo.to_string_lossy());
+        let repo_sub_str = repo_sub.to_string_lossy().into_owned();
+        let repo2_str = repo2.to_string_lossy().into_owned();
+        let home_str = dirs::home_dir().unwrap().to_string_lossy().into_owned();
+        let home_norm = crate::models::normalize_path(&home_str);
+
+        runtime.store.replace_source(
+            "kimi-code",
+            &[
+                proj_test_session("ks1", &repo_norm),
+                proj_test_session("ks2", &repo_sub_str),
+                proj_test_session("ks3", &repo2_str),
+            ],
+            Some("f"),
+            "t",
+        ).unwrap();
+
+        runtime.store.create_thread(&proj_test_thread("th-sub", &repo_sub_str)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-home", &home_str)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-auto", &auto_proj.to_string_lossy())).unwrap();
+        for i in 0..120 {
+            runtime.store.create_thread(&proj_test_thread(&format!("bulk-{i}"), &repo_norm)).unwrap();
+        }
+
+        let client = HttpClient::new(runtime).await;
+
+        let (status, body) = client.get("/api/status").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["project_actions"], true);
+        assert_eq!(body["memory_enabled"], true);
+
+        let (status, body) = client.get("/api/chat/threads").await;
+        assert_eq!(status, 200);
+        let threads = body["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 123, "线程列表不得被旧 100 条硬上限截断");
+        let sub_entry = threads.iter().find(|t| t["id"] == "th-sub").unwrap();
+        assert_eq!(sub_entry["project_root"], repo_norm);
+        let home_entry = threads.iter().find(|t| t["id"] == "th-home").unwrap();
+        assert!(home_entry["project_root"].is_null(), "家目录线程的 project_root 必须为 null");
+
+        let (status, body) = client.get(&format!("/api/sessions?workdir_tree={}&limit=100", enc(&repo_norm))).await;
+        assert_eq!(status, 200);
+        let sids: Vec<&str> = body["sessions"].as_array().unwrap().iter().map(|s| s["session_id"].as_str().unwrap()).collect();
+        assert_eq!(sids.len(), 2, "workdir_tree 应包含根与子目录会话，不含 /repo2");
+
+        let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": repo_sub_str })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project"]["root_path"], repo_norm, "添加 git 子目录应归到 git 仓库根");
+        assert_eq!(body["project"]["manual"], true);
+        assert_eq!(body["project"]["git_branch"], "dev");
+
+        let empty_norm = crate::models::normalize_path(&empty_manual.to_string_lossy());
+        let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": empty_manual.to_string_lossy(), "name": "空项目" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project"]["thread_count"], 0);
+        assert_eq!(body["project"]["name"], "空项目");
+
+        let (status, _) = client.post("/api/projects/add", serde_json::json!({ "path": home_str })).await;
+        assert!(status >= 400, "家目录不能被添加为项目");
+        let (status, _) = client.post("/api/projects/add", serde_json::json!({ "path": "/tmp/no-such-dir-xyz-987654" })).await;
+        assert!(status >= 400, "不存在目录不能被添加为项目");
+
+        let (status, body) = client.get("/api/projects").await;
+        assert_eq!(status, 200);
+        let projects = body["projects"].as_array().unwrap();
+        assert!(projects.iter().any(|p| p["root_path"] == empty_norm), "刚添加的空项目必须立即可见");
+        assert!(!projects.iter().any(|p| p["root_path"] == home_norm), "家目录不能出现在项目列表");
+        let auto_norm = crate::models::normalize_path(&auto_proj.to_string_lossy());
+        assert!(projects.iter().any(|p| p["root_path"] == auto_norm && p["manual"] == false));
+
+        let (status, body) = client.post("/api/projects/update", serde_json::json!({
+            "root_path": auto_norm, "pinned": true, "name": "自动项目改名"
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project"]["manual"], false, "仅改名/置顶不能把自动发现项目变成 manual 根");
+        assert_eq!(body["project"]["pinned"], true);
+        assert_eq!(body["project"]["name"], "自动项目改名");
+
+        let (status, body) = client.post("/api/projects/update", serde_json::json!({
+            "root_path": auto_norm, "name": null
+        })).await;
+        assert_eq!(status, 200);
+        assert!(body["project"]["alias"].is_null(), "name 传 null 必须清除别名覆盖");
+        assert_eq!(body["project"]["name"], "auto-proj");
+
+        let (status, _) = client.post("/api/projects/update", serde_json::json!({
+            "root_path": empty_norm, "archived": true
+        })).await;
+        assert_eq!(status, 200);
+        let (_, body) = client.get("/api/projects").await;
+        let arch = body["projects"].as_array().unwrap().iter().find(|p| p["root_path"] == empty_norm).unwrap();
+        assert_eq!(arch["archived"], true);
+
+        let (status, body) = client.post("/api/projects/update", serde_json::json!({
+            "root_path": "/tmp/not-registered-proj-12345", "pinned": true
+        })).await;
+        assert_eq!(status, 404);
+        assert_eq!(body["code"], "project_not_found");
+
+        let raw_no_key = client.raw("GET", "/api/projects", None, false, false).await;
+        assert!(raw_no_key.starts_with("HTTP/1.1 403"), "无 key 访问项目接口必须 403");
+        let body_str = serde_json::json!({ "root_path": repo_norm, "pinned": true }).to_string();
+        let raw_no_origin = client.raw("POST", "/api/projects/update", Some(&body_str), true, false).await;
+        assert!(raw_no_origin.starts_with("HTTP/1.1 403"), "POST 无 Origin 必须 403");
+    }
+
+    #[tokio::test]
+    async fn project_memory_endpoints_lifecycle_limits_and_disabled_flag() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let proj = base_dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("AGENTS.md"), "# 规则\n保留段\n").unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let client = HttpClient::new(runtime).await;
+        let (status, _) = client.post("/api/projects/add", serde_json::json!({ "path": proj_str })).await;
+        assert_eq!(status, 200);
+
+        let (status, body) = client.get(&format!("/api/projects/memory?root_path={}", enc(&proj_str))).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["files"].as_array().unwrap().len(), 3);
+        assert!(body["files"].as_array().unwrap().iter().all(|f| f["exists"] == false));
+
+        let (status, body) = client.post("/api/projects/memory/init", serde_json::json!({ "root_path": proj_str })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["enabled"], true);
+        assert!(proj.join(".session-trail/PROJECT.md").is_file());
+        assert!(proj.join(".session-trail/DECISIONS.md").is_file());
+        assert!(proj.join(".session-trail/TASKS.md").is_file());
+        let agents_after = std::fs::read_to_string(proj.join("AGENTS.md")).unwrap();
+        assert!(agents_after.contains("保留段") && agents_after.contains("session-trail:project-memory begin"));
+        assert!(!proj.join("CLAUDE.md").exists(), "默认 init 不得新建 CLAUDE.md");
+
+        let big_text = "甲".repeat(40_000); // 120KB UTF-8，验证超过外层 64KB 限制仍能写入
+        let (status, body) = client.post("/api/projects/memory/save", serde_json::json!({
+            "root_path": proj_str, "file": "PROJECT.md", "content": big_text
+        })).await;
+        assert_eq!(status, 200, "大于 64KB 的记忆保存不能被外层 body limit 拦截: {status}");
+        assert_eq!(body["file"]["content"].as_str().unwrap(), big_text.as_str());
+        assert_eq!(std::fs::read_to_string(proj.join(".session-trail/PROJECT.md")).unwrap(), big_text);
+
+        let (status, _) = client.post("/api/projects/memory/save", serde_json::json!({
+            "root_path": proj_str, "file": "../AGENTS.md", "content": "evil"
+        })).await;
+        assert_eq!(status, 400);
+        assert_eq!(std::fs::read_to_string(proj.join("AGENTS.md")).unwrap(), agents_after);
+
+        let too_big = "x".repeat(513 * 1024);
+        let (status, _) = client.post("/api/projects/memory/save", serde_json::json!({
+            "root_path": proj_str, "file": "PROJECT.md", "content": too_big
+        })).await;
+        assert_eq!(status, 400, "513KB 在 1MB 路由限内但超业务 512KB 上限，应返回干净 400 而非 413");
+        assert_eq!(std::fs::read_to_string(proj.join(".session-trail/PROJECT.md")).unwrap(), big_text);
+
+        let unregistered = base_dir.path().join("unregistered");
+        std::fs::create_dir_all(&unregistered).unwrap();
+        let unreg_str = unregistered.to_string_lossy().into_owned();
+        let (status, body) = client.get(&format!("/api/projects/memory?root_path={}", enc(&unreg_str))).await;
+        assert_eq!(status, 404);
+        assert_eq!(body["code"], "project_not_found");
+
+        // --no-memory 运行实例
+        let home2 = tempfile::tempdir().unwrap();
+        let data2 = tempfile::tempdir().unwrap();
+        let runtime2 = Arc::new(Runtime::start(home2.path(), data2.path(), false, true, false).unwrap());
+        let client2 = HttpClient::new(runtime2).await;
+        let (_, st_body) = client2.get("/api/status").await;
+        assert_eq!(st_body["memory_enabled"], false);
+        let proj2 = base_dir.path().join("proj2");
+        std::fs::create_dir_all(&proj2).unwrap();
+        let proj2_str = proj2.to_string_lossy().into_owned();
+        let (status, _) = client2.post("/api/projects/add", serde_json::json!({ "path": proj2_str })).await;
+        assert_eq!(status, 200);
+        let (_, list_body) = client2.get("/api/projects").await;
+        assert_eq!(list_body["memory_enabled"], false);
+
+        let (status, body) = client2.get(&format!("/api/projects/memory?root_path={}", enc(&proj2_str))).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["enabled"], false);
+        let (status, body) = client2.post("/api/projects/memory/init", serde_json::json!({ "root_path": proj2_str })).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "memory_disabled");
+        let (status, body) = client2.post("/api/projects/memory/save", serde_json::json!({
+            "root_path": proj2_str, "file": "PROJECT.md", "content": "x"
+        })).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "memory_disabled");
+        assert!(!proj2.join(".session-trail").exists());
+    }
+
+    #[tokio::test]
+    async fn chat_approvals_project_scope_and_decision() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let proj_a = base_dir.path().join("proj-a");
+        let proj_b = base_dir.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let home_str = dirs::home_dir().unwrap().to_string_lossy().into_owned();
+        runtime.store.create_thread(&proj_test_thread("tA", &proj_a.to_string_lossy())).unwrap();
+        runtime.store.create_thread(&proj_test_thread("tB", &proj_b.to_string_lossy())).unwrap();
+        runtime.store.create_thread(&proj_test_thread("tHome", &home_str)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("tHiddenA", &proj_a.to_string_lossy())).unwrap();
+        runtime.store.set_thread_hidden("tHiddenA", true).unwrap();
+
+        runtime.store.create_approval("apA", "tA", "Bash", "execute", "[]", "{}").unwrap();
+        runtime.store.create_approval("apHA", "tHiddenA", "Bash", "execute", "[]", "{}").unwrap();
+        runtime.store.create_approval("apB", "tB", "Bash", "execute", "[]", "{}").unwrap();
+        runtime.store.create_approval("apH", "tHome", "Bash", "execute", "[]", "{}").unwrap();
+
+        let client = HttpClient::new(runtime).await;
+        let pa = crate::models::normalize_path(&proj_a.to_string_lossy());
+
+        let (status, body) = client.get(&format!("/api/chat/approvals?project={}", enc(&pa))).await;
+        assert_eq!(status, 200, "{body}");
+        let mut ids: Vec<&str> = body["approvals"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["apA", "apHA"], "项目审批收件箱覆盖该项目含隐藏线程的待审批");
+
+        let (status, body) = client.get("/api/chat/approvals?project=none").await;
+        assert_eq!(status, 200);
+        let ids: Vec<&str> = body["approvals"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["apH"], "project=none 只返回收件箱线程的审批");
+
+        let (status, _) = client.get("/api/chat/approvals").await;
+        assert_eq!(status, 400);
+
+        let (status, body) = client.post("/api/chat/approvals/decision", serde_json::json!({ "id": "apA", "option_id": "allow" })).await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = client.get(&format!("/api/chat/approvals?project={}", enc(&pa))).await;
+        let ids: Vec<&str> = body["approvals"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["apHA"], "决议后的审批不再出现在项目收件箱");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chat_new_initializes_memory_only_for_project_workdirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PathGuard(String);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let kimi = bin.join("kimi");
+        std::fs::write(&kimi, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let _path_guard = PathGuard(old_path.clone());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.to_string_lossy()));
+
+        let data = tempfile::tempdir().unwrap();
+        let work_root = tempfile::tempdir().unwrap();
+        let proj = work_root.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("AGENTS.md"), "# 原生\n保留我\n").unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, false, true).unwrap());
+        let client = HttpClient::new(runtime).await;
+
+        let (status, body) = client.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj_str })).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(proj.join(".session-trail/PROJECT.md").is_file(), "项目内新建对话应在 agent 首轮前自动建三件套");
+        assert!(proj.join(".session-trail/DECISIONS.md").is_file());
+        assert!(proj.join(".session-trail/TASKS.md").is_file());
+        let agents = std::fs::read_to_string(proj.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("保留我") && agents.contains("session-trail:project-memory begin"));
+        assert!(!proj.join("CLAUDE.md").exists(), "自动初始化绝不新建 CLAUDE.md");
+
+        let (status, _) = client.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": "/" })).await;
+        assert_eq!(status, 200);
+        assert!(!std::path::Path::new("/.session-trail").exists(), "文件系统根绝不被写入记忆目录");
+
+        // memory=false 实例：不自动建记忆文件
+        let data2 = tempfile::tempdir().unwrap();
+        let proj2 = work_root.path().join("proj2");
+        std::fs::create_dir_all(&proj2).unwrap();
+        let proj2_str = proj2.to_string_lossy().into_owned();
+        let runtime2 = Arc::new(Runtime::start(home.path(), data2.path(), false, false, false).unwrap());
+        let client2 = HttpClient::new(runtime2).await;
+        let (status, _) = client2.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj2_str })).await;
+        assert_eq!(status, 200);
+        assert!(!proj2.join(".session-trail").exists(), "--no-memory 时新建对话也不得创建记忆文件");
+
+        std::env::set_var("PATH", &old_path);
     }
 }

@@ -190,6 +190,9 @@ pub struct SessionFilter {
     pub sources: Vec<String>,
     #[serde(default)]
     pub workdir: Option<String>,
+    /// 项目子树过滤：匹配 workdir_normalized == root 或以 "root/" 开头的目录
+    #[serde(default)]
+    pub workdir_tree: Option<String>,
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
@@ -212,6 +215,7 @@ impl Default for SessionFilter {
             until: None,
             sources: Vec::new(),
             workdir: None,
+            workdir_tree: None,
             query: None,
             group: None,
             hidden: None,

@@ -5,6 +5,11 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
 
+// 必须真实经 env!() 引用 build.rs 注入的 ui 内容哈希，rustc 才会把哈希变化计入重编条件；
+// 仅声明 rustc-env 而不在代码中读取不会触发重编（曾致 cargo build 后仍服务旧 app.js）。
+#[allow(dead_code)]
+const UI_CONTENT_HASH: &str = env!("SESSION_TRAIL_UI_HASH");
+
 #[derive(RustEmbed)]
 #[folder = "ui/"]
 struct Ui;

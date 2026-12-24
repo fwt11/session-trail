@@ -1,0 +1,567 @@
+//! 项目工作区：项目身份解析（git 根 / 手动目录 / 普通目录 / 收件箱）与项目聚合视图。
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::chat::manager::ChatManager;
+use crate::store::Store;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectMeta {
+    pub root_path: String,
+    pub name: Option<String>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub default_source: Option<String>,
+    pub manual: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub root_path: String,
+    pub name: String,
+    pub alias: Option<String>,
+    pub git_branch: Option<String>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub manual: bool,
+    pub default_source: Option<String>,
+    pub exists: bool,
+    pub thread_count: i64,
+    pub session_count: i64,
+    pub approvals_pending: i64,
+    pub background_count: i64,
+    pub last_activity_at: String,
+}
+
+pub fn home_normalized() -> String {
+    dirs::home_dir()
+        .map(|p| crate::models::normalize_path(&p.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+use std::path::Path;
+
+use crate::models::normalize_path;
+
+pub fn is_non_project_root(norm: &str, home_norm: &str) -> bool {
+    norm.is_empty()
+        || norm == "."
+        || (!home_norm.is_empty() && norm == home_norm)
+        || Path::new(norm).parent().is_none()
+}
+
+pub fn find_git_root(workdir_norm: &str, home_norm: &str) -> Option<String> {
+    for ancestor in Path::new(workdir_norm).ancestors() {
+        let norm = normalize_path(&ancestor.to_string_lossy());
+        if is_non_project_root(&norm, home_norm) {
+            continue;
+        }
+        if ancestor.join(".git").exists() {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+fn parse_head_text(head: &str) -> Option<String> {
+    let head = head.trim();
+    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+        return (!branch.is_empty()).then(|| branch.to_string());
+    }
+    if let Some(rest) = head.strip_prefix("ref: ") {
+        return (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+    }
+    if !head.is_empty() && head.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(head.chars().take(8).collect());
+    }
+    None
+}
+
+pub fn read_git_branch(root: &str) -> Option<String> {
+    let dotgit = Path::new(root).join(".git");
+    let head_path = if dotgit.is_file() {
+        let content = std::fs::read_to_string(&dotgit).ok()?;
+        let gitdir_line = content.lines().map(str::trim).find(|l| l.starts_with("gitdir:"))?;
+        let raw = gitdir_line["gitdir:".len()..].trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // Path::join 对绝对路径参数直接采用绝对路径，相对路径自动拼到 root 下
+        Path::new(root).join(raw).join("HEAD")
+    } else {
+        dotgit.join("HEAD")
+    };
+    let content = std::fs::read_to_string(head_path).ok()?;
+    parse_head_text(&content)
+}
+
+pub fn resolve_project_root(
+    workdir: &str,
+    home_norm: &str,
+    manual_roots: &[String],
+    git_cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let norm = normalize_path(workdir);
+    if is_non_project_root(&norm, home_norm) {
+        return None;
+    }
+    let mut best_manual: Option<String> = None;
+    for root in manual_roots {
+        if is_non_project_root(root, home_norm) {
+            continue;
+        }
+        if let Some(rest) = norm.strip_prefix(root.as_str()) {
+            if rest.is_empty() || rest.starts_with('/') {
+                if best_manual.as_ref().map(|b| root.len() > b.len()).unwrap_or(true) {
+                    best_manual = Some(root.clone());
+                }
+            }
+        }
+    }
+    if best_manual.is_some() {
+        return best_manual;
+    }
+    let git_root = git_cache
+        .entry(norm.clone())
+        .or_insert_with(|| find_git_root(&norm, home_norm));
+    if let Some(found) = git_root {
+        return Some(found.clone());
+    }
+    Some(norm)
+}
+
+pub fn load_manual_roots(store: &Store) -> Result<Vec<String>, rusqlite::Error> {
+    // 归档的手动根仍参与归属：否则归档一个项目会让其子目录线程散落，取消归档后找不回来
+    let mut roots: Vec<String> = store
+        .list_project_meta()?
+        .into_iter()
+        .filter(|m| m.manual)
+        .map(|m| normalize_path(&m.root_path))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
+#[derive(Default)]
+struct ProjectAcc {
+    thread_count: i64,
+    session_count: i64,
+    approvals_pending: i64,
+    background_count: i64,
+    last_activity_at: String,
+}
+
+impl ProjectAcc {
+    fn touch(&mut self, updated: &str) {
+        if updated > self.last_activity_at.as_str() {
+            self.last_activity_at = updated.to_string();
+        }
+    }
+}
+
+pub fn list_projects(
+    store: &Store,
+    chat: Option<&ChatManager>,
+) -> Result<(Vec<ProjectSummary>, Value), rusqlite::Error> {
+    use std::collections::HashSet;
+
+    let home_norm = home_normalized();
+    let metas = store.list_project_meta()?;
+    let mut meta_by_root: HashMap<String, ProjectMeta> = HashMap::new();
+    let mut manual_roots: Vec<String> = Vec::new();
+    for m in metas {
+        let root = normalize_path(&m.root_path);
+        if m.manual {
+            manual_roots.push(root.clone());
+        }
+        meta_by_root.insert(root, m);
+    }
+    manual_roots.sort();
+    manual_roots.dedup();
+
+    let mut git_cache: HashMap<String, Option<String>> = HashMap::new();
+    let thread_workdirs = store.list_thread_workdir_map()?;
+    let visible_threads = store.list_threads(1_000_000)?;
+
+    let mut thread_root_by_id: HashMap<String, Option<String>> = HashMap::new();
+    for (tid, wd) in &thread_workdirs {
+        let root = resolve_project_root(wd, &home_norm, &manual_roots, &mut git_cache);
+        thread_root_by_id.insert(tid.clone(), root);
+    }
+
+    let pending_counts = store.pending_approval_counts()?;
+    let background_ids: HashSet<String> = chat
+        .map(|c| {
+            c.post_turn_summaries()
+                .into_iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let session_stats = store.list_workdir_session_stats()?;
+
+    // 候选项目根 = 已登记元数据根 ∪ 有可见线程的根 ∪ 有可见会话的根；
+    // 只剩隐藏线程且未手动添加的根不进主列表（归档全部对话后项目不赖在主列表里）。
+    let mut candidate_roots: HashSet<String> = meta_by_root.keys().cloned().collect();
+    let mut acc_by_root: HashMap<String, ProjectAcc> = HashMap::new();
+    let mut inbox_acc = ProjectAcc::default();
+
+    for t in &visible_threads {
+        let root = thread_root_by_id.get(&t.id).cloned().flatten();
+        match root {
+            Some(r) => {
+                candidate_roots.insert(r.clone());
+                let acc = acc_by_root.entry(r).or_default();
+                acc.thread_count += 1;
+                acc.touch(&t.updated_at);
+            }
+            None => {
+                inbox_acc.thread_count += 1;
+                inbox_acc.touch(&t.updated_at);
+            }
+        }
+    }
+    // 待审批计数刻意覆盖隐藏线程：归档一个正在等审批的线程不能让请求彻底隐形
+    for (tid, count) in &pending_counts {
+        if let Some(Some(root)) = thread_root_by_id.get(tid) {
+            acc_by_root.entry(root.clone()).or_default().approvals_pending += count;
+        } else if matches!(thread_root_by_id.get(tid), Some(None)) {
+            inbox_acc.approvals_pending += count;
+        }
+    }
+
+    for tid in &background_ids {
+        if let Some(Some(root)) = thread_root_by_id.get(tid) {
+            acc_by_root.entry(root.clone()).or_default().background_count += 1;
+        } else if matches!(thread_root_by_id.get(tid), Some(None)) {
+            inbox_acc.background_count += 1;
+        }
+    }
+
+    for (wd_norm, count, last_at) in &session_stats {
+        if let Some(root) = resolve_project_root(wd_norm, &home_norm, &manual_roots, &mut git_cache) {
+            candidate_roots.insert(root.clone());
+            let acc = acc_by_root.entry(root).or_default();
+            acc.session_count += count;
+            acc.touch(last_at);
+        }
+    }
+
+    let mut projects: Vec<ProjectSummary> = Vec::with_capacity(candidate_roots.len());
+    for root in candidate_roots {
+        let meta = meta_by_root.get(&root);
+        let alias = meta
+            .and_then(|m| m.name.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let name = alias.clone().unwrap_or_else(|| {
+            Path::new(&root)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| root.clone())
+        });
+        let acc = acc_by_root.get(&root);
+        projects.push(ProjectSummary {
+            root_path: root.clone(),
+            name,
+            alias,
+            git_branch: read_git_branch(&root),
+            pinned: meta.map(|m| m.pinned).unwrap_or(false),
+            archived: meta.map(|m| m.archived).unwrap_or(false),
+            manual: meta.map(|m| m.manual).unwrap_or(false),
+            default_source: meta.and_then(|m| m.default_source.clone()),
+            exists: Path::new(&root).is_dir(),
+            thread_count: acc.map(|a| a.thread_count).unwrap_or(0),
+            session_count: acc.map(|a| a.session_count).unwrap_or(0),
+            approvals_pending: acc.map(|a| a.approvals_pending).unwrap_or(0),
+            background_count: acc.map(|a| a.background_count).unwrap_or(0),
+            last_activity_at: acc.map(|a| a.last_activity_at.clone()).unwrap_or_default(),
+        });
+    }
+    projects.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(a.archived.cmp(&b.archived))
+            .then(b.last_activity_at.cmp(&a.last_activity_at))
+            .then(a.name.cmp(&b.name))
+    });
+
+    let inbox = serde_json::json!({
+        "thread_count": inbox_acc.thread_count,
+        "approvals_pending": inbox_acc.approvals_pending,
+        "background_count": inbox_acc.background_count,
+        "last_activity_at": inbox_acc.last_activity_at,
+    });
+    Ok((projects, inbox))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{normalize_path, ActivitySession};
+    use std::path::Path;
+
+    fn make_dir(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    fn make_git_repo(path: &Path) -> String {
+        make_dir(path);
+        std::fs::write(path.join(".git"), b"").unwrap();
+        let dotgit = path.join(".git");
+        if dotgit.is_file() {
+            std::fs::remove_file(&dotgit).unwrap();
+        }
+        make_dir(&dotgit);
+        std::fs::write(dotgit.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        normalize_path(&path.to_string_lossy())
+    }
+
+    fn sample_session(source: &str, sid: &str, workdir: &str, updated: &str) -> ActivitySession {
+        ActivitySession {
+            source: source.to_string(),
+            session_id: sid.to_string(),
+            workdir: workdir.to_string(),
+            workdir_normalized: normalize_path(workdir),
+            title: Some(format!("会话 {sid}")),
+            title_source: "native".to_string(),
+            created_at: None,
+            updated_at: updated.to_string(),
+            additions: None,
+            deletions: None,
+            files_changed: None,
+            source_locator: format!("/tmp/{sid}.jsonl"),
+            resume_kind: "cli".to_string(),
+            resume_ref: Some(sid.to_string()),
+            source_missing: false,
+            archived: false,
+            adapter_version: 1,
+            source_fingerprint: "fp".to_string(),
+            last_scanned_at: updated.to_string(),
+            group_id: None,
+        }
+    }
+
+    fn thread_row(id: &str, workdir: &str, updated: &str) -> crate::models::ChatThread {
+        crate::models::ChatThread {
+            id: id.to_string(),
+            source: "kimi-code".to_string(),
+            title: format!("线程 {id}"),
+            workdir: workdir.to_string(),
+            created_at: updated.to_string(),
+            updated_at: updated.to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+        }
+    }
+
+    fn meta_for(root: &str, manual: bool) -> ProjectMeta {
+        ProjectMeta {
+            root_path: normalize_path(root),
+            name: None,
+            pinned: false,
+            archived: false,
+            default_source: None,
+            manual,
+            created_at: "2026-12-24T00:00:00+00:00".to_string(),
+            updated_at: "2026-12-24T00:00:00+00:00".to_string(),
+        }
+    }
+
+    #[test]
+    fn project_root_git_subdir_home_manual_and_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let fake_home = base.join("home");
+        let home_norm = make_git_repo(&fake_home);
+
+        let repo = base.join("repo");
+        let repo_norm = make_git_repo(&repo);
+        let sub = repo.join("packages/web");
+        make_dir(&sub);
+
+        let mut cache = HashMap::new();
+        assert_eq!(
+            resolve_project_root(&sub.to_string_lossy(), &home_norm, &[], &mut cache).as_deref(),
+            Some(repo_norm.as_str()),
+            "git 仓库子目录必须归到仓库根"
+        );
+        assert_eq!(cache.len(), 1, "git 根查找结果写入请求级缓存");
+
+        // worktree 的 .git 是文件
+        let wt = base.join("repo-worktree");
+        make_dir(&wt);
+        std::fs::write(wt.join(".git"), "gitdir: /somewhere/gitdir\n").unwrap();
+        assert_eq!(
+            resolve_project_root(&wt.to_string_lossy(), &home_norm, &[], &mut cache).as_deref(),
+            Some(normalize_path(&wt.to_string_lossy()).as_str())
+        );
+
+        // 家目录（即使放了 .git）、/、空串、. 都不是项目
+        assert_eq!(resolve_project_root(&fake_home.to_string_lossy(), &home_norm, &[], &mut cache), None);
+        assert_eq!(resolve_project_root("/", &home_norm, &[], &mut cache), None);
+        assert_eq!(resolve_project_root("", &home_norm, &[], &mut cache), None);
+        assert_eq!(resolve_project_root(".", &home_norm, &[], &mut cache), None);
+
+        // 手动根：最长匹配优先；边界必须是 /
+        let manual_roots = vec![normalize_path("/tmp/m-a"), normalize_path("/tmp/m-a/sub")];
+        assert_eq!(
+            resolve_project_root("/tmp/m-a/sub/deep", &home_norm, &manual_roots, &mut cache).as_deref(),
+            Some(normalize_path("/tmp/m-a/sub").as_str())
+        );
+        assert_eq!(
+            resolve_project_root("/tmp/m-a/other", &home_norm, &manual_roots, &mut cache).as_deref(),
+            Some(normalize_path("/tmp/m-a").as_str())
+        );
+        assert_eq!(
+            resolve_project_root("/tmp/m-a2", &home_norm, &manual_roots, &mut cache).as_deref(),
+            Some(normalize_path("/tmp/m-a2").as_str()),
+            "/tmp/m-a2 不能被 /tmp/m-a 吞并"
+        );
+
+        // 已删除目录的历史 workdir 仍归组到原路径，返回 None 仅限收件箱边界
+        let gone = normalize_path("/tmp/st-gone-nonexistent-xyz/sub");
+        assert_eq!(
+            resolve_project_root(&gone, &home_norm, &[], &mut cache),
+            Some(normalize_path("/tmp/st-gone-nonexistent-xyz/sub"))
+        );
+    }
+
+    #[test]
+    fn git_branch_normal_worktree_and_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let root = make_git_repo(&repo);
+        assert_eq!(read_git_branch(&root).as_deref(), Some("main"));
+
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/login\n").unwrap();
+        assert_eq!(read_git_branch(&root).as_deref(), Some("feat/login"));
+
+        std::fs::write(repo.join(".git/HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        assert_eq!(read_git_branch(&root).as_deref(), Some("01234567"));
+
+        let gitdir = dir.path().join("main-repo/.git/worktrees/wt1");
+        make_dir(&gitdir);
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/wt-branch\n").unwrap();
+        let wt = dir.path().join("wt1");
+        make_dir(&wt);
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        assert_eq!(read_git_branch(&wt.to_string_lossy()).as_deref(), Some("wt-branch"));
+
+        assert_eq!(read_git_branch(&dir.path().join("no-git").to_string_lossy()), None);
+    }
+
+    #[test]
+    fn list_projects_union_counts_inbox_and_hidden_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_dir.path().join("index.sqlite")).unwrap();
+
+        // 空手动项目（0 线程 0 会话）也必须出现在列表里
+        let manual_empty = dir.path().join("empty-manual");
+        make_dir(&manual_empty);
+        let empty_norm = normalize_path(&manual_empty.to_string_lossy());
+        let mut m1 = meta_for(&empty_norm, true);
+        m1.name = Some("空项目别名".to_string());
+        m1.pinned = true;
+        store.upsert_project_meta(&m1).unwrap();
+
+        // 非空手动非 git 项目，吞并普通子目录里的线程
+        let manual_parent = dir.path().join("manual-parent");
+        let manual_child = manual_parent.join("sub");
+        make_dir(&manual_child);
+        let manual_parent_norm = normalize_path(&manual_parent.to_string_lossy());
+        store.upsert_project_meta(&meta_for(&manual_parent_norm, true)).unwrap();
+
+        // git 项目（根 + 子目录都有会话/线程）
+        let git_repo = dir.path().join("git-proj");
+        let git_norm = make_git_repo(&git_repo);
+        let git_sub = git_repo.join("src");
+        make_dir(&git_sub);
+
+        let home_str = dirs::home_dir().unwrap().to_string_lossy().into_owned();
+        let home_norm = normalize_path(&home_str);
+
+        store.create_thread(&thread_row("th-child", &manual_child.to_string_lossy(), "2026-12-24T01:00:00+00:00")).unwrap();
+        store.create_thread(&thread_row("th-git-root", &git_norm, "2026-12-24T03:00:00+00:00")).unwrap();
+        store.create_thread(&thread_row("th-git-sub", &git_sub.to_string_lossy(), "2026-12-24T02:00:00+00:00")).unwrap();
+        store.create_thread(&thread_row("th-hidden", &git_norm, "2026-12-24T04:00:00+00:00")).unwrap();
+        store.create_thread(&thread_row("th-inbox-1", &home_str, "2026-12-24T05:00:00+00:00")).unwrap();
+        store.create_thread(&thread_row("th-inbox-2", "/", "2026-12-24T01:30:00+00:00")).unwrap();
+        store.set_thread_hidden("th-hidden", true).unwrap();
+
+        // 隐藏线程上的 pending 审批仍计入项目 approvals_pending
+        store.create_approval("ap-hidden", "th-hidden", "Bash", "execute", "[]", "{}").unwrap();
+        store.create_approval("ap-inbox", "th-inbox-1", "Bash", "execute", "[]", "{}").unwrap();
+
+        // 原生会话：git 子目录里 2 条（其中 1 条隐藏不计），manual_parent 子目录里 1 条
+        let sessions = vec![
+            sample_session("codex", "gs1", &git_sub.to_string_lossy(), "2026-12-24T02:30:00+00:00"),
+            sample_session("codex", "gs2", &git_sub.to_string_lossy(), "2026-12-24T02:40:00+00:00"),
+        ];
+        store.replace_source("codex", &sessions, Some("f1"), "t").unwrap();
+        store.set_session_hidden("codex", "gs2", true).unwrap();
+        store.replace_source(
+            "claude-code",
+            &[sample_session("claude-code", "ms1", &manual_child.to_string_lossy(), "2026-12-24T01:20:00+00:00")],
+            Some("f2"),
+            "t",
+        ).unwrap();
+
+        let manual_roots = load_manual_roots(&store).unwrap();
+        assert_eq!(manual_roots.len(), 2, "load_manual_roots 只返回 manual=true 的根");
+
+        let (projects, inbox) = list_projects(&store, None).unwrap();
+        assert!(!projects.iter().any(|p| p.root_path == home_norm), "家目录绝不能成为项目");
+        assert_eq!(projects.len(), 3, "两个手动项目（含空项目）+ 一个 git 项目");
+
+        let p_manual = projects.iter().find(|p| p.root_path == empty_norm).unwrap();
+        assert_eq!(p_manual.name, "空项目别名");
+        assert_eq!(p_manual.thread_count, 0);
+        assert_eq!(p_manual.session_count, 0);
+
+        let p_parent = projects.iter().find(|p| p.root_path == manual_parent_norm).unwrap();
+        assert_eq!(p_parent.thread_count, 1, "非 git 手动根的子目录线程归并到手动根");
+        assert_eq!(p_parent.session_count, 1);
+        assert_eq!(p_parent.name, "manual-parent");
+
+        let p_git = projects.iter().find(|p| p.root_path == git_norm).unwrap();
+        assert_eq!(p_git.thread_count, 2, "隐藏线程不计入 thread_count");
+        assert_eq!(p_git.session_count, 1, "隐藏原生会话不计入 session_count，子目录会话归并");
+        assert_eq!(p_git.approvals_pending, 1, "隐藏线程的挂起审批仍要暴露计数");
+        assert_eq!(p_git.git_branch.as_deref(), Some("main"));
+        assert_eq!(p_git.last_activity_at, "2026-12-24T03:00:00+00:00", "最近活跃取可见线程/会话的最大时间");
+
+        assert_eq!(inbox["thread_count"], 2, "家目录与根目录线程都进收件箱");
+        assert_eq!(inbox["approvals_pending"], 1);
+        assert_eq!(inbox["last_activity_at"], "2026-12-24T05:00:00+00:00");
+    }
+
+    #[test]
+    fn load_manual_roots_keeps_archived_manual_membership_stable() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_dir.path().join("index.sqlite")).unwrap();
+        let mut m = meta_for("/tmp/manual-archived-x", true);
+        m.archived = true;
+        store.upsert_project_meta(&m).unwrap();
+        store.upsert_project_meta(&meta_for("/tmp/auto-only-x", false)).unwrap();
+
+        let manual_roots = load_manual_roots(&store).unwrap();
+        assert_eq!(manual_roots.len(), 1, "归档的手动根仍保持成员归属不漂移");
+        assert_eq!(manual_roots[0], normalize_path("/tmp/manual-archived-x"));
+    }
+}

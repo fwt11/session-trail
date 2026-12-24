@@ -15,6 +15,7 @@ mod models;
 mod notify;
 mod pathenv;
 mod project_memory;
+mod projects;
 mod quota;
 mod runtime;
 mod scanner;

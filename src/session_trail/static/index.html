@@ -32,8 +32,8 @@
     </div>
     <div class="topbar-actions">
       <nav id="view-tabs" class="view-tabs" role="tablist" aria-label="视图" data-i18n-attr="aria-label:view.aria">
+        <button type="button" class="view-tab is-active" data-view="chat" role="tab" aria-selected="true" data-i18n="view.chat">项目</button>
         <button type="button" class="view-tab" data-view="timeline" role="tab" aria-selected="false" data-i18n="view.timeline">时间线</button>
-        <button type="button" class="view-tab is-active" data-view="chat" role="tab" aria-selected="true" data-i18n="view.chat">对话</button>
         <button type="button" class="view-tab" data-view="skills" role="tab" aria-selected="false" data-i18n="view.skills">技能</button>
       </nav>
       <span class="local-label"><span class="status-dot"></span><span data-i18n="header.local_badge">本地运行 · 元数据索引</span></span>
@@ -149,6 +149,9 @@
   <main class="shell shell-chat" id="view-chat">
     <aside class="chat-sidebar">
       <section class="chat-new">
+        <button id="project-add" class="button chat-new-button project-add-button" type="button" hidden>
+          <span class="chat-new-plus" aria-hidden="true">▣</span><span data-i18n="project.add">添加项目</span>
+        </button>
         <button id="chat-new" class="button chat-new-button" type="button">
           <span class="chat-new-plus" aria-hidden="true">＋</span><span data-i18n="chat.new">新建对话</span>
         </button>
@@ -157,10 +160,14 @@
         <input id="thread-search" type="search" autocomplete="off" maxlength="200" placeholder="…" data-i18n-attr="placeholder:chat.thread_search">
       </section>
       <section class="chat-threads-section" aria-labelledby="threads-heading">
-        <h2 id="threads-heading" class="section-title" data-i18n="chat.threads">对话线程</h2>
+        <h2 id="threads-heading" class="section-title" data-i18n="project.heading">项目</h2>
         <div id="thread-list" class="thread-list"></div>
-        <p id="threads-empty" class="thread-empty" data-i18n="chat.threads_empty">还没有对话。选一个 Agent 开始。</p>
+        <p id="threads-empty" class="thread-empty" data-i18n="project.empty">还没有项目。点上方「添加项目」选择一个代码目录。</p>
       </section>
+      <details id="project-archive-panel" class="hidden-panel" hidden>
+        <summary><span data-i18n="project.archived">已归档项目</span><span id="project-archive-count" class="hidden-count"></span></summary>
+        <div id="project-archive-list" class="hidden-list"></div>
+      </details>
       <details id="thread-archive-panel" class="hidden-panel" hidden>
         <summary><span data-i18n="chat.archived_threads">已归档</span><span id="thread-archive-count" class="hidden-count"></span></summary>
         <p id="thread-archive-empty" class="filter-note" data-i18n="chat.thread_archived_empty">还没有归档的对话。</p>
@@ -171,6 +178,7 @@
       <header class="chat-header" id="chat-header" hidden>
         <div class="chat-header-inner">
           <div class="chat-header-main">
+            <nav id="chat-breadcrumb" class="chat-breadcrumb" hidden></nav>
             <h2 id="chat-title" data-i18n="chat.title">对话</h2>
             <p id="chat-workdir-line" class="chat-workdir-line" hidden></p>
           </div>
@@ -181,13 +189,15 @@
           </div>
         </div>
       </header>
+      <div id="project-workspace" class="project-workspace" hidden></div>
       <div id="chat-start" class="chat-start">
+        <div id="start-project-banner" class="start-project-banner" hidden></div>
         <h2 class="start-greeting" data-i18n="chat.greeting">你好，今天从哪件事开始？</h2>
         <div id="agent-pills" class="agent-pills" role="group" aria-label="选择 Agent" data-i18n-attr="aria-label:chat.agent"></div>
         <p class="start-hint" data-i18n="chat.start_hint">消息流经本机，不经过任何服务器；线程会自动保存。</p>
       </div>
       <div id="chat-messages" class="chat-messages" aria-live="polite" hidden></div>
-      <footer class="composer">
+      <footer class="composer" id="chat-composer">
         <div id="chat-background" class="chat-background" hidden></div>
         <div id="chat-approvals" class="chat-approvals"></div>
         <div id="chat-attach-list" class="chat-attach-list" hidden></div>
@@ -395,6 +405,19 @@
       </div>
     </section>
     <button id="settings-close" class="text-button" type="button" data-i18n="dialog.close">关闭</button>
+  </dialog>
+  <dialog id="project-name-dialog" class="session-rename-dialog" aria-labelledby="project-name-title">
+    <div class="dialog-topline">
+      <h3 id="project-name-title" class="section-title" data-i18n="project.rename_title">重命名项目</h3>
+      <button id="project-name-close" class="text-button" type="button" data-i18n="dialog.close">关闭</button>
+    </div>
+    <label class="field" for="project-name-input">
+      <span data-i18n="project.name_label">项目别名（留空恢复默认目录名）</span>
+      <input id="project-name-input" type="text" maxlength="120" autocomplete="off">
+    </label>
+    <div class="dialog-actions">
+      <button id="project-name-save" class="button button-accent" type="button" data-i18n="session.rename_save">保存</button>
+    </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
