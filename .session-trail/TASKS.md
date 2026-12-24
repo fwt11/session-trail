@@ -77,7 +77,7 @@
   ⑤P1 真额度避让：新建（respect_quota）/换 Agent/任务派单传全可执行候选给 `prefer_not_limited` 自动选未受限者，UI 提示实际切换到的 Agent；
   顺带修项目列表 `last_activity_at` 为空时 `formatTime("")` 抛 Invalid time value 导致空项目打不开工作台的问题。
   发版过程插曲：0.2.17 首次推 tag 后 CI 红——根因是 launcher 老测试 `template_expansion_with_command_placeholder` 无锁改全局 PATH 且不恢复（残留指向已删临时目录），与并发的新额度测试撞上并毒化 E2E_MUTEX 连锁挂 22 个测试。已把该测试收进同一 `E2E_MUTEX` + Drop 恢复 PATH，全部 E2E_MUTEX 改为抗毒化 `unwrap_or_else(into_inner)`，本地连续 3 轮 91/91 全绿后取消未产资产的旧 Release run 并重打 tag。验证：91/91 cargo test 全绿（含派单→直播→回写→二轮不重复注入→去重全链路 e2e、额度避让单测）；隔离无头实例真实 Chrome Playwright E2E 全过（中英无裸键名、历史去重、任务增改勾、额度受限自动换 claude 并直播完成、结论回写可见、`pageErrors` 为空）。
-- [x] 记忆收尾 + 手动「整理记忆」按钮（2026-12-24 完成并提交 main，**按用户要求不发版、不 bump 版本，版本仍为 0.2.17**）：
+- [x] 记忆收尾 + 手动「整理记忆」按钮（2026-12-24 完成并随 **0.2.18** 发版（2026-12-25 用户拍板发版））：
   ①手动「一键整理记忆」：`POST /api/projects/memory/organize` 确保记忆三件套存在，按项目默认 Agent（或传入 source）+ 额度避让选可用 Agent 建「整理项目记忆」线程并自动开工，prompt 要求保留 DECISIONS 既有条目（append-only）、TASKS 未完成原文与全部 `<!-- thread:... -->` 标记及最近结论子行；前端「记忆与任务」Tab 顶部新增按钮与说明，点击后接直播流进入该线程，回合结束后返回项目记忆页自动刷新预览；
   ②记忆初始化清理：交接来源简报（≤12000 字）写入 PROJECT.md 新增「来源简报」小节（仍只首次创建时写、不覆盖已有）；TASKS.md 模板不再预置「阅读交接简报…」占位待办；删除交接时按简报 todos 计数往 TASKS.md 追加「处理源会话遗留 N 条待办」假任务的 `append_task_notes`（本仓库 TASKS.md 里的 3 条 zcode 遗留假待办也已清掉）；
   ③子目录交接/会话视图初始化项目记忆统一写到 `project_root_of_workdir` 解析出的项目根（解析不到才退回 workdir），不再在子目录另建一套记忆；
