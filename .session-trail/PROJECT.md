@@ -8,6 +8,8 @@
 
 ## 当前状态
 
+- 2026-12-25：**0.2.22 发版启动（Kimi ACP 漏扫修复 + Worktree 默认 .worktree/）**——随版包含提交 `f6fbd64`（Kimi 追加索引墓碑/陈旧行不再阻断全量扫描，ACP 会话正常进「历史足迹」；扫描失败不再伪刷新 `adapter_state.last_scanned_at`）与 `d6dbcd6`（worktree 默认放 `<root>/.worktree/<slug>`、仅放行该前缀并幂等写 `info/exclude` 排除 `/.worktree/`）。版本号升至 `0.2.22`，推送 `main` 与 `desktop-v0.2.22` tag 触发发布。
+
 - 2026-12-25：**Worktree 默认放项目内 `.worktree/`（本地提交，未推送）**——弹窗默认路径改 `<root>/.worktree/<slug>`，后端只放行 `.worktree/` 下子路径（其他仓库内子目录仍 400）、自动建父目录并在 `git worktree add` 成功后幂等写 `/.worktree/` 到 `info/exclude`（经 `rev-parse --git-path` 定位，兼容 linked worktree）；`wt_target_hint` 中英文同步更新。验证：新 e2e 先红后绿、`cargo test` 104/104 绿、`parity_check` OK、隔离实例真实 Chromium 弹窗预填/提示/提交创建全流程通过且主仓 `git status` 干净。与上一项 Kimi 扫描修复（`f6fbd64`）一起留在本地未推送，版本号仍为 0.2.21。
 
 - 2026-12-25：**Kimi ACP 会话漏扫修复（本地提交，按用户要求未推送、未升版本）**——根因：`session_index.jsonl` 追加日志里 15 条删除墓碑（无 `sessionDir`）+ 15 条已删目录旧行使 Rust 指纹计算 `fingerprint stat failed` 每次中止，`scanner.rs` 的 `Err` 分支又调 `mark_unchanged` 刷新 `last_scanned_at` 掩盖失败，库里一直停在 285 条旧快照（漏 28/29 ACP 会话、4 个新 mask=2 CLI 会话等共 35 条）。修复：两端适配器按 `sessionId` 取末行去重、跳过 `deleted:true`/空 `sessionDir`/不存在的 `state.json`，Rust 坏 `updatedAt` 单条跳过；两端扫描器失败时不再写 `adapter_state`（内存仍报 `kind=error`，Rust 记 `desktop.log` warn）；`parity_check.sh` 补墓碑/ACP fixture。验证：`cargo test` 103/103 绿（2 个新测试旧实现下先红后绿）、`PARITY OK`、真实索引只读扫到临时库 Rust/Python 均 319 条 0 错误、29/29 ACP 全收（正式库未动，装机运行需发新版才生效）。同日确认 **0.2.20 与 0.2.21 远端 Release 双资产（deb + Windows NSIS）均已上传成功**。
