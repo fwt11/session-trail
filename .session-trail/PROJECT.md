@@ -8,6 +8,7 @@
 
 ## 当前状态
 
+- 2026-12-25：**desktop-v0.2.19 发布成功并装机**（tag → 099b2c0）：远端 CI 与 Release 均 success，双资产挂齐（deb + Windows NSIS），本机 dpkg 已装 0.2.19 并通过冒烟（内嵌 worktree/插话前端）。另确认一个待修误报：`handle_acp_update_sync` 把无活动回合时的任意 `session/update`（含 `usage_update` 等纯元数据通知，如主回合 `end_turn` 后几毫秒尾随的 usage 更新或会话加载后的协议通知）无条件建 `PostTurnActivity` 且不查是否为空内容，`post_turn_summaries` 全部回 `active:true` 且 600s 静默才收束——导致重启打开线程/每轮结束后弹出无正文无工具的假「后台运行中」横幅（2026-12-25 19:25:42 现场 `total=1` 实证）。
 - 2026-12-25：**Worktree + 文件管理器打开 + Steering 插话落地并随 0.2.19 发版**——用户发现 0.2.18 只有 P1 尾项、没有此前规划的这三个功能（上次关机指令只提交了 P1 尾项）；本轮三功能一次补齐：项目右键「用文件管理器打开」与头部「打开目录」（open-path `project_dir` 白名单）、项目 Worktree 创建弹窗与列表（独立项目、`主仓名 / 分支` 名、同级目录默认路径、分支参数安全校验）、运行中「插话」（codebuddy 原生 `session/steer` 按 `user_message_chunk` 消费回执撤卡、claude 等并发 prompt、不支持并发的 kimi 本地排队回合后自动续发）。98/98 测试绿 + 隔离无头真实 Chromium 全流程 E2E 通过。详细行为矩阵与测试桩教训见 DECISIONS.md。
 
 - 起始页不再显示“换 Agent 继续”入口；已有对话线程内仍保留切换 Agent 功能。
