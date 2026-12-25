@@ -163,3 +163,7 @@
   - Worktree 沿用「一个 worktree 一个独立项目根」隔离模型（互不踩工作区），显示名默认 `主仓名 / 分支`；禁止建在主仓库目录内部（防 glob/索引重复扫描），不提供删除 worktree 按钮（避免未提交改动误删）。`/api/open-path` 对项目目录只认已知项目 `root_path` 且不自动创建缺失目录，守住路径白名单边界。
   - 测试桩教训（两条实证）：①Python 假 ACP 服务里用 `threading.Timer` 延迟回 `session/prompt` 时必须 `def fn(mid=mid, txt=txt)` 绑定参数，否则闭包晚绑定会用后续请求的 `id` 去回包导致主回合悬挂（5s checkpoint 落库会掩盖这一悬挂，断言必须检查 `active_task_id` 已归零）；②测试 `claude-code` ACP 分支必须在 PATH 提供 `claude-agent-acp` 桩，否则 `resolve_acp_command()` 返回 None 静默退化成 one-shot。
 - 2026-12-25 「回合外活动 / 后台运行中」判定严格限定为真实工作输出：`agent_message_chunk`（非空文本）/`agent_thought_chunk`（非空文本）/`tool_call`（含 update，非空 `toolCallId`），其它 `session/update` 类型一律不创建、不续期、不触发横幅。实证依据（隔离探针抓包）：kimi ACP 在 `session/prompt` 回 `end_turn` 后 **+1ms** 固定发 `usage_update`（上下文 token 用量），在 `session/new` / `session/load` 回包后 **+1ms～8ms** 固定发 `available_commands_update`（斜杠命令表）——它们常在无活动回合时到达（含我们后端 `turn.finish()` 之后的毫秒级竞态），与「agent 后台干活」无关。同时落库与查询接口双重过滤空 `blocks`，并在 `Store::open` 迁移后自动 `DELETE` 历史纯空 assistant 行（`text`/`thinking` 空、`blocks_json` 为 `[]`、`attachments_json` 空，绝不误删工具块或系统行）。
+- 2026-12-25 删除语义区分「应用内对话」与「原生会话足迹」并防复活：
+  - 应用内对话删除是物理删除（`chat_threads`/`chat_messages`），但**不删 Agent 原始日志文件**；若不同步隐藏关联的原生会话，删掉可见线程后 `exclude_linked_threads`（只排可见线程）失效会让它在「历史足迹」里立刻重现。因此项目 UI 删除对话默认带 `hide_native=true` 同步软隐藏原生会话（API 参数默认 `false` 保持兼容），原始文件不动、可在项目内「已隐藏记录」恢复。
+  - 历史足迹的「删除」沿用 0.2.0 定的软隐藏（`session_overlays.hidden=1`）而非物理删文件：重扫不会复活（扫描器需遵守覆盖层墓碑，decision 2026-12-05），用户删错可在同 Tab 底部「已隐藏记录」直接恢复，闭环无需离开项目工作台。
+  - 删除运行中的线程先取消并短暂等回合 `finish` 再删库行，防止在飞回合的收束 checkpoint 在删库后写回孤儿消息行。

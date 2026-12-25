@@ -868,6 +868,10 @@ impl Store {
              FROM sessions s \
              LEFT JOIN session_overlays o ON o.source = s.source AND o.session_id = s.session_id \
              WHERE COALESCE(o.hidden, 0) = 0 AND COALESCE(s.workdir_normalized, '') != '' \
+             AND NOT EXISTS (SELECT 1 FROM chat_threads ct WHERE COALESCE(ct.hidden, 0) = 0 \
+                 AND ct.source = s.source AND ( \
+                 (ct.acp_session_id IS NOT NULL AND ct.acp_session_id != '' AND ct.acp_session_id = s.session_id) OR \
+                 (ct.session_ref IS NOT NULL AND ct.session_ref != '' AND ct.session_ref = s.session_id))) \
              GROUP BY s.workdir_normalized",
         )?;
         let rows = statement.query_map([], |row| {

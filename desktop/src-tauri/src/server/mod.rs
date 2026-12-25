@@ -1747,5 +1747,92 @@ for line in sys.stdin:
         let (_, detail_real) = c.get(&format!("/api/chat/thread?id={tid_real}")).await;
         assert!(detail_real["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains("REAL_POST_WORK")));
     }
+
+    #[tokio::test]
+    async fn delete_thread_hide_native_and_session_count_alignment() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("proj-del");
+        std::fs::create_dir_all(&proj).unwrap();
+        let bin = base.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let k = bin.join("kimi");
+            std::fs::write(&k, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+
+        let mk_s = |sid: &str| crate::models::ActivitySession {
+            source: "kimi-code".to_string(),
+            session_id: sid.to_string(),
+            workdir: proj.to_string_lossy().into_owned(),
+            workdir_normalized: crate::models::normalize_path(&proj.to_string_lossy()),
+            title: Some(sid.to_string()),
+            title_source: "native".to_string(),
+            created_at: None,
+            updated_at: "2026-12-25T00:00:00+00:00".to_string(),
+            additions: None,
+            deletions: None,
+            files_changed: None,
+            source_locator: format!("/tmp/{sid}.jsonl"),
+            resume_kind: "cli".to_string(),
+            resume_ref: Some(sid.to_string()),
+            source_missing: false,
+            archived: false,
+            adapter_version: 1,
+            source_fingerprint: "fp".to_string(),
+            last_scanned_at: "2026-12-25T00:00:00+00:00".to_string(),
+            group_id: None,
+        };
+        rt.store.replace_source("kimi-code", &[mk_s("native-del-1"), mk_s("native-keep"), mk_s("native-keep-2")], Some("fp"), "2026-12-25T00:00:00+00:00").unwrap();
+
+        c.post("/api/projects/add", serde_json::json!({ "path": proj.to_string_lossy() })).await;
+        let proj_norm = crate::models::normalize_path(&proj.to_string_lossy());
+
+        let mk_thread_linked = async |native_sid: &str| {
+            let (status, body) = c.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj.to_string_lossy(), "respect_quota": false })).await;
+            assert_eq!(status, 200, "{body}");
+            let tid = body["thread"]["id"].as_str().unwrap().to_string();
+            rt.store.set_thread_acp_session(&tid, Some(native_sid)).unwrap();
+            tid
+        };
+
+        let tid1 = mk_thread_linked("native-del-1").await;
+        let tid2 = mk_thread_linked("native-keep-2").await;
+
+        // 头部 session_count 与去重列表一致：两条可见线程各占一条关联原生会话，剩 1 条未关联
+        let (status, plist) = c.get("/api/projects").await;
+        assert_eq!(status, 200);
+        let p = plist["projects"].as_array().unwrap().iter().find(|p| p["root_path"] == proj_norm).unwrap().clone();
+        assert_eq!(p["session_count"], 1, "头部原生会话数应与 exclude_linked_threads 口径对齐: {p}");
+
+        // hide_native=true：线程删除且对应原生会话被隐藏（可在 hidden 列表找回）
+        let (status, _) = c.post("/api/chat/threads/delete", serde_json::json!({ "thread_id": tid1, "hide_native": true })).await;
+        assert_eq!(status, 200);
+        assert!(rt.store.get_thread(&tid1).unwrap().is_none());
+        let (_, vis) = c.get(&format!("/api/sessions?workdir_tree={}", proj_norm)).await;
+        let vis_ids: Vec<&str> = vis["sessions"].as_array().unwrap().iter().filter_map(|s| s["session_id"].as_str()).collect();
+        assert!(!vis_ids.contains(&"native-del-1"), "删除对话并 hide_native 后，原生会话不得在历史足迹中复活: {vis_ids:?}");
+
+        let (_, hid) = c.get(&format!("/api/sessions?hidden=true&workdir_tree={}", proj_norm)).await;
+        assert!(hid["sessions"].as_array().unwrap().iter().any(|s| s["session_id"] == "native-del-1"), "被同步隐藏的原生会话应可在已隐藏列表中找回");
+
+        // 默认不传 hide_native：保持原接口行为，不隐藏原生会话
+        let (status, _) = c.post("/api/chat/threads/delete", serde_json::json!({ "thread_id": tid2 })).await;
+        assert_eq!(status, 200);
+        let (_, hid2) = c.get(&format!("/api/sessions?hidden=true&workdir_tree={}", proj_norm)).await;
+        assert!(!hid2["sessions"].as_array().unwrap().iter().any(|s| s["session_id"] == "native-keep-2"), "默认 hide_native=false 不应隐藏原生会话");
+    }
 }
 

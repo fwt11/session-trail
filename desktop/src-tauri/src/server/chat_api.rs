@@ -823,8 +823,32 @@ pub async fn chat_threads_delete(
     let Ok(thread_id) = str_field(payload, "thread_id", 128) else {
         return invalid_request();
     };
+    let hide_native = payload.get("hide_native").and_then(Value::as_bool).unwrap_or(false);
+    let thread_info = chat.get_thread(&thread_id).ok();
+    if let Some(task_id) = chat.active_task_id_for(&thread_id) {
+        chat.cancel(&task_id);
+        for _ in 0..40 {
+            if chat.active_task_id_for(&thread_id).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
     match chat.delete_thread(thread_id) {
         Ok(()) => {
+            if hide_native {
+                if let Some(t) = thread_info {
+                    let mut ids: Vec<String> = Vec::new();
+                    for sid in [t.acp_session_id, t.session_ref].into_iter().flatten() {
+                        if !sid.is_empty() && !ids.contains(&sid) {
+                            ids.push(sid);
+                        }
+                    }
+                    for sid in ids {
+                        let _ = state.runtime.store.set_session_hidden(&t.source, &sid, true);
+                    }
+                }
+            }
             let mut response = Json(serde_json::json!({ "status": "ok" })).into_response();
             super::embed::apply_security_headers(response.headers_mut());
             response

@@ -2536,36 +2536,7 @@ async function renderProjectTabBody(host, root, isInbox) {
     return;
   }
   if (projectState.tab === "history") {
-    host.append(element("p", "project-empty-note", t("loading.text")));
-    let result;
-    try {
-      result = await api(`/api/sessions?workdir_tree=${encodeURIComponent(root)}&exclude_linked_threads=true&limit=100`);
-    } catch (error) {
-      result = { sessions: [] };
-    }
-    if (chatState.mode !== "project" || projectState.tab !== "history" || projectState.selectedRoot !== root) return;
-    host.replaceChildren();
-    host.append(element("p", "project-section-hint", t("project.history_merged_hint")));
-    const sessions = result.sessions || [];
-    if (!sessions.length) {
-      host.append(element("p", "project-empty-note", t("project.no_sessions")));
-      return;
-    }
-    for (const session of sessions) {
-      const row = element("button", "project-session-row");
-      row.type = "button";
-      const main = element("span", "project-session-main");
-      const sub = session.workdir && root && session.workdir.startsWith(`${root}/`)
-        ? session.workdir.slice(root.length + 1) : "";
-      main.append(
-        element("span", "project-session-title", sessionTitle(session)),
-        element("span", "project-session-meta",
-          `${session.workdir || ""}${sub ? ` · ${t("project.relative_dir", { path: sub })}` : ""}${session.updated_at ? " · " + formatTime(session.updated_at) : ""}`),
-      );
-      row.append(main, makeSourceBadge(session.source));
-      row.addEventListener("click", () => showDetails(session));
-      host.append(row);
-    }
+    await loadProjectHistoryInto(host, root);
     return;
   }
   if (projectState.tab === "memory") {
@@ -2579,6 +2550,175 @@ async function renderProjectTabBody(host, root, isInbox) {
     const memoryHost = element("div", "memory-panel-host");
     host.append(memoryHost);
     await loadProjectMemoryInto(memoryHost, root);
+  }
+}
+
+async function loadProjectHistoryInto(host, root) {
+  host.replaceChildren();
+  host.append(element("p", "project-empty-note", t("loading.text")));
+  const queryBase = `workdir_tree=${encodeURIComponent(root)}`;
+  const [result, hiddenResult] = await Promise.all([
+    api(`/api/sessions?${queryBase}&exclude_linked_threads=true&limit=100`).catch(() => ({ sessions: [] })),
+    api(`/api/sessions?${queryBase}&hidden=true&limit=500`).catch(() => ({ sessions: [] })),
+  ]);
+  if (!host.isConnected || chatState.mode !== "project" || projectState.tab !== "history" || projectState.selectedRoot !== root) return;
+  host.replaceChildren();
+  host.append(element("p", "project-section-hint", t("project.history_merged_hint")));
+  const sessions = result.sessions || [];
+  if (!sessions.length) {
+    host.append(element("p", "project-empty-note", t("project.no_sessions")));
+  } else {
+    for (const session of sessions) {
+      const row = element("div", "project-session-row");
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      const main = element("div", "project-session-main");
+      const sub = session.workdir && root && session.workdir.startsWith(`${root}/`)
+        ? session.workdir.slice(root.length + 1) : "";
+      main.append(
+        element("span", "project-session-title", sessionTitle(session)),
+        element("span", "project-session-meta",
+          `${session.workdir || ""}${sub ? ` · ${t("project.relative_dir", { path: sub })}` : ""}${session.updated_at ? " · " + formatTime(session.updated_at) : ""}`),
+      );
+      const side = element("div", "project-session-side");
+      side.append(makeSourceBadge(session.source));
+      const delBtn = element("button", "chip-toggle row-delete-btn", t("project.delete_item"));
+      delBtn.type = "button";
+      delBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        deleteProjectHistorySession(session, root).catch(() => {});
+      });
+      side.append(delBtn);
+      row.append(main, side);
+      row.addEventListener("click", (event) => {
+        if (event.target.closest("button")) return;
+        showDetails(session);
+      });
+      row.addEventListener("keydown", (event) => {
+        if (event.target !== row) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          showDetails(session);
+        }
+      });
+      row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const entries = [
+          { label: t("project.view_detail"), run: () => showDetails(session) },
+          { label: t("project.delete_item"), run: () => deleteProjectHistorySession(session, root).catch(() => {}) },
+        ];
+        openThreadMenu(event.clientX, event.clientY, entries);
+      });
+      host.append(row);
+    }
+  }
+
+  const hiddenSessions = hiddenResult.sessions || [];
+  const details = element("details", "project-hidden-details");
+  details.open = Boolean(projectState.hiddenExpanded);
+  details.append(element("summary", "", t("project.hidden_records", { n: hiddenSessions.length })));
+  const list = element("div", "project-hidden-list");
+  if (!hiddenSessions.length) {
+    list.append(element("p", "project-empty-note", t("project.hidden_empty")));
+  } else {
+    for (const s of hiddenSessions) {
+      const r = element("div", "worktree-row");
+      const m = element("div", "worktree-main");
+      m.append(element("span", "", sessionTitle(s)), element("span", "worktree-path", `${sourceLabel(s.source)} · ${formatTime(s.updated_at)}`));
+      const restoreBtn = element("button", "chip-toggle row-more-btn", t("project.restore_item"));
+      restoreBtn.type = "button";
+      restoreBtn.addEventListener("click", async () => {
+        restoreBtn.disabled = true;
+        try {
+          await api("/api/sessions/hide", {
+            method: "POST",
+            body: JSON.stringify({ source: s.source, session_id: s.session_id, hidden: false }),
+          });
+          showToast(t("project.restored_ok"));
+          await loadProjects();
+          await renderProjectWorkspace();
+        } catch (error) {
+          restoreBtn.disabled = false;
+          showToast(error.payload?.message || t("toast.session_restore_failed"));
+        }
+      });
+      r.append(m, restoreBtn);
+      list.append(r);
+    }
+  }
+  details.append(list);
+  details.addEventListener("toggle", () => {
+    projectState.hiddenExpanded = details.open;
+  });
+  host.append(details);
+}
+
+async function deleteProjectHistorySession(session, root) {
+  if (!(await confirmDialog(t("project.history_delete_confirm", { title: sessionTitle(session) })))) return;
+  try {
+    await api("/api/sessions/hide", {
+      method: "POST",
+      body: JSON.stringify({ source: session.source, session_id: session.session_id, hidden: true }),
+    });
+    showToast(t("project.history_deleted_ok"));
+    await loadProjects();
+    if (chatState.mode === "project" && projectState.tab === "history" && projectState.selectedRoot === root) {
+      await renderProjectWorkspace();
+    }
+  } catch (error) {
+    showToast(error.payload?.message || t("toast.session_hide_failed"));
+  }
+}
+
+function projectThreadMenuEntries(thread, titleEl, row, root) {
+  const entries = [];
+  if (state.workbench.thread_actions) {
+    entries.push({ label: t("chat.thread_rename"), run: () => { renameThreadInline(row, thread, titleEl); } });
+  }
+  entries.push({
+    label: t("chat.thread_archive"),
+    run: async () => {
+      await archiveThread(thread);
+      if (chatState.mode === "project" && projectState.selectedRoot === root) {
+        if (chatState.activeThreadId === thread.id) await openProject(root);
+        else await renderProjectWorkspace();
+      }
+    },
+  });
+  entries.push({ label: t("export.thread_item"), run: () => exportThread(thread) });
+  entries.push({ label: t("project.delete_item"), run: () => deleteProjectThread(thread, root).catch(() => {}) });
+  return entries;
+}
+
+async function deleteProjectThread(thread, root) {
+  if (!(await confirmDialog(t("project.thread_delete_confirm", { title: thread.title || t("chat.title") })))) return;
+  try {
+    await api("/api/chat/threads/delete", {
+      method: "POST",
+      body: JSON.stringify({ thread_id: thread.id, hide_native: true }),
+    });
+    const stream = chatState.streams[thread.id];
+    if (stream) {
+      if (stream.cancelTimer) clearTimeout(stream.cancelTimer);
+      if (stream.abort) stream.abort.abort();
+      delete chatState.streams[thread.id];
+    }
+    stopApprovalPolling(thread.id);
+    if (chatState.steers) delete chatState.steers[thread.id];
+    const wasActive = chatState.activeThreadId === thread.id;
+    if (wasActive) {
+      chatState.activeThreadId = null;
+      renderSteerQueue();
+      syncComposerState();
+    }
+    showToast(t("toast.thread_deleted"));
+    await Promise.all([loadChatThreads(), loadProjects(), loadArchivedThreads()]);
+    const targetRoot = root || projectState.selectedRoot || "none";
+    if (wasActive) await openProject(targetRoot);
+    else if (chatState.mode === "project" && projectState.selectedRoot === targetRoot) await renderProjectWorkspace();
+  } catch (error) {
+    showToast(error.payload?.message || t("toast.thread_delete_failed"));
   }
 }
 
@@ -2610,15 +2750,39 @@ function renderProjectThreadsInto(wrap, root) {
     if (thread.background?.active || chatState.streams[thread.id]) {
       side.append(element("span", "project-badge-bg", t("chat.background_badge")));
     }
+    const moreBtn = element("button", "chip-toggle row-more-btn", "⋯");
+    moreBtn.type = "button";
+    moreBtn.title = t("session.actions") || t("project.rename");
+    moreBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openThreadMenu(event.clientX, event.clientY, projectThreadMenuEntries(thread, titleEl, row, root));
+    });
+    const delBtn = element("button", "chip-toggle row-delete-btn", t("project.delete_item"));
+    delBtn.type = "button";
+    delBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteProjectThread(thread, root).catch(() => {});
+    });
+    side.append(moreBtn, delBtn);
     row.append(main, side);
-    row.addEventListener("click", () => selectThread(thread.id).catch(() => {}));
+    row.addEventListener("click", (event) => {
+      if (event.target.closest("button")) return;
+      selectThread(thread.id).catch(() => {});
+    });
     row.addEventListener("keydown", (event) => {
+      if (event.target !== row) return;
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         selectThread(thread.id).catch(() => {});
       }
     });
-    attachThreadContextMenu(row, thread, titleEl);
+    if (state.workbench.thread_actions) {
+      row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openThreadMenu(event.clientX, event.clientY, projectThreadMenuEntries(thread, titleEl, row, root));
+      });
+    }
     list.append(row);
   }
   wrap.append(list);

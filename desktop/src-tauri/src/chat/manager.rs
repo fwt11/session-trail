@@ -1520,6 +1520,8 @@ impl ChatManager {
         }
         self.needs_history_recovery.lock().unwrap().remove(thread_id);
         self.starting_threads.lock().unwrap().remove(thread_id);
+        self.drop_post_turn_activity(thread_id);
+        self.steers.lock().unwrap().remove(thread_id);
         let deleted = self
             .store
             .delete_thread(thread_id)

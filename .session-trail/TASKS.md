@@ -89,4 +89,10 @@
   ③Steering：`POST /api/chat/steer` + `GET /api/chat/steers`（附 `active_task_id`）；codebuddy 走原生扩展 `session/steer`（`contentBlocks`+`clientUserMessageId`，`steered:true` 后等 `user_message_chunk` 的 `_meta["codebuddy.ai/messageId"]` 或文本匹配才撤卡，附 15s 空闲未消费回退）；claude-code/opencode/minimax-code/codex 并发发 `session/prompt`（独立 `client.request` 不触发主回合看门狗 cancel，RPC 完成撤卡，拒绝/报错回退本地排队）；kimi-code 等不支持并发的走本地 `queue_turn` 排队，由 `SteerDrainGuard` 在回合结束 200ms 后自动排空合并发新回合（`start_turn_with_options(record_user=false)` 防止用户消息二次落库）；前端运行中发送键变「插话」与「停止」并排，输入框上方 `#steer-queue` 显示排队卡，轮询到后端自动新回合自动接流、极快回合结束后自动刷新历史。
   验证：98/98 cargo test 全绿（open-path 白名单、worktree 安全校验/命名/已有分支、codebuddy 消费撤卡、claude 并发+kimi 排队去重）；隔离无头真实 Chromium 全流程 E2E 通过（中英双语零裸键、零 pageerror）。
 - [x] 修复重启打开线程/回合结束后误弹「agent 在本回合结束后仍在继续工作」空白横幅（随 **0.2.20** 发版，2026-12-25）：只统计正文/思考/工具类更新，忽略 `usage_update`/`available_commands_update` 等纯元数据；查询与落库过滤空块；启动自动清理历史纯空 assistant 行；新增 2 测试（store 清理单测 + HTTP e2e 负面对照元数据不触发横幅且库里只有 2 行/正面对照真实回合外正文仍捕获并落库）。100/100 cargo test 全绿。
+- [x] 对话与历史足迹的显式删除入口与找回闭环（随 **0.2.21** 发版，2026-12-25 用户需求「有些可能是临时的，后面不想要了」）：
+  - 项目「对话」每行右侧直接提供可见的 `⋯` 与 `删除` 按钮（右键菜单同源：重命名/归档/导出/删除），删除时停止本地流/轮询/插话卡，后端先 `chat.cancel` 并最多等 2s 让运行中回合收束再 `delete_thread`（避免删后 checkpoint 写回孤儿消息），同时清内存 `post_turn`/`steers`；
+  - **防删后复活**：`POST /api/chat/threads/delete` 增可选 `hide_native`（默认 `false` 保持旧语义），项目 UI 传 `true`——删应用内线程的同时把关联 `acp_session_id`/`session_ref` 原生会话在 `session_overlays` 置隐藏，否则线程删了 `exclude_linked_threads` 失效会导致它立刻出现在「历史足迹」里。历史隐藏可在「历史足迹」底部 `已隐藏记录（N）` 展开一键恢复；
+  - 「历史足迹」每行右侧加可见「删除」按钮（复用 `/api/sessions/hide` 软隐藏语义：不删 Agent 原始文件、可在已隐藏记录恢复）+ 右键菜单（查看详情/删除）+ 底部隐藏记录恢复列表；删除后重刷工作台同步更新头部计数；
+  - 顺带对齐头部 `session_count` 口径：`list_workdir_session_stats` SQL 加入与 `exclude_linked_threads` 相同的 `NOT EXISTS` 子句（排除可见线程关联的原生会话，不再出现「头部 79 条、列表去重后几十条」的口径不一致）；
+  - 测试：101/101 cargo test 全绿（新增 `delete_thread_hide_native_and_session_count_alignment`）；隔离无头真实 Chromium E2E 通过（取消确认不误删、删除刷新列表与 Tab 计数、不复活/隐藏区恢复回主列表、历史直接删除、隐藏计数更新、`⋯` 菜单、英文标签零 pageerror）。
 - [ ] 后续候选：原生会话从项目列表「合并成一条」（点击原生卡片同时可跳转对应应用内线程）；项目内子目录 workdir 新建对话入口；修复既有 CSP 首帧内联脚本拦截与 favicon 404。

@@ -8,6 +8,7 @@
 
 ## 当前状态
 
+- 2026-12-25：**0.2.20（后台横幅元数据误报修复）与 0.2.21（对话/历史足迹删除入口与找回）**——0.2.20 CI 绿、本机已装 0.2.20 并在真实库副本验证 20 条纯空助手行清零（远端 Windows NSIS 仍在构建）；随后按用户「临时对话和足迹应能删除」需求完成 0.2.21：项目对话行可见 `删除`/`⋯` 按钮（删除时默认同步软隐藏关联原生会话防止在「历史足迹」复活）、历史足迹行可见「删除」（软隐藏可恢复）、底部「已隐藏记录」一键恢复区、头部 `session_count` 与去重口径对齐、运行中删除先等回合收束防写回。101/101 测试绿 + 真实 Chromium E2E 全过，随 0.2.21 发版。
 - 2026-12-25：**desktop-v0.2.19 发布成功并装机**（tag → 099b2c0）：远端 CI 与 Release 均 success，双资产挂齐（deb + Windows NSIS），本机 dpkg 已装 0.2.19 并通过冒烟（内嵌 worktree/插话前端）。另发现的「重启后误弹后台运行横幅」问题已在 **0.2.20** 修复：探针实证 `kimi acp` 在 `end_turn` 后 +1ms 发 `usage_update`、在 `session/load` 返回后 +8ms 发 `available_commands_update`，旧代码把这类无正文无工具的元数据通知当回合外活动（还落成空 assistant 行）。修复：`is_meaningful_post_turn_update` 只放行正文/思考/工具调用，`post_turn_summaries`/`post_turn_status`/落库均过滤空块，`Store::open` 自动清理历史纯空 assistant 行。
 - 2026-12-25：**Worktree + 文件管理器打开 + Steering 插话落地并随 0.2.19 发版**——用户发现 0.2.18 只有 P1 尾项、没有此前规划的这三个功能（上次关机指令只提交了 P1 尾项）；本轮三功能一次补齐：项目右键「用文件管理器打开」与头部「打开目录」（open-path `project_dir` 白名单）、项目 Worktree 创建弹窗与列表（独立项目、`主仓名 / 分支` 名、同级目录默认路径、分支参数安全校验）、运行中「插话」（codebuddy 原生 `session/steer` 按 `user_message_chunk` 消费回执撤卡、claude 等并发 prompt、不支持并发的 kimi 本地排队回合后自动续发）。98/98 测试绿 + 隔离无头真实 Chromium 全流程 E2E 通过。详细行为矩阵与测试桩教训见 DECISIONS.md。
 

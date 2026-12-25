@@ -1843,3 +1843,10 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .wt-mode-row { display: flex; gap: 16px; margin: 8px 0 4px; font-size: 13px; }
 .wt-mode-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .dialog-error { color: var(--danger, #b3261e); font-size: 12.5px; margin: 8px 0 0; white-space: pre-wrap; }
+
+.project-session-side { display: flex; align-items: center; gap: 8px; flex: none; }
+.row-more-btn, .row-delete-btn { padding: 3px 8px; font-size: 12px; min-height: 0; }
+.row-delete-btn { color: var(--danger-bg); }
+.project-hidden-details { margin-top: 14px; }
+.project-hidden-details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; padding: 6px 0; }
+.project-hidden-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
