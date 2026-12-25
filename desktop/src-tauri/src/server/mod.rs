@@ -1396,6 +1396,90 @@ for l in sys.stdin:
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_inside_dot_worktree_auto_excludes_and_keeps_repo_clean() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_out = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git_out(&repo, &["init", "-b", "main"]);
+        git_out(&repo, &["config", "user.email", "t@example.com"]);
+        git_out(&repo, &["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_out(&repo, &["add", "."]);
+        git_out(&repo, &["commit", "-m", "init"]);
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt).await;
+        let repo_norm = crate::models::normalize_path(&repo.to_string_lossy());
+        let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": repo.to_string_lossy() })).await;
+        assert_eq!(status, 200);
+
+        let (status, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "new", "branch": "feat/bad-nested",
+            "path": repo.join("nested-wt").to_string_lossy()
+        })).await;
+        assert_eq!(status, 400, "非 .worktree 的仓库内目录仍应拒绝");
+
+        let (status, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "new", "branch": "feat/bad-container",
+            "path": repo.join(".worktree").to_string_lossy()
+        })).await;
+        assert_eq!(status, 400, ".worktree 容器目录本身不能直接作为 worktree 目标");
+
+        assert!(!repo.join(".worktree").exists(), "目标 .worktree 父目录事先不存在，应由后端自动创建");
+        let target_a = repo.join(".worktree/feat-alpha");
+        let (status, body) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "new", "branch": "feat/dot-alpha",
+            "path": target_a.to_string_lossy()
+        })).await;
+        assert_eq!(status, 200, "默认 .worktree/<slug> 路径应允许创建: {body}");
+        let target_a_norm = crate::models::normalize_path(&target_a.to_string_lossy());
+        assert_eq!(body["project"]["root_path"], target_a_norm.as_str());
+        assert_eq!(body["project"]["name"], "repo / feat/dot-alpha");
+        assert!(target_a.join(".git").is_file());
+        assert!(git_out(&repo, &["status", "--porcelain"]).trim().is_empty(), "主仓 git status 必须干净");
+
+        let target_b = repo.join(".worktree/feat-beta");
+        let (status, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode": "new", "branch": "feat/dot-beta",
+            "path": target_b.to_string_lossy()
+        })).await;
+        assert_eq!(status, 200);
+
+        let exclude_text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            exclude_text.lines().filter(|l| l.trim() == "/.worktree/").count(),
+            1,
+            "info/exclude 中 /.worktree/ 规则应幂等只写一次: {exclude_text}"
+        );
+        assert!(git_out(&repo, &["status", "--porcelain"]).trim().is_empty());
+
+        let target_c = target_a.join(".worktree/feat-gamma");
+        let (status, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": target_a_norm, "mode": "new", "branch": "feat/dot-gamma",
+            "path": target_c.to_string_lossy()
+        })).await;
+        assert_eq!(status, 200, "从 linked worktree 再建 .worktree 也应成功（.git 是文件的情况）: {body}");
+        let ta_status = git_out(&target_a, &["status", "--porcelain"]);
+        assert!(!ta_status.contains(".worktree"), "linked worktree 的 git status 不得出现嵌套 .worktree 目录: {ta_status:?}");
+        assert!(git_out(&repo, &["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[cfg(unix)]
     fn urlencoding_lite(s: &str) -> String {
         let mut out = String::new();
         for b in s.as_bytes() {

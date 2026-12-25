@@ -175,3 +175,6 @@
   `client_kind='acp', visibility_mask=8`，官方 `kimi session list` 有意隐藏它们，但 ACP `session/list` 可见）。
   扫描失败（Err 或 kind=error）不调 `mark_unchanged`、不刷 `adapter_state.last_scanned_at`，保留上次成功
   扫描的指纹与时间戳，返回状态 `last_scanned_at=None`（内存 `kind=error` 仍通过 `/api/status` 透出）。
+
+- 2026-12-25 Worktree 默认位置改为项目内 `.worktree/`：替代原先的同级目录 `<仓库>-<分支>`（用户指出平铺在外部久后会和真项目混淆、难判断是否该删）。
+  默认路径 `<root>/.worktree/<branch-slug>`（前端 `suggestPath`），后端 `add_worktree` 仅放行 `<root>/.worktree/` 下的子路径（`.worktree` 容器本身及 `src/` 等其他仓库内子目录仍 400），自动 `create_dir_all` 父目录；`git worktree add` 成功后幂等往 `git rev-parse --git-path info/exclude` 追加 `/.worktree/`（不能硬拼 `<root>/.git/info/exclude`，linked worktree 的 `.git` 是文件；实测写入后 `rg` 与主仓/linked worktree `git status` 均忽略该目录，不改动被跟踪的 `.gitignore`）。外部同级路径手改仍支持且行为不变；项目归集靠 `manual_roots` 最长前缀匹配归到 worktree 自身（名 `主仓名 / 分支`）。

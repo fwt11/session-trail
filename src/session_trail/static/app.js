@@ -2266,13 +2266,9 @@ async function openNewWorktreeDialog(root) {
   const suggestPath = () => {
     const sep = root.includes("\\") ? "\\" : "/";
     const trimmedRoot = root.replace(/[\\/]$/, "");
-    const idx = trimmedRoot.lastIndexOf(sep);
-    const parent = idx >= 0 ? trimmedRoot.slice(0, idx) : trimmedRoot;
-    const mainPath = (data.worktrees && data.worktrees[0] && data.worktrees[0].path) || root;
-    const repoBase = mainPath.split(/[\\/]/).filter(Boolean).pop() || "wt";
     const rawBranch = currentBranch() || "branch";
     const slug = rawBranch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "branch";
-    pathInput.value = `${parent}${sep}${repoBase}-${slug}`;
+    pathInput.value = `${trimmedRoot}${sep}.worktree${sep}${slug}`;
   };
   const syncMode = () => {
     branchField.hidden = !radioNew.checked;

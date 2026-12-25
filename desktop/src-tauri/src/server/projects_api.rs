@@ -806,6 +806,47 @@ fn valid_worktree_branch_arg(value: &str) -> bool {
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+fn ensure_worktree_dir_excluded(root: &str) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    let Ok(out) = out else {
+        crate::logging::warn(&format!("worktree exclude: rev-parse failed root={root}"));
+        return;
+    };
+    if !out.status.success() {
+        crate::logging::warn(&format!("worktree exclude: rev-parse non-zero root={root}"));
+        return;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw_path = PathBuf::from(raw.trim());
+    let exclude_path = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        Path::new(root).join(raw_path)
+    };
+    let mut content = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if content.lines().any(|line| line.trim() == "/.worktree/") {
+        return;
+    }
+    if let Some(parent) = exclude_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            crate::logging::warn(&format!("worktree exclude: create parent failed root={root} error={e}"));
+            return;
+        }
+    }
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str("/.worktree/\n");
+    if let Err(e) = std::fs::write(&exclude_path, content) {
+        crate::logging::warn(&format!("worktree exclude: write failed root={root} error={e}"));
+    }
+}
+
 pub async fn add_worktree(
     State(state): State<SharedState>,
     Json(body): Json<Value>,
@@ -868,11 +909,15 @@ pub async fn add_worktree(
     if projects::is_non_project_root(&target_norm, &projects::home_normalized()) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_worktree_path", "invalid worktree path");
     }
-    if target_norm == root || target_norm.starts_with(&format!("{root}/")) {
+    let dot_wt_prefix = format!("{root}/.worktree/");
+    let in_dot_worktree = target_norm.starts_with(&dot_wt_prefix)
+        && target_norm.len() > dot_wt_prefix.len()
+        && !target_norm[dot_wt_prefix.len()..].ends_with('/');
+    if (target_norm == root || target_norm.starts_with(&format!("{root}/"))) && !in_dot_worktree {
         return error_response(
             StatusCode::BAD_REQUEST,
             "worktree_inside_repo",
-            "worktree must be outside the main repository directory",
+            "worktree must be outside the repository or directly under .worktree/",
         );
     }
     let target_path = PathBuf::from(&target_norm);
@@ -883,16 +928,29 @@ pub async fn add_worktree(
             "target directory already exists",
         );
     }
-    let parent_ok = target_path
-        .parent()
-        .map(|p| p.is_dir())
-        .unwrap_or(false);
-    if !parent_ok {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "worktree_parent_missing",
-            "parent directory does not exist",
-        );
+    if in_dot_worktree {
+        let Some(parent) = target_path.parent() else {
+            return invalid();
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worktree_parent_create_failed",
+                "failed to create .worktree parent directory",
+            );
+        }
+    } else {
+        let parent_ok = target_path
+            .parent()
+            .map(|p| p.is_dir())
+            .unwrap_or(false);
+        if !parent_ok {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "worktree_parent_missing",
+                "parent directory does not exist",
+            );
+        }
     }
 
     let verify_base = std::process::Command::new("git")
@@ -943,6 +1001,10 @@ pub async fn add_worktree(
             .unwrap_or("git worktree add failed");
         let msg: String = msg.chars().take(300).collect();
         return error_response(StatusCode::CONFLICT, "worktree_add_failed", &msg);
+    }
+
+    if in_dot_worktree {
+        ensure_worktree_dir_excluded(&root);
     }
 
     let existing_target_meta = state.runtime.store.get_project_meta(&target_norm).ok().flatten();
