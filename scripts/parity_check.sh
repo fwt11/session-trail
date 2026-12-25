@@ -18,15 +18,23 @@ PY_DATA=$(mktemp -d /tmp/st-parity-pydata-XXXX)
 RS_DATA=$(mktemp -d /tmp/st-parity-rsdata-XXXX)
 trap 'rm -rf "$FIXTURE" "$PY_DATA" "$RS_DATA"' EXIT
 
-# ---- 合成 fixture：kimi-code（会话元数据 + 正文）与 claude-code ----
+# ---- 合成 fixture：kimi-code（会话元数据 + 正文 + ACP/墓碑/陈旧行）与 claude-code ----
 mkdir -p "$FIXTURE/.kimi-code/sessions/wm_1/agents/main"
+mkdir -p "$FIXTURE/.kimi-code/sessions/wm_acp/agents/main"
 mkdir -p "$FIXTURE/.claude/projects/-tmp-parity"
 
 cat > "$FIXTURE/.kimi-code/session_index.jsonl" <<'EOF'
 {"sessionId":"wm_1","sessionDir":"sessions/wm_1","workDir":"/home/u/parity"}
+{"sessionId":"wm_acp","sessionDir":"sessions/wm_acp","workDir":"/home/u/parity"}
+{"sessionId":"wm_gone","sessionDir":"sessions/wm_gone","workDir":"/home/u/parity"}
+{"sessionId":"wm_gone","deleted":true}
+{"sessionId":"wm_stale","sessionDir":"sessions/wm_stale_missing","workDir":"/home/u/parity"}
 EOF
 cat > "$FIXTURE/.kimi-code/sessions/wm_1/state.json" <<'EOF'
 {"id":"wm_1","cwd":"/home/u/parity","title":"对聚会话","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T01:00:00Z","archived":false}
+EOF
+cat > "$FIXTURE/.kimi-code/sessions/wm_acp/state.json" <<'EOF'
+{"id":"wm_acp","cwd":"/home/u/parity","title":"ACP会话","createdAt":"2026-01-03T00:00:00Z","updatedAt":"2026-01-03T01:00:00Z","archived":false,"clientKind":"acp","visibility":["acp"]}
 EOF
 cat > "$FIXTURE/.kimi-code/sessions/wm_1/agents/main/wire.jsonl" <<'EOF'
 {"type":"context.append_message","time":1767225600,"message":{"role":"user","origin":{"kind":"user"},"content":[{"type":"text","text":"对照第一问"}]}}

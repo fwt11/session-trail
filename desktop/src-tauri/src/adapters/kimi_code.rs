@@ -116,10 +116,39 @@ impl Adapter for KimiCodeAdapter {
         }
         let index = read_jsonl_records(&self.index_path())
             .map_err(|error| format!("read index: {error}"))?;
-        let entries: Vec<&Value> = index
-            .records
-            .iter()
-            .filter(|item| item.get("sessionId").is_some())
+        // 追加日志同一 sessionId 以最后一行为准；墓碑（deleted:true）和 sessionDir 缺失行不产出会话
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut deduped: Vec<&Value> = Vec::new();
+        for item in index.records.iter().rev() {
+            let Some(session_id) = item.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            if seen_ids.insert(session_id) {
+                deduped.push(item);
+            }
+        }
+        deduped.reverse();
+
+        let mut skipped_stale = 0usize;
+        let entries: Vec<&Value> = deduped
+            .into_iter()
+            .filter(|item| {
+                if item.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+                    return false;
+                }
+                let has_dir = item
+                    .get("sessionDir")
+                    .and_then(Value::as_str)
+                    .is_some_and(|dir| !dir.is_empty());
+                if !has_dir {
+                    return false;
+                }
+                if !self.state_path(item).is_file() {
+                    skipped_stale += 1;
+                    return false;
+                }
+                true
+            })
             .collect();
         let state_paths: Vec<PathBuf> = entries.iter().map(|item| self.state_path(item)).collect();
         let mut fingerprint_inputs = vec![self.index_path()];
@@ -141,7 +170,7 @@ impl Adapter for KimiCodeAdapter {
             ));
         }
         let mut sessions: Vec<ActivitySession> = Vec::new();
-        let mut error_count = index.error_count;
+        let mut error_count = index.error_count + skipped_stale;
         for entry in entries {
             let state_path = self.state_path(entry);
             let parsed = std::fs::read_to_string(&state_path)
@@ -190,6 +219,10 @@ impl Adapter for KimiCodeAdapter {
                     serde_json::json!(mtime)
                 });
             let created = state_field("createdAt").filter(|value| !value.is_null());
+            let Some(updated_iso) = to_utc_iso(&updated) else {
+                error_count += 1;
+                continue;
+            };
             sessions.push(ActivitySession {
                     group_id: None,
                 source: self.source().to_string(),
@@ -198,8 +231,7 @@ impl Adapter for KimiCodeAdapter {
                 title: title.clone(),
                 title_source: if title.is_some() { "native" } else { "fallback" }.to_string(),
                 created_at: created.as_ref().and_then(to_utc_iso),
-                updated_at: to_utc_iso(&updated)
-                    .ok_or_else(|| "bad updatedAt".to_string())?,
+                updated_at: updated_iso,
                 source_locator: state_path.to_string_lossy().into_owned(),
                 resume_kind: "cli".to_string(),
                 resume_ref: Some(
@@ -505,5 +537,65 @@ mod tests {
         assert_eq!(content.messages[0].text, "继续");
         assert_eq!(content.messages[1].text, "第一段\n第二段");
         assert_eq!(content.messages[1].timestamp.as_deref(), Some("2026-01-01T00:00:01+00:00"));
+    }
+
+    #[test]
+    fn skips_tombstones_stale_paths_and_bad_updated_at() {
+        let home = tempfile::tempdir().unwrap();
+        let adapter = KimiCodeAdapter::new(home.path());
+        for (dir, id, updated, extra) in [
+            ("sessions/wm_live", "wm_live", "2026-01-01T01:00:00Z", serde_json::json!({})),
+            (
+                "sessions/wm_acp",
+                "wm_acp",
+                "2026-01-02T01:00:00Z",
+                serde_json::json!({"clientKind": "acp", "visibility": ["acp"]}),
+            ),
+            ("sessions/wm_badts", "wm_badts", "not-a-date", serde_json::json!({})),
+            ("sessions/wm_tomb_dir_exists", "wm_tomb_dir_exists", "2026-01-03T01:00:00Z", serde_json::json!({})),
+        ] {
+            let mut state = serde_json::json!({
+                "id": id,
+                "cwd": "/home/u/proj",
+                "title": format!("title-{id}"),
+                "updatedAt": updated,
+                "archived": false
+            });
+            if let (Some(dst), Some(src)) = (state.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            write_lines(&home.path().join(".kimi-code").join(dir).join("state.json"), &[state.to_string()]);
+        }
+        write_lines(
+            &adapter.index_path(),
+            &[
+                serde_json::json!({"sessionId":"wm_live","sessionDir":"sessions/wm_live","workDir":"/home/u/proj"}).to_string(),
+                serde_json::json!({"sessionId":"wm_acp","sessionDir":"sessions/wm_acp","workDir":"/home/u/proj"}).to_string(),
+                serde_json::json!({"sessionId":"wm_badts","sessionDir":"sessions/wm_badts","workDir":"/home/u/proj"}).to_string(),
+                // 重复行：同一 sessionId 在追加日志里出现多次时只应保留最新一行
+                serde_json::json!({"sessionId":"wm_live","sessionDir":"sessions/wm_live","workDir":"/home/u/proj"}).to_string(),
+                // 墓碑行（带 sessionDir 且目录尚在）：必须按 deleted 排除
+                serde_json::json!({"sessionId":"wm_tomb_dir_exists","sessionDir":"sessions/wm_tomb_dir_exists","workDir":"/home/u/proj","deleted":true}).to_string(),
+                // 已删会话的旧行 + 墓碑行：目录已不存在
+                serde_json::json!({"sessionId":"wm_gone","sessionDir":"sessions/wm_gone","workDir":"/home/u/proj"}).to_string(),
+                serde_json::json!({"sessionId":"wm_gone","deleted":true}).to_string(),
+                // 无 sessionDir 的裸墓碑
+                serde_json::json!({"sessionId":"wm_bare_tomb","deleted":true}).to_string(),
+                // 无墓碑但 state.json 已不存在的陈旧行
+                serde_json::json!({"sessionId":"wm_stale","sessionDir":"sessions/wm_stale_missing","workDir":"/home/u/proj"}).to_string(),
+            ],
+        );
+
+        let result = adapter.scan(None, "now").expect("tombstones/stale entries must not abort scan");
+        let mut ids: Vec<&str> = result.sessions.iter().map(|s| s.session_id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["wm_acp", "wm_live"]);
+        assert_eq!(result.status.error_count, 2, "bad updatedAt (1) + stale missing state.json (1); tombstones are clean skips");
+
+        let fingerprint = result.fingerprint.unwrap();
+        let second = adapter.scan(Some(&fingerprint), "now2").expect("unchanged rescan must succeed");
+        assert!(!second.changed);
     }
 }

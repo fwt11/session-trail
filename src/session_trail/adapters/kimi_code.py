@@ -14,7 +14,7 @@ from ..models import (
     ScanResult,
 )
 from .base import BaseAdapter
-from .jsonl_utils import fingerprint_paths, read_jsonl_metadata, read_jsonl_records, to_utc_iso
+from .jsonl_utils import fingerprint_paths, read_jsonl_records, to_utc_iso
 
 
 def _content_text(content: object) -> str:
@@ -55,10 +55,29 @@ class KimiCodeAdapter(BaseAdapter):
         discovery = self.discover()
         if discovery.kind == "unavailable":
             return ScanResult(discovery, None, [], True)
-        index = read_jsonl_metadata(
-            self.index_path, {"sessionId", "sessionDir", "workDir"}
-        )
-        entries = [item for item in index.records if item.get("sessionId")]
+        index = read_jsonl_records(self.index_path)
+        # 追加日志同一 sessionId 以最后一行为准；墓碑（deleted:true）和 sessionDir 缺失行不产出会话
+        seen_ids: set[str] = set()
+        deduped: list[dict] = []
+        for item in reversed(index.records):
+            session_id = item.get("sessionId")
+            if isinstance(session_id, str) and session_id and session_id not in seen_ids:
+                seen_ids.add(session_id)
+                deduped.append(item)
+        deduped.reverse()
+
+        entries: list[dict] = []
+        skipped_stale = 0
+        for item in deduped:
+            if item.get("deleted") is True:
+                continue
+            session_dir = item.get("sessionDir")
+            if not isinstance(session_dir, str) or not session_dir:
+                continue
+            if not self._state_path(item).is_file():
+                skipped_stale += 1
+                continue
+            entries.append(item)
         state_paths = [self._state_path(item) for item in entries]
         fingerprint = fingerprint_paths([self.index_path, *state_paths], self.adapter_version)
         if fingerprint == previous_fingerprint:
@@ -74,7 +93,7 @@ class KimiCodeAdapter(BaseAdapter):
                 False,
             )
         sessions: list[ActivitySession] = []
-        error_count = index.error_count
+        error_count = index.error_count + skipped_stale
         for entry in entries:
             state_path = self._state_path(entry)
             try:

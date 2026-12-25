@@ -64,15 +64,22 @@ class ScanService:
                         else:
                             self.store.mark_unchanged(adapter.source, None, scanned_at)
                     else:
-                        self.store.mark_unchanged(adapter.source, previous, scanned_at)
+                        status = AdapterStatus(
+                            source=adapter.source,
+                            kind=status.kind,
+                            message=status.message,
+                            record_count=status.record_count,
+                            error_count=status.error_count,
+                            last_scanned_at=None,
+                        )
                 except Exception as error:
+                    # 扫描失败不刷新 adapter_state.last_scanned_at，保留上次成功扫描的库状态
                     status = AdapterStatus(
                         source=adapter.source,
                         kind="error",
                         message=f"scan failed: {type(error).__name__}",
-                        last_scanned_at=scanned_at,
+                        last_scanned_at=None,
                     )
-                    self.store.mark_unchanged(adapter.source, previous, scanned_at)
                 adapter._status = status
                 self._statuses[adapter.source] = status
                 statuses.append(status)

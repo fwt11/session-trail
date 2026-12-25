@@ -167,3 +167,11 @@
   - 应用内对话删除是物理删除（`chat_threads`/`chat_messages`），但**不删 Agent 原始日志文件**；若不同步隐藏关联的原生会话，删掉可见线程后 `exclude_linked_threads`（只排可见线程）失效会让它在「历史足迹」里立刻重现。因此项目 UI 删除对话默认带 `hide_native=true` 同步软隐藏原生会话（API 参数默认 `false` 保持兼容），原始文件不动、可在项目内「已隐藏记录」恢复。
   - 历史足迹的「删除」沿用 0.2.0 定的软隐藏（`session_overlays.hidden=1`）而非物理删文件：重扫不会复活（扫描器需遵守覆盖层墓碑，decision 2026-12-05），用户删错可在同 Tab 底部「已隐藏记录」直接恢复，闭环无需离开项目工作台。
   - 删除运行中的线程先取消并短暂等回合 `finish` 再删库行，防止在飞回合的收束 checkpoint 在删库后写回孤儿消息行。
+
+- 2026-12-25 Kimi 会话扫描兼容追加日志墓碑与缺失文件：Kimi Code 的 `session_index.jsonl` 是追加日志，
+  删除会话写 `{"sessionId":...,"deleted":true}` 墓碑行且保留旧行（旧行 sessionDir 已删）。适配器统一按
+  sessionId 取最后一行去重、跳过 deleted 与空 sessionDir、指纹与循环前过滤 `state.json` 不存在项
+  （计入 `error_count`），不按 `clientKind`/`visibility` 过滤 ACP 会话（ACP 会话在 Kimi v5 索引中为
+  `client_kind='acp', visibility_mask=8`，官方 `kimi session list` 有意隐藏它们，但 ACP `session/list` 可见）。
+  扫描失败（Err 或 kind=error）不调 `mark_unchanged`、不刷 `adapter_state.last_scanned_at`，保留上次成功
+  扫描的指纹与时间戳，返回状态 `last_scanned_at=None`（内存 `kind=error` 仍通过 `/api/status` 透出）。

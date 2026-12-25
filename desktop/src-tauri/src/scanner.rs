@@ -3,7 +3,7 @@
 //! scan_all 语义逐条对齐 scanner.py:24-79：
 //! - ok/experimental 且 changed → replace_source；未变 → mark_unchanged
 //! - unavailable → 有历史指纹则整 source 清空（墓碑），否则 mark_unchanged
-//! - 其他 kind / 适配器异常 → mark_unchanged（异常状态记 kind=error）
+//! - 其他 kind / 适配器异常 → 不写 adapter_state（保留上次成功扫描的指纹与 last_scanned_at），状态记 kind=error
 //! - record_count 在 changed 时取 sessions.len()，否则取适配器自报值
 
 use std::sync::Mutex;
@@ -103,24 +103,22 @@ impl ScanService {
                                 .mark_unchanged(adapter.source(), None, scanned_at)?;
                         }
                     } else {
-                        self.store.mark_unchanged(
-                            adapter.source(),
-                            previous.as_deref(),
-                            scanned_at,
-                        )?;
+                        status.last_scanned_at = None;
                     }
                     status
                 }
                 Err(error) => {
-                    self.store
-                        .mark_unchanged(adapter.source(), previous.as_deref(), scanned_at)?;
+                    crate::logging::warn(&format!(
+                        "adapter scan failed source={} error={error}",
+                        adapter.source()
+                    ));
                     AdapterStatus {
                         source: adapter.source().to_string(),
                         kind: "error".to_string(),
                         message: format!("scan failed: {error}"),
                         record_count: 0,
                         error_count: 0,
-                        last_scanned_at: Some(scanned_at.to_string()),
+                        last_scanned_at: None,
                     }
                 }
             };
@@ -342,5 +340,60 @@ mod tests {
         let session = store.get_session("fake-b", "s1").unwrap().unwrap();
         assert!(session.source_missing);
         assert_eq!(session.resume_kind, "none");
+    }
+
+    #[test]
+    fn failed_scan_preserves_last_successful_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("i.sqlite")).unwrap());
+        let fake = FakeAdapter::new("fake-err", dir.path());
+        fake.push(Ok(ok_result("fake-err", &["s1"], "fp1", true)));
+        fake.push(Err("fingerprint stat failed".to_string()));
+        fake.push(Ok(ScanResult {
+            status: AdapterStatus {
+                source: "fake-err".to_string(),
+                kind: "error".to_string(),
+                message: "reported failure".to_string(),
+                record_count: 0,
+                error_count: 0,
+                last_scanned_at: None,
+            },
+            fingerprint: None,
+            sessions: Vec::new(),
+            changed: false,
+        }));
+        let service = ScanService::new(
+            store.clone(),
+            vec![std::sync::Arc::new(fake) as std::sync::Arc<dyn Adapter>],
+        );
+
+        let first = service.scan_all().unwrap();
+        assert_eq!(first[0].kind, "ok");
+        let good_scanned_at = first[0].last_scanned_at.clone();
+        assert!(good_scanned_at.is_some());
+        assert_eq!(store.last_scanned_at().unwrap(), good_scanned_at);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = service.scan_all().unwrap();
+        assert_eq!(second[0].kind, "error");
+        assert!(second[0].message.contains("fingerprint stat failed"));
+        assert_eq!(
+            store.last_scanned_at().unwrap(),
+            good_scanned_at,
+            "Err scan must not bump adapter_state.last_scanned_at"
+        );
+        assert_eq!(second[0].last_scanned_at, None);
+        assert_eq!(store.get_fingerprint("fake-err").unwrap().as_deref(), Some("fp1"));
+        assert!(!store.get_session("fake-err", "s1").unwrap().unwrap().source_missing);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let third = service.scan_all().unwrap();
+        assert_eq!(third[0].kind, "error");
+        assert_eq!(
+            store.last_scanned_at().unwrap(),
+            good_scanned_at,
+            "Ok(kind=error) must not bump adapter_state.last_scanned_at"
+        );
+        assert_eq!(third[0].last_scanned_at, None);
     }
 }
