@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-- 2026-12-25：**Worktree 卡片显示优化与安全移除入口（本地提交，未推送）**——分离 HEAD worktree 标题改「分离 HEAD · 哈希前8位」（英文 `Detached HEAD · …`）并加 `Worktree` 徽标；非主目录行加「删除」按钮，后端 `POST /api/projects/worktree/remove` 白名单校验本仓已注册 worktree、禁删主工作树、跑不带 `--force` 的 `git worktree remove`（失败 409 透传原因保留目录/登记），成功后清理 `projects` 元数据防幽灵卡片。验证：新 e2e 先红（404）后绿、`cargo test` 105/105、i18n 470/470 对齐、隔离真实 Chromium 取消不误删/脏拒绝保留/干净移除删目录留分支/英文标签与截图全部通过、零 JS 报错。未发版，本机当前安装仍为 0.2.22。
+- 2026-12-25：**Worktree 卡片显示优化与安全移除入口（本地提交，未推送）**——分离 HEAD worktree 标题改「分离 HEAD · 哈希前8位」（英文 `Detached HEAD · …`）并加 `Worktree` 徽标；非主目录行加「删除」按钮，后端 `POST /api/projects/worktree/remove` 白名单校验本仓已注册 worktree、禁删主工作树、跑不带 `--force` 的 `git worktree remove`（失败 409 透传原因保留目录/登记），成功后清理 `projects` 元数据防幽灵卡片。验证：新 e2e 先红（404）后绿、`cargo test` 105/105、i18n 470/470 对齐、隔离真实 Chromium 取消不误删/脏拒绝保留/干净移除删目录留分支/英文标签与截图全部通过、零 JS 报错。未推送远端（`origin/main` 仍是 0.2.22 对应提交，远端 Release 最新仍为 0.2.22）；本机已用本地 deb（版本号本地提为 `0.2.23`，提交 `408b00d`）覆盖安装并通过装机冒烟（隔离实例自报 0.2.23、`/api/projects/worktree/remove` 主目录 400 / 脏目录 409 拒绝保留 / 干净目录 200 移除且留分支、内嵌新前端校验通过），正式库未动。
 
 - 2026-12-25：**0.2.22 发布成功并装机验证（Kimi ACP 漏扫修复 + Worktree 默认 .worktree/）**（tag → `1941e94`）——随版包含提交 `f6fbd64`（Kimi 追加索引墓碑/陈旧行不再阻断全量扫描，ACP 会话正常进「历史足迹」；扫描失败不再伪刷新 `adapter_state.last_scanned_at`）与 `d6dbcd6`（worktree 默认放 `<root>/.worktree/<slug>`、仅放行该前缀并幂等写 `info/exclude` 排除 `/.worktree/`）。远端 CI（104 测试 + parity）与 Release 全绿，双资产挂齐（deb 6.12MB + Windows NSIS 5.34MB，prerelease）；本机 `dpkg` 已装 0.2.22 并通过隔离冒烟（真实 `~/.kimi-code` 只读扫到临时库 `kind=ok`、319 条、0 错误、29/29 ACP 全进；内嵌新 worktree 默认路径与提示）；装机二进制 `update --check` 返回 `{"current":"0.2.22","has_update":false,"latest":"0.2.22"}` 更新链路闭环。
 
