@@ -848,6 +848,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_project_meta(&self, root_path: &str) -> Result<(), rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute("DELETE FROM projects WHERE root_path = ?", [root_path])?;
+        Ok(())
+    }
+
     pub fn list_thread_workdir_map(
         &self,
     ) -> Result<std::collections::HashMap<String, String>, rusqlite::Error> {

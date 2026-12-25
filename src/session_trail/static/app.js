@@ -2129,8 +2129,10 @@ async function loadProjectWorktreesInto(host, root) {
     const row = element("div", "worktree-row");
     const main = element("div", "worktree-main");
     const titleLine = element("div", "worktree-title-line");
-    titleLine.append(element("span", "", wt.branch || (wt.detached ? (wt.head || "").slice(0, 8) : "detached")));
+    const titleText = wt.branch || `${t("project.wt_detached")} · ${(wt.head || "").slice(0, 8)}`;
+    titleLine.append(element("span", "", titleText));
     if (wt.is_main) titleLine.append(element("span", "project-branch", t("project.wt_main_tag")));
+    else titleLine.append(element("span", "project-branch", t("project.worktree_badge")));
     if (wt.is_current) titleLine.append(element("span", "project-branch", t("project.wt_current_tag")));
     main.append(titleLine, element("code", "worktree-path", wt.path));
     main.querySelector(".worktree-path").title = wt.path;
@@ -2157,6 +2159,32 @@ async function loadProjectWorktreesInto(host, root) {
     fmBtn.type = "button";
     fmBtn.addEventListener("click", () => openProjectDirInFileManager(wt.path).catch(() => {}));
     actions.append(fmBtn);
+    if (!wt.is_main) {
+      const rmBtn = element("button", "chip-toggle row-delete-btn", t("project.delete_item"));
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", async () => {
+        if (!(await confirmDialog(t("project.wt_remove_confirm", { path: wt.path })))) return;
+        rmBtn.disabled = true;
+        try {
+          await api("/api/projects/worktree/remove", {
+            method: "POST",
+            body: JSON.stringify({ root_path: root, path: wt.path }),
+          });
+          const mainWt = (data.worktrees || []).find((w) => w.is_main) || (data.worktrees || [])[0];
+          await Promise.all([loadProjects(), loadChatThreads()]);
+          showToast(t("project.wt_removed"));
+          if (wt.is_current || projectState.selectedRoot === wt.path) {
+            if (mainWt && mainWt.path) await openProject(mainWt.path);
+          } else if (host.isConnected) {
+            await loadProjectWorktreesInto(host, root);
+          }
+        } catch (error) {
+          showToast(error.payload?.message || t("project.wt_remove_failed"));
+          rmBtn.disabled = false;
+        }
+      });
+      actions.append(rmBtn);
+    }
     row.append(actions);
     list.append(row);
   }

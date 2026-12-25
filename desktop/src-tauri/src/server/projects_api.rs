@@ -1039,3 +1039,78 @@ pub async fn add_worktree(
         None => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "worktree project missing"),
     }
 }
+
+pub async fn remove_worktree(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(payload) = body.as_object() else {
+        return invalid();
+    };
+    let Some(raw_root) = payload.get("root_path").and_then(Value::as_str) else {
+        return invalid();
+    };
+    let Some(root) = known_project_root(&state, raw_root) else {
+        return not_found();
+    };
+    if !projects::is_git_workdir(&root) {
+        return error_response(StatusCode::BAD_REQUEST, "not_git_repo", "not a git repository");
+    }
+    let Some(raw_target) = payload.get("path").and_then(Value::as_str).map(str::trim) else {
+        return invalid();
+    };
+    if raw_target.len() > 1000 || !Path::new(raw_target).is_absolute() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_worktree_path", "worktree path must be absolute");
+    }
+    let target_norm = normalize_path(raw_target);
+    let list = match projects::list_git_worktrees(&root) {
+        Ok(list) => list,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, "worktree_list_failed", &e),
+    };
+    let Some(pos) = list.iter().position(|w| w.path == target_norm) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "not_registered_worktree",
+            "path is not a registered worktree of this repository",
+        );
+    };
+    if pos == 0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "cannot_remove_main_worktree",
+            "refusing to remove the main working tree",
+        );
+    }
+
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new("git")
+            .args(["-C", root.as_str(), "worktree", "remove", target_norm.as_str()])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output(),
+    )
+    .await;
+    let output = match run {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "worktree_remove_failed", &e.to_string()),
+        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "worktree_remove_timeout", "git worktree remove timed out"),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("git worktree remove failed");
+        let msg: String = msg.chars().take(300).collect();
+        return error_response(StatusCode::CONFLICT, "worktree_remove_failed", &msg);
+    }
+
+    if let Err(e) = state.runtime.store.delete_project_meta(&target_norm) {
+        crate::logging::warn(&format!("worktree remove: delete project meta failed path={target_norm} error={e}"));
+    }
+    json_response(serde_json::json!({
+        "removed": true,
+        "path": target_norm,
+    }))
+}

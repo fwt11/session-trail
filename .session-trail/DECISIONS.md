@@ -178,3 +178,5 @@
 
 - 2026-12-25 Worktree 默认位置改为项目内 `.worktree/`：替代原先的同级目录 `<仓库>-<分支>`（用户指出平铺在外部久后会和真项目混淆、难判断是否该删）。
   默认路径 `<root>/.worktree/<branch-slug>`（前端 `suggestPath`），后端 `add_worktree` 仅放行 `<root>/.worktree/` 下的子路径（`.worktree` 容器本身及 `src/` 等其他仓库内子目录仍 400），自动 `create_dir_all` 父目录；`git worktree add` 成功后幂等往 `git rev-parse --git-path info/exclude` 追加 `/.worktree/`（不能硬拼 `<root>/.git/info/exclude`，linked worktree 的 `.git` 是文件；实测写入后 `rg` 与主仓/linked worktree `git status` 均忽略该目录，不改动被跟踪的 `.gitignore`）。外部同级路径手改仍支持且行为不变；项目归集靠 `manual_roots` 最长前缀匹配归到 worktree 自身（名 `主仓名 / 分支`）。
+
+- 2026-12-25 Worktree 卡片友好显示与安全移除：detached HEAD 的 worktree 标题从裸 8 位哈希改为「分离 HEAD / Detached HEAD · 哈希前8位」并加 `Worktree` 徽标（非主目录行），避免看起来像陌生新项目。非主目录 worktree 新增「删除」按钮（`row-delete-btn`），后端新增 `POST /api/projects/worktree/remove`：仅接受该仓库 `git worktree list` 已注册的非主工作树路径（白名单外 400、主工作树 400），执行 `git worktree remove` **不带 `--force`**（保留分支），失败 409 透传 git stderr 首行且保留目录与项目登记；成功后 `store.delete_project_meta` 清理 `projects` 表对应行（不动 chat_threads / 消息历史），防止侧栏残留幽灵项目卡片。确认弹窗明确告知删除磁盘目录、不删分支、有未提交改动会拒绝。
