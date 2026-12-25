@@ -62,6 +62,7 @@ impl Store {
             path_value: Some(path.to_path_buf()),
         };
         store.create_schema()?;
+        store.cleanup_empty_assistant_messages()?;
         Ok(store)
     }
 
@@ -944,6 +945,16 @@ impl Store {
         ))?;
         let rows = statement.query_map([limit], Self::thread_from_row)?;
         rows.collect()
+    }
+
+    /// 清理历史版本误把 usage_update / available_commands_update 落成的纯空助手行
+    /// （text/thinking 为空、blocks 为空且无附件）；不动系统消息或带内容的消息。
+    pub fn cleanup_empty_assistant_messages(&self) -> Result<usize, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "DELETE FROM chat_messages WHERE role='assistant'              AND TRIM(COALESCE(text,''))='' AND TRIM(COALESCE(thinking,''))=''              AND (blocks_json IS NULL OR TRIM(blocks_json) IN ('', '[]'))              AND (attachments_json IS NULL OR TRIM(attachments_json) IN ('', '[]'))",
+            [],
+        )
     }
 
     pub fn delete_thread(&self, thread_id: &str) -> Result<usize, rusqlite::Error> {
@@ -2337,5 +2348,49 @@ mod linked_filter_tests {
             vec!["native-3-hidden".to_string(), "native-unlinked".to_string()],
             "acp_session_id 与 session_ref 都能去重；已隐藏线程对应的原生会话仍保留"
         );
+    }
+
+    #[test]
+    fn open_cleans_only_legacy_empty_assistant_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let store = Store::open(&path).unwrap();
+        let thread = crate::models::ChatThread {
+            id: "th-clean".to_string(),
+            source: "kimi-code".to_string(),
+            title: "t".to_string(),
+            workdir: "/tmp".to_string(),
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+        };
+        store.create_thread(&thread).unwrap();
+        store.append_chat_message("th-clean", "user", "问题", "t", None, "", None).unwrap();
+        store.append_chat_message("th-clean", "assistant", "真实回复", "t", None, "", None).unwrap();
+        let blocks_tool = serde_json::json!([{"type": "tool", "toolCallId": "tc1"}]);
+        store.append_chat_message("th-clean", "assistant", "", "t", None, "", Some(&blocks_tool)).unwrap();
+        store.append_chat_message("th-clean", "assistant", "", "t", None, "", Some(&serde_json::json!([]))).unwrap();
+        {
+            let conn = store.connection.lock().unwrap();
+            conn.execute(
+                "INSERT INTO chat_messages (thread_id, role, text, created_at, thinking, blocks_json) VALUES ('th-clean','assistant','  ','t','','[]')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO chat_messages (thread_id, role, text, created_at, thinking, blocks_json) VALUES ('th-clean','system','','t','','[]')",
+                [],
+            ).unwrap();
+        }
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let msgs = reopened.thread_messages("th-clean", 100).unwrap();
+        assert_eq!(msgs.len(), 4, "纯空 assistant 行应在打开库时被清理，真实文本/工具块/用户/系统行保留: {msgs:?}");
     }
 }

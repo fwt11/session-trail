@@ -473,6 +473,23 @@ struct ApprovalEntry {
 /// 「完成于 07:07」，用户完全不知道 agent 还在干活，很可能直接关掉软件。
 ///
 /// 这里把回合外到达的更新接住：留痕、落库，并对外暴露「该线程仍在活动」。
+pub(crate) fn is_meaningful_post_turn_update(update: &Value) -> bool {
+    match update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("") {
+        "agent_message_chunk" | "agent_thought_chunk" => update
+            .get("content")
+            .and_then(|content| content.get("text"))
+            .and_then(Value::as_str)
+            .map(|text| !text.is_empty())
+            .unwrap_or(false),
+        "tool_call" | "tool_call_update" => update
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(|id| !id.is_empty())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct PostTurnActivity {
     /// 助手正文（回合外说的话）
@@ -2536,6 +2553,13 @@ impl ChatManager {
     /// 这些更新此前被整段丢弃，界面还显示「完成」——用户无从判断 agent 是否还在跑
     /// （2026-12-23 现场：用户差点直接关掉软件）。这里只留痕，内容另行落库。
     fn record_post_turn_update(&self, thread_id: &str, update: &Value) {
+        // 只有真实工作输出（正文/思考/工具调用）才算回合外干活。
+        // kimi 在 end_turn 后会紧接着发 usage_update，在 session/load 后会发
+        // available_commands_update——纯元数据通知若建条目，会产出正文和工具
+        // 全空的假「后台运行中」横幅（2026-12-25 现场实证），还会落库成空助手行。
+        if !is_meaningful_post_turn_update(update) {
+            return;
+        }
         {
             let mut activities = self.post_turn.lock().unwrap();
             let activity = activities
@@ -2566,7 +2590,7 @@ impl ChatManager {
     /// 落库：回合外的内容写进**独立的 assistant 行**——原回合的「完成于/耗时」是
     /// 既成事实，混到同一行会让时间戳说谎。
     /// 收束：静默超过 POST_TURN_IDLE_SECONDS 即视为 agent 停下，终写该行。
-    fn flush_post_turn_activities(&self) {
+    pub(crate) fn flush_post_turn_activities(&self) {
         let now = Instant::now();
         let idle_limit = Duration::from_secs(POST_TURN_IDLE_SECONDS);
         // 先在锁内收集快照，再在锁外落库（不持锁做 IO）
@@ -2585,6 +2609,9 @@ impl ChatManager {
                 }
             }
             for (thread_id, activity) in activities.iter_mut() {
+                if activity.blocks.is_empty() {
+                    continue;
+                }
                 let signature = (activity.text.len(), activity.thinking.len(), activity.blocks.len());
                 if activity.message_id.is_some() && activity.persisted_signature == signature {
                     continue; // 内容没变，别做无谓的写
@@ -2606,6 +2633,9 @@ impl ChatManager {
 
     /// 落库一条回合外活动（settled=true 时终写：修正 created_at + 落耗时）
     fn persist_post_turn(&self, thread_id: &str, activity: &PostTurnActivity, settled: bool) {
+        if activity.blocks.is_empty() {
+            return;
+        }
         let blocks = json!(activity.blocks);
         let duration_ms = activity
             .last_update
@@ -2678,6 +2708,7 @@ impl ChatManager {
         let activities = self.post_turn.lock().unwrap();
         let mut summaries: Vec<Value> = activities
             .iter()
+            .filter(|(_, activity)| !activity.blocks.is_empty())
             .map(|(thread_id, activity)| {
                 json!({
                     "id": thread_id,
@@ -2701,6 +2732,9 @@ impl ChatManager {
     pub fn post_turn_status(&self, thread_id: &str) -> Option<Value> {
         let activities = self.post_turn.lock().unwrap();
         let activity = activities.get(thread_id)?;
+        if activity.blocks.is_empty() {
+            return None;
+        }
         Some(json!({
             "id": thread_id,
             "active": true,

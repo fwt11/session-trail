@@ -1622,5 +1622,130 @@ for line in sys.stdin:
         let (_, s_k) = c.get(&format!("/api/chat/steers?thread_id={tid_k}")).await;
         assert_eq!(s_k["steers"].as_array().unwrap().len(), 0);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_turn_metadata_tail_does_not_raise_banner_or_write_empty_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        struct PathGuard(String);
+        impl Drop for PathGuard {
+            fn drop(&mut self) { std::env::set_var("PATH", &self.0); }
+        }
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("proj-meta");
+        std::fs::create_dir_all(&proj).unwrap();
+        let bin = base.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let py = r#"#!/usr/bin/env python3
+import sys, json, threading, time
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    m = json.loads(line)
+    mid = m.get("id")
+    t = m.get("method")
+    p = m.get("params", {}) or {}
+    if t == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}})
+    elif t == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"meta-sess-1"}})
+    elif t == "session/load":
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+    elif t == "session/prompt":
+        txt = "".join(b.get("text","") for b in p.get("prompt",[]) if b.get("type")=="text")
+        if "REAL_POST" in txt:
+            def run_real(mid=mid):
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"meta-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REAL_MAIN_REPLY"}}}})
+                send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+                time.sleep(1.0)
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"meta-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REAL_POST_WORK"}}}})
+            threading.Thread(target=run_real).start()
+        elif "META_TAIL" in txt:
+            def run_main(mid=mid):
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"meta-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"META_MAIN_REPLY"}}}})
+                send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+                time.sleep(0.25)
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"meta-sess-1","update":{"sessionUpdate":"usage_update","used":12345,"size":1048576}}})
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"meta-sess-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact"}]}}})
+                send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"meta-sess-1","update":{"sessionUpdate":"session_info_update"}}})
+            threading.Thread(target=run_main).start()
+        else:
+            send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+    elif mid is not None and t:
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+"#;
+        let kimi = bin.join("kimi");
+        std::fs::write(&kimi, py).unwrap();
+        std::fs::set_permissions(&kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        let chat = rt.chat.as_ref().unwrap().clone();
+        chat.test_acp_override.lock().unwrap().replace(vec![kimi.to_string_lossy().into_owned()]);
+
+        // 1) 负面对照：回合结束后尾随 usage_update / available_commands_update / session_info_update
+        //    不得产生「后台运行中」活动，也不得落库空助手行（旧实现下此处转红）
+        let (status, body) = c.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj.to_string_lossy(), "respect_quota": false })).await;
+        assert_eq!(status, 200, "{body}");
+        let tid_meta = body["thread"]["id"].as_str().unwrap().to_string();
+        c.post("/api/chat/send", serde_json::json!({ "thread_id": tid_meta, "prompt": "CASE_META_TAIL" })).await;
+        let mut ended = false;
+        for _ in 0..60 {
+            if chat.active_task_id_for(&tid_meta).is_none() {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(ended, "主回合应结束");
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        chat.flush_post_turn_activities();
+
+        let (_, act) = c.get("/api/chat/activity").await;
+        let arr = act["threads"].as_array().cloned().unwrap_or_default();
+        assert!(!arr.iter().any(|t| t["id"] == tid_meta), "纯元数据尾随通知不得触发后台活动横幅: {act}");
+        let (_, detail) = c.get(&format!("/api/chat/thread?id={tid_meta}")).await;
+        let msgs = detail["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "只有一条用户消息和一条主回合助手回复，不得多出空行: {msgs:?}");
+        assert!(msgs.iter().all(|m| !m["text"].as_str().unwrap_or("").is_empty()));
+
+        // 2) 正面对照：真实回合外正文输出仍然被接住并展示在横幅预览里、落库为独立行
+        let (status, body) = c.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj.to_string_lossy(), "respect_quota": false })).await;
+        assert_eq!(status, 200, "{body}");
+        let tid_real = body["thread"]["id"].as_str().unwrap().to_string();
+        c.post("/api/chat/send", serde_json::json!({ "thread_id": tid_real, "prompt": "CASE_REAL_POST" })).await;
+        let mut found_preview = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let (_, act) = c.get("/api/chat/activity").await;
+            if let Some(list) = act["threads"].as_array() {
+                if list.iter().any(|t| t["id"] == tid_real && t["preview"].as_str().unwrap_or("").contains("REAL_POST_WORK")) {
+                    found_preview = true;
+                    break;
+                }
+            }
+        }
+        if !found_preview {
+            let (_, d0) = c.get(&format!("/api/chat/thread?id={tid_real}")).await;
+            panic!("真实回合外正文仍必须被捕获并出现在 activity 预览里, messages={d0}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        chat.flush_post_turn_activities();
+        let (_, detail_real) = c.get(&format!("/api/chat/thread?id={tid_real}")).await;
+        assert!(detail_real["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains("REAL_POST_WORK")));
+    }
 }
 
