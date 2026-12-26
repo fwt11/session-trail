@@ -98,3 +98,6 @@
 - [ ] 后续候选：原生会话从项目列表「合并成一条」（点击原生卡片同时可跳转对应应用内线程）；项目内子目录 workdir 新建对话入口；修复既有 CSP 首帧内联脚本拦截与 favicon 404。
 - [x] 换 Agent 上下文地图与首轮内联速览（2026-12-26 完成，本地提交未推送）：`chat/context_map.rs` 生成 `context-map.md` + `session-index.md` + 已缓存干净正文 `.md`；`set_thread_agent` 种子带双附件并累积历任原生底稿（含未扫描入库磁盘兜底与 Kimi `wire.jsonl` 定位）；`begin_turn` 首轮内存内联速览与三件套路径、次轮不重复；`thread-history.md` 不混入种子文字。113/113 cargo test 绿、parity OK、隔离真实 Chromium E2E 全过。发版/装机待用户确认。
 - [x] 后台运行条支持真正的子 Agent：子 agent 专属 `✦` 图标/配色、悬停 `类型 · 描述`、详情弹窗改为 Prompt + 类型/前后台 + 未收束如实标注 + 结果摘要/最新汇报（过滤半截 JSON 参数流与 prompt 回显，终态抽取 `[summary]` 干净摘要）；后台子 agent 保留未收束到整体静默收束（2026-12-26，本地 `0.2.26` 打包装机，不推远端）。验证：后端 TDD 2 新测先红后绿、`cargo test` 117/117、`PARITY OK`、i18n 491/491、隔离 HOME + 假 ACP（模拟真实 Kimi 子 agent 事件序列）+ 真实 Chromium E2E 中英文/明暗/开弹窗轮询刷新全过并截图复核、装机二进制隔离冒烟通过。
+- [x] 修复回合外落库回复界面不实时显示（需发消息/重开线程才刷出）：后端透出 `message_id`+`persisted_revision` 且收束先终写落库再移出活动列表；前端抽共享 `renderThreadMessageList` 按指纹增量补显并保留滚动/展开态/文字选区，直播进行中跳过（2026-12-26 已随本地 `0.2.27` 打包装机并提交本地 commit，未推远端）。验证：后端 TDD 1 新测、`cargo test` 118/118、`PARITY OK`、真实 Chromium E2E 正向（中途自动补显+原地更新同一行+滚动/展开保留+收束终写耗时刷新）与反向对照（旧 0.2.26 装机二进制库里有、DOM 里没有）双过。
+
+  - 装机补充：`0.2.27` deb 已 `dpkg -i` 覆盖安装，装机二进制 `/usr/bin/session-trail-desktop` 隔离复跑子 agent 图标 E2E 与回合外自动补显 E2E 全部通过。
