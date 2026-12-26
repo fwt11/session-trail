@@ -1077,6 +1077,7 @@ impl ChatManager {
             "opencode",
             "kimi-code",
             "minimax-code",
+            "mimo-code",
             "codebuddy",
             "zcode",
         ] {
@@ -2512,7 +2513,7 @@ impl ChatManager {
                             manager.run_codebuddy_steer(client, item).await;
                         });
                     }
-                    "claude-code" | "opencode" | "minimax-code" | "codex" => {
+                    "claude-code" | "opencode" | "minimax-code" | "mimo-code" | "codex" => {
                         let mut updated = item.clone();
                         updated.kind = "native_prompt".to_string();
                         updated.state = "sending".to_string();
@@ -3759,6 +3760,7 @@ impl ChatManager {
                 "opencode",
                 "kimi-code",
                 "minimax-code",
+                "mimo-code",
                 "codebuddy",
                 "zcode",
             ] {

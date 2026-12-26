@@ -16,6 +16,7 @@ pub const CANDIDATE_DIRS: &[&str] = &[
     "~/.claude/local",     // Claude Code（npm 本地形态）
     "~/.npm-global/bin",   // npm 自定义全局前缀
     "~/.minimax-code/bin", // MiniMax Code
+    "~/.mimocode/bin",    // MiMo Code（小米 mimocode）
     "~/.yarn/bin",
 ];
 

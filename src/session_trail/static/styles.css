@@ -795,6 +795,8 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .tool-mark.tone-plum { background: #7a5a8f; }
 .tool-mark.tone-rust { background: var(--rust); }
 .tool-mark.tone-teal { background: #2e7f74; }
+/* 小米 MiMo 品牌橙 */
+.tool-mark.tone-mimo { background: #ff6900; }
 .tool-mark.tone-blue { background: #3f6fa5; }
 .tool-mark.tone-forest { background: var(--forest); }
 .tool-mark.tone-slate { background: #5d6b74; }

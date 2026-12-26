@@ -9,6 +9,7 @@ pub mod codex;
 pub mod deepseek_harness;
 pub mod jsonl_utils;
 pub mod kimi_code;
+pub mod mimo_code;
 pub mod minimax_code;
 pub mod opencode;
 pub mod pi;
@@ -80,6 +81,7 @@ pub fn default_adapters(home: &Path) -> Vec<std::sync::Arc<dyn Adapter>> {
         std::sync::Arc::new(pi::PiAdapter::new(home)),
         std::sync::Arc::new(deepseek_harness::DeepSeekHarnessAdapter::new(home)),
         std::sync::Arc::new(minimax_code::MiniMaxCodeAdapter::new(home)),
+        std::sync::Arc::new(mimo_code::MimoCodeAdapter::new(home)),
         std::sync::Arc::new(zcode::ZCodeAdapter::new(home)),
         std::sync::Arc::new(opencode::OpenCodeAdapter::new(home)),
         std::sync::Arc::new(codex::CodexAdapter::new(home)),

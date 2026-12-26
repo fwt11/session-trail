@@ -22,6 +22,7 @@ AGENT_SKILL_DIRS: dict[str, str] = {
     "minimax-code": ".minimax/skills",
     "codebuddy": ".codebuddy/skills",
     "opencode": ".config/opencode/skills",
+    "mimo-code": ".config/mimocode/skills",
 }
 AGENT_LABELS: dict[str, str] = {
     "claude-code": "Claude Code",
@@ -30,6 +31,7 @@ AGENT_LABELS: dict[str, str] = {
     "minimax-code": "MiniMax Code",
     "codebuddy": "CodeBuddy",
     "opencode": "OpenCode",
+    "mimo-code": "MiMo Code",
 }
 HUB_DIR = ".agents/skills"
 MAX_SCAN_ENTRIES = 500

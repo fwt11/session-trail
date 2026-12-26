@@ -185,6 +185,39 @@ fn todos_opencode(root: &Path, session_id: &str) -> Vec<Value> {
         .collect()
 }
 
+/// MiMo Code：todo 表（session_id/content/status/position，无 priority 列）。
+/// 待办跟随会话的 source_locator（就是 mimocode.db）。
+fn todos_mimo(locators: &[PathBuf], session_id: &str) -> Vec<Value> {
+    for locator in locators {
+        if !locator.is_file() {
+            continue;
+        }
+        let Ok(connection) = super::adapters::sqlite_utils::open_readonly(locator) else {
+            continue;
+        };
+        let Ok(mut statement) = connection
+            .prepare("SELECT content, status FROM todo WHERE session_id=? ORDER BY position")
+        else {
+            continue;
+        };
+        let Ok(rows) = statement.query_map([session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            continue;
+        };
+        let collected: Vec<Value> = rows
+            .flatten()
+            .map(|(content, status)| {
+                json!({"content": content, "status": status, "priority": Value::Null})
+            })
+            .collect();
+        if !collected.is_empty() {
+            return collected;
+        }
+    }
+    Vec::new()
+}
+
 /// _todos(source, adapter, session)：按来源读取待办
 pub fn todos(
     source: &str,
@@ -197,6 +230,7 @@ pub fn todos(
         "opencode" => opencode_root
             .map(|root| todos_opencode(root, session_id))
             .unwrap_or_default(),
+        "mimo-code" => todos_mimo(locators, session_id),
         _ => Vec::new(),
     }
 }

@@ -10,7 +10,8 @@
 标注素材截止时间；交接指引提醒工作区可能存在未完成修改。
 
 待办资产按来源读取：zcode = db.sqlite todo 表；opencode =
-storage/todo/<sid>.json；其余来源无持久化待办（如实省略）。
+storage/todo/<sid>.json；mimo-code = mimocode.db todo 表；其余来源无持久化
+待办（如实省略）。
 """
 
 from __future__ import annotations
@@ -114,11 +115,39 @@ def _todos_opencode(adapter: BaseAdapter, session_id: str) -> list[dict]:
     ]
 
 
+def _todos_mimo(adapter: BaseAdapter, session: ActivitySession) -> list[dict]:
+    """MiMo Code：todo 表（session_id/content/status/position，无 priority 列）。"""
+    candidates = []
+    if session.source_locator:
+        candidates.append(session.source_locator)
+    database = getattr(adapter, "database_path", None)
+    if database is not None:
+        candidates.append(str(database))
+    for candidate in candidates:
+        path = Path(candidate)
+        if not path.is_file():
+            continue
+        try:
+            with closing(connect_readonly(path)) as connection:
+                rows = connection.execute(
+                    "SELECT content, status FROM todo WHERE session_id=? ORDER BY position",
+                    (session.session_id,),
+                ).fetchall()
+            return [
+                {"content": row[0], "status": row[1], "priority": None} for row in rows
+            ]
+        except sqlite3.Error:
+            continue
+    return []
+
+
 def _todos(source: str, adapter: BaseAdapter, session: ActivitySession) -> list[dict]:
     if source == "zcode":
         return _todos_zcode(adapter, session)
     if source == "opencode":
         return _todos_opencode(adapter, session.session_id)
+    if source == "mimo-code":
+        return _todos_mimo(adapter, session)
     return []
 
 

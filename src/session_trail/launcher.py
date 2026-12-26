@@ -20,7 +20,7 @@ class LaunchResult:
 
 class TerminalLauncher:
     _allowed_executables = frozenset(
-        {"kimi", "codebuddy", "mcode", "dst", "pi", "opencode", "codex"}
+        {"kimi", "codebuddy", "mcode", "dst", "pi", "opencode", "codex", "mimo"}
     )
     # Linux 检测列表；Windows/macOS 见 _terminals_for_platform()。
     _terminals = (

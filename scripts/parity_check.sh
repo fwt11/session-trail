@@ -46,6 +46,39 @@ cat > "$FIXTURE/.claude/projects/-tmp-parity/abc.jsonl" <<'EOF'
 {"type":"assistant","sessionId":"abc","timestamp":"2026-01-02T00:05:00Z","message":{"content":[{"type":"text","text":"claude 对照答"}]}}
 EOF
 
+# ---- mimo-code 合成库（mimocode.db：session/message/part 三表）----
+mkdir -p "$FIXTURE/.local/share/mimocode"
+MIMO_DB="$FIXTURE/.local/share/mimocode/mimocode.db"
+"$PY" - "$MIMO_DB" <<'PYEOF_DB'
+import sqlite3, sys
+
+connection = sqlite3.connect(sys.argv[1])
+connection.executescript(
+    """
+    CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_created INTEGER,
+        time_updated INTEGER, summary_additions INTEGER, summary_deletions INTEGER,
+        summary_files INTEGER, time_archived INTEGER, parent_id TEXT);
+    CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE part (message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    INSERT INTO session VALUES ('mm1', '/home/u/parity', 'MiMo 对照会话', 1767225600000,
+        1767229200000, 4, 1, 2, NULL, NULL);
+    INSERT INTO session VALUES ('mm2', '/home/u/parity', 'MiMo 子代理会话', 1767225600000,
+        1767229300000, NULL, NULL, NULL, NULL, 'mm1');
+    INSERT INTO session VALUES ('mm3', '/home/u/parity', 'Untitled', 1767225600000,
+        1767229400000, NULL, NULL, NULL, NULL, NULL);
+    INSERT INTO message VALUES ('m1', 'mm1', 1767225600000, '{"role":"user"}');
+    INSERT INTO part VALUES ('m1', 'mm1', 1767225600000, '{"type":"text","text":"mimo 对照问"}');
+    INSERT INTO message VALUES ('m2', 'mm1', 1767225601000, '{"role":"assistant"}');
+    INSERT INTO part VALUES ('m2', 'mm1', 1767225601000, '{"type":"text","synthetic":true,"text":"注入"}');
+    INSERT INTO part VALUES ('m2', 'mm1', 1767225602000, '{"type":"text","text":"mimo 对照答"}');
+    """
+)
+connection.commit()
+connection.close()
+PYEOF_DB
+# 两版都走同一个库（绝对路径覆盖），避免受本机 XDG_DATA_HOME 影响
+export MIMOCODE_DB="$MIMO_DB"
+
 # ---- Python 版扫描 + 无头 serve 导出（API 与 Rust 同形，limit 一致）----
 cd "$REPO_ROOT"
 rm -f /tmp/st-parity-pyserve.log /tmp/st-parity-rs.log
