@@ -8,6 +8,7 @@
 
 ## 当前状态
 
+- 2026-12-26：**`desktop-v0.2.31` 已推送并发布成功**（提交 `d7a56b4`）：远端 CI 2m27s 全绿（Linux cargo test/build/冒烟+parity、Windows 编译门）；Release `desktop-v0.2.31` 双资产挂齐（deb 6.22MB + Windows NSIS 5.43MB，deb 5m34s / windows 15m0s 全绿），本机已装 0.2.31。此前本地装机记录见下条。
 - 2026-12-26：**归档/移除项目与 Worktree「从硬盘删除」+ 插话顺序修复全部完成，随本地 `0.2.31` 打包装机（未推远端、未打 tag）**——`POST /api/projects/delete-disk` 仅对已归档/已移除项目生效、删盘后保留 hidden 墓碑防幽灵卡片且恢复面板过滤已不存在目录；`GET /api/projects/worktree/check` + `remove`/`delete-disk` 共用未提交/未合并安全检查与二次确认门禁，主仓含 linked worktree 禁整仓删盘；确认弹窗补 `white-space: pre-wrap`。同时含插话重复渲染与停止后顺序错乱修复（`data-live-stream` 稳定锚点 + 按落库顺序渲染 + 保留 `stream_stall` 的 `n`）。验证：隔离 `cargo test` 129/130（唯一失败为既有环境依赖测试 `quota_avoid_tests::create_and_switch_auto_avoid_limited_agent_among_all_available`）、i18n 497/497、真实 Chromium 点击全流程（归档删盘/移除删盘/风险 worktree 二次确认+主仓与分支保留/零 pageerror）与装机二进制隔离冒烟全过；`dpkg -l` 为 0.2.31。运行中旧桌面进程需托盘退出重开生效。
 - 2026-12-26：**`main` 已推送远端 `fwt11/session-trail` 且最终 HEAD 远端 CI 全绿**——先推 `8769982`（含 MiMo 合并、worktree 树形、临时隔离与本地 0.2.30 bump，未打新 tag、远端 Release 仍 0.2.22），其 CI 暴露我们新增的 `per_thread_tmp_dir` 单测漏拿 `E2E_MUTEX` 调 `make_manager` 锁外改全局 PATH、删除临时目录后残留死 PATH 致并行测试偶发失败；用临时 draft PR 探针在真实 CI 打印 PATH 定位实证后修复（补锁），诊断 PR/分支已删，修复提交 `8049866` 推上 `main` 后远端 Linux+Windows CI 全绿（Cargo test 127/127、build、冒烟、parity、Windows check 全过）。本地随后仅追加本条记忆提交。
 
