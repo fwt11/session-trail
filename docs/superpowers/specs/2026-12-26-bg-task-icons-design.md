@@ -56,3 +56,16 @@
   - 状态栏紧凑（高度显著小于原卡片）、显示旋转标志、出现 2 个工具图标；
   - 点击第 1 个图标弹出详情弹窗，只显示该工具的命令与输出，且随轮询刷新出新输出；
   - 第 2 个工具转 `completed` 后从图标栏消失（弹窗若开着就地显示已收束）；关闭弹窗正常；英文界面标签正确、零 pageerror；明暗主题截图核对。
+
+## 补充：真子 Agent（subagent）的区分与展示（2026-12-26 同日追加，本地 0.2.26）
+
+真机 `kimi acp` 探针（前台/后台子 agent）+ Claude `claude-agent-acp` `tools.js` 源码取证：
+- 一个子 agent 只对应一个 ACP 工具条目，不会把内部 Bash/Read 拆成多个图标。
+- Kimi `Agent` 工具 `kind="other"`，标题依次为 `Agent` → `Launching (background )<type> agent: <desc>`，`rawInput={subagent_type,description,prompt,run_in_background}`；参数流式阶段 `content` 推的是半截 JSON 参数串。Claude `Agent`/`Task` 的 `kind="think"`，`content` 是 prompt 回显。
+- 前台子 agent 在主回合内完成并收到 `status="completed"`；后台子 agent 立即返回 `task_id` 并 `end_turn`，该 ACP 工具状态永远停在 `in_progress`——子 agent 跑完后 Kimi 不补发 `completed`，而是新开内部回合发汇报文本（`agent_message_chunk`）。
+
+落地口径（用户授权按推荐默认值实施，不再追问）：
+1. 后端 `PostTurnActivity` 识别子 agent（`subagent_type` 非空 / `Launching … agent:` 标题 / `title=Agent|Task` 或 `kind=think` 带 prompt / 首帧 `Agent`+`other|think`），在工具条目上持久输出 `is_subagent`、`subagent_type`、`description`、`prompt`、`run_in_background`；子 agent 的 `command` 恒空，非终态 `content` 与 `rawInput` 参数流绝不写入 `output`；终态输出优先取 `rawOutput` 并抽取 `[summary]…（到 resume_hint 前）` 干净摘要。
+2. 前端子 agent 图标用 `✦` 与专属强调色（`--subagent-accent`，暗色覆写）区分终端 `>_`，不再显示 `kind` 首字母 `o`/`t`；悬停显示 `subagent_type · description`。
+3. 子 agent 详情弹窗标题「子 Agent 任务详情」，展示 `类型 · 前台/后台子 Agent`、如实提示「ACP 未回传结束状态（下方若有汇报可能已完成，也不排除仍在后台动作）」、提示词区（Prompt 原文，不再展示参数 JSON）与「结果摘要 / 最新汇报」区（`tool.output` 为空时回落 `activity.preview`，弹窗打开期间随轮询自动刷新）。普通后台工具展示与行为不变。
+4. 生命周期：后台子 agent 图标保留到整体 600s 静默收束（或弹窗关闭后活动收束），不采用「汇报后自动收起」的启发式，避免把仍在跑的子任务误标完成。

@@ -586,13 +586,51 @@ impl PostTurnActivity {
                 // 「Starting background: …」这类标题是唯一能告诉用户「还在跑什么」的线索。
                 // 同时缓存命令与最新输出尾部供「点图标看详情」弹窗使用（空更新不覆盖旧值）。
                 if !call_id.is_empty() {
-                    let command = update
+                    let existing_idx = self
+                        .tools
+                        .iter()
+                        .position(|item| item.get("id").and_then(Value::as_str) == Some(call_id.as_str()));
+                    let existing = existing_idx.map(|i| &self.tools[i]);
+                    let title_owned = title
+                        .clone()
+                        .or_else(|| existing.and_then(|e| e.get("title").and_then(Value::as_str)).map(String::from))
+                        .unwrap_or_default();
+                    let kind_owned = tool_kind
+                        .clone()
+                        .or_else(|| existing.and_then(|e| e.get("kind").and_then(Value::as_str)).map(String::from))
+                        .unwrap_or_default();
+                    let status_owned = status
+                        .clone()
+                        .or_else(|| existing.and_then(|e| e.get("status").and_then(Value::as_str)).map(String::from))
+                        .unwrap_or_else(|| "pending".to_string());
+                    let raw_input_owned = update
                         .get("rawInput")
-                        .and_then(|raw| raw.get("command"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
+                        .filter(|v| v.is_object() && v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+                        .cloned()
+                        .or_else(|| {
+                            existing
+                                .and_then(|e| e.get("detail"))
+                                .and_then(|d| d.get("raw_input"))
+                                .filter(|v| v.is_object() && v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+                                .cloned()
+                        });
+                    let is_subagent = existing
+                        .and_then(|e| e.get("is_subagent"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || detect_subagent_tool(&title_owned, &kind_owned, raw_input_owned.as_ref());
+
+                    let command = if is_subagent {
+                        None
+                    } else {
+                        update
+                            .get("rawInput")
+                            .and_then(|raw| raw.get("command"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    };
                     let mut out_texts: Vec<String> = Vec::new();
                     if let Some(items) = update.get("content").and_then(Value::as_array) {
                         for item in items {
@@ -611,7 +649,18 @@ impl PostTurnActivity {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let output_tail = if !out_texts.is_empty() {
+                    let is_terminal = matches!(status_owned.as_str(), "completed" | "failed" | "cancelled");
+                    // 子 agent 流式 content 常是半截参数 JSON（或 Claude 的 prompt 回显），
+                    // 只在终态采信文本输出；后台子 agent 永不给终态时由前端回落最新汇报 preview。
+                    let output_tail = if is_subagent {
+                        if let Some(raw) = raw_out {
+                            Some(clean_subagent_summary(raw))
+                        } else if is_terminal && !out_texts.is_empty() {
+                            Some(clean_subagent_summary(&out_texts.join("\n")))
+                        } else {
+                            None
+                        }
+                    } else if !out_texts.is_empty() {
                         Some(tail_chars(&out_texts.join("\n"), 2000))
                     } else {
                         raw_out.map(|s| tail_chars(s, 2000))
@@ -628,41 +677,99 @@ impl PostTurnActivity {
                             .unwrap_or(false);
                     let detail_json = if has_detail { Some(detail_val) } else { None };
                     let now_iso = crate::store::utc_now();
-                    if let Some(existing) = self
-                        .tools
-                        .iter_mut()
-                        .find(|item| item.get("id").and_then(Value::as_str) == Some(call_id.as_str()))
-                    {
-                        if let Some(title) = title.as_ref().filter(|s| !s.is_empty()) {
-                            existing["title"] = json!(title);
-                        }
-                        if let Some(kind) = tool_kind.as_ref().filter(|s| !s.is_empty()) {
-                            existing["kind"] = json!(kind);
-                        }
-                        if let Some(status) = status.as_ref() {
-                            existing["status"] = json!(status);
-                        }
-                        if let Some(command) = command.as_ref() {
-                            existing["command"] = json!(command);
-                        }
-                        if let Some(output) = output_tail.as_ref() {
-                            existing["output"] = json!(output);
-                        }
-                        if let Some(detail) = detail_json.as_ref() {
-                            existing["detail"] = detail.clone();
-                        }
-                        existing["updated_at"] = json!(now_iso);
-                    } else {
-                        self.tools.push(json!({
+
+                    let mut entry = existing_idx
+                        .map(|i| self.tools[i].clone())
+                        .unwrap_or_else(|| json!({
                             "id": call_id,
-                            "title": title.clone().unwrap_or_default(),
-                            "kind": tool_kind.clone().unwrap_or_default(),
-                            "status": status.clone().unwrap_or_else(|| "pending".to_string()),
-                            "command": command.unwrap_or_default(),
-                            "output": output_tail.unwrap_or_default(),
-                            "detail": detail_json.unwrap_or(Value::Null),
-                            "updated_at": now_iso,
+                            "title": "",
+                            "kind": "",
+                            "status": "pending",
+                            "command": "",
+                            "output": "",
+                            "detail": Value::Null,
+                            "updated_at": "",
                         }));
+                    if let Some(t) = title.as_ref().filter(|s| !s.is_empty()) {
+                        entry["title"] = json!(t);
+                    }
+                    if let Some(k) = tool_kind.as_ref().filter(|s| !s.is_empty()) {
+                        entry["kind"] = json!(k);
+                    }
+                    entry["status"] = json!(status_owned);
+
+                    if is_subagent {
+                        let (title_stype, title_desc) = subagent_meta_from_title(&title_owned);
+                        let prev_str = |key: &str| {
+                            existing
+                                .and_then(|e| e.get(key))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        };
+                        let raw_str = |key: &str| {
+                            raw_input_owned
+                                .as_ref()
+                                .and_then(|r| r.get(key))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        };
+                        let stype = raw_str("subagent_type").or(title_stype).or_else(|| prev_str("subagent_type")).unwrap_or_default();
+                        let desc = raw_str("description").or(title_desc).or_else(|| prev_str("description")).unwrap_or_default();
+                        let prompt = raw_str("prompt")
+                            .map(|s| s.chars().take(8000).collect::<String>())
+                            .or_else(|| prev_str("prompt"))
+                            .unwrap_or_default();
+                        let run_bg = raw_input_owned
+                            .as_ref()
+                            .and_then(|r| r.get("run_in_background"))
+                            .and_then(Value::as_bool)
+                            .or_else(|| existing.and_then(|e| e.get("run_in_background")).and_then(Value::as_bool))
+                            .or_else(|| {
+                                if title_owned.to_ascii_lowercase().starts_with("launching background ") {
+                                    Some(true)
+                                } else {
+                                    None
+                                }
+                            });
+                        entry["is_subagent"] = json!(true);
+                        entry["command"] = json!("");
+                        entry["subagent_type"] = json!(stype);
+                        entry["description"] = json!(desc);
+                        entry["prompt"] = json!(prompt);
+                        entry["run_in_background"] = json!(run_bg);
+                        if let Some(out) = output_tail.as_ref() {
+                            entry["output"] = json!(out);
+                        }
+                    } else {
+                        if let Some(c) = command.as_ref() {
+                            entry["command"] = json!(c);
+                        }
+                        if let Some(out) = output_tail.as_ref() {
+                            entry["output"] = json!(out);
+                        }
+                    }
+                    if let Some(mut detail) = detail_json {
+                        if is_subagent {
+                            let missing_raw = detail
+                                .get("raw_input")
+                                .map(|v| !v.is_object() || v.as_object().map(|o| o.is_empty()).unwrap_or(false))
+                                .unwrap_or(true);
+                            if missing_raw {
+                                if let Some(prev_raw) = raw_input_owned.as_ref() {
+                                    detail["raw_input"] = prev_raw.clone();
+                                }
+                            }
+                        }
+                        entry["detail"] = detail;
+                    }
+                    entry["updated_at"] = json!(now_iso);
+                    if let Some(i) = existing_idx {
+                        self.tools[i] = entry;
+                    } else {
+                        self.tools.push(entry);
                     }
                 }
                 // 过程块：按 toolCallId 原地更新
@@ -4282,6 +4389,59 @@ fn tail_chars(text: &str, max: usize) -> String {
     text.chars().skip(count - max).collect()
 }
 
+fn detect_subagent_tool(title: &str, kind: &str, raw_input: Option<&Value>) -> bool {
+    if raw_input
+        .and_then(|r| r.get("subagent_type"))
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let lower = title.to_ascii_lowercase();
+    if lower.starts_with("launching ") && lower.contains(" agent:") {
+        return true;
+    }
+    let has_prompt = raw_input
+        .and_then(|r| r.get("prompt"))
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_prompt && (matches!(title, "Agent" | "Task") || kind == "think") {
+        return true;
+    }
+    title == "Agent" && matches!(kind, "other" | "think")
+}
+
+fn subagent_meta_from_title(title: &str) -> (Option<String>, Option<String>) {
+    let Some(rest) = title.strip_prefix("Launching ") else {
+        return (None, None);
+    };
+    let lower = rest.to_ascii_lowercase();
+    let Some((before, _)) = lower.split_once(" agent:") else {
+        return (None, None);
+    };
+    let stype = before.strip_prefix("background ").unwrap_or(before).trim();
+    let desc = rest[before.len() + " agent:".len()..].trim();
+    (
+        if stype.is_empty() { None } else { Some(stype.to_string()) },
+        if desc.is_empty() { None } else { Some(desc.to_string()) },
+    )
+}
+
+fn clean_subagent_summary(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(idx) = trimmed.find("[summary]\n") {
+        let rest = &trimmed[idx + "[summary]\n".len()..];
+        let end = rest.find("\n\nresume_hint:").unwrap_or(rest.len());
+        let summary = rest[..end].trim();
+        if !summary.is_empty() {
+            return tail_chars(summary, 2000);
+        }
+    }
+    tail_chars(trimmed, 2000)
+}
+
 pub fn approval_detail(tool_call: &Value) -> Value {
     let mut texts: Vec<String> = Vec::new();
     if let Some(items) = tool_call.get("content").and_then(Value::as_array) {
@@ -5914,5 +6074,94 @@ mod post_turn_tool_detail_tests {
         let item = summaries.iter().find(|s| s["id"].as_str() == Some(tid)).expect("summaries 含该线程");
         assert_eq!(item["tools"].as_array().unwrap().len(), 1);
         assert!(item["quiet_secs"].as_u64().is_some());
+    }
+
+    #[test]
+    fn background_subagent_never_stores_arg_json_as_command_or_output() {
+        let mut act = PostTurnActivity::new();
+        act.record(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sa-1",
+            "title": "Agent",
+            "kind": "other",
+            "status": "pending",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "" } }]
+        }));
+        assert_eq!(act.tools.len(), 1);
+        assert_eq!(act.tools[0]["is_subagent"].as_bool(), Some(true));
+
+        act.record(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sa-1",
+            "status": "in_progress",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "{\"subagent_type\":\"explore" } }]
+        }));
+        assert_eq!(act.tools[0]["output"].as_str().unwrap_or(""), "");
+        assert_eq!(act.tools[0]["command"].as_str().unwrap_or(""), "");
+
+        act.record(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sa-1",
+            "title": "Launching background explore agent: probe sub",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "subagent_type": "explore",
+                "description": "probe sub",
+                "prompt": "Run Bash sleep 20 and report",
+                "run_in_background": true
+            },
+            "content": [{ "type": "content", "content": { "type": "text", "text": "{\"subagent_type\":\"explore\"}" } }]
+        }));
+        let tool = &act.tools[0];
+        assert_eq!(tool["is_subagent"].as_bool(), Some(true));
+        assert_eq!(tool["subagent_type"].as_str(), Some("explore"));
+        assert_eq!(tool["description"].as_str(), Some("probe sub"));
+        assert_eq!(tool["prompt"].as_str(), Some("Run Bash sleep 20 and report"));
+        assert_eq!(tool["run_in_background"].as_bool(), Some(true));
+        assert_eq!(tool["command"].as_str().unwrap_or(""), "");
+        assert_eq!(tool["output"].as_str().unwrap_or(""), "");
+
+        act.record(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sa-1",
+            "status": "in_progress",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "interim non-summary chunk" } }]
+        }));
+        let tools = act.unfinished_tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["is_subagent"].as_bool(), Some(true));
+        assert_eq!(tools[0]["subagent_type"].as_str(), Some("explore"));
+        assert_eq!(tools[0]["output"].as_str().unwrap_or(""), "");
+        assert_eq!(tools[0]["command"].as_str().unwrap_or(""), "");
+    }
+
+    #[test]
+    fn subagent_terminal_summary_cleaned_and_claude_task_recognized() {
+        let mut act = PostTurnActivity::new();
+        act.record(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "claude-task-1",
+            "title": "审查代码",
+            "kind": "think",
+            "status": "in_progress",
+            "rawInput": { "subagent_type": "general-purpose", "description": "审查代码", "prompt": "Review src and report issues" },
+            "content": [{ "type": "content", "content": { "type": "text", "text": "Review src and report issues" } }]
+        }));
+        assert_eq!(act.tools[0]["is_subagent"].as_bool(), Some(true));
+        assert_eq!(act.tools[0]["subagent_type"].as_str(), Some("general-purpose"));
+        assert_eq!(act.tools[0]["prompt"].as_str(), Some("Review src and report issues"));
+        assert_eq!(act.tools[0]["command"].as_str().unwrap_or(""), "");
+        assert_eq!(act.tools[0]["output"].as_str().unwrap_or(""), "", "Claude Task 的 prompt 不能被当成工具输出");
+
+        act.record(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "claude-task-1",
+            "status": "completed",
+            "rawOutput": "agent_id: agent-0\nactual_subagent_type: explore\nstatus: completed\n\n[summary]\nFINAL_SUB_SUMMARY\n\nresume_hint: Continue with Agent(resume=\"agent-0\")"
+        }));
+        assert!(act.unfinished_tools().is_empty());
+        assert_eq!(act.tools[0]["output"].as_str(), Some("FINAL_SUB_SUMMARY"));
+        assert_eq!(act.tools[0]["subagent_type"].as_str(), Some("general-purpose"));
     }
 }

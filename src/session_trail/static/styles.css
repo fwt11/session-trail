@@ -25,6 +25,7 @@
   --notice-text: #705626;
   --notice-bg: #f4ebd9;
   --privacy-tag: #73917c;
+  --subagent-accent: #6b58d6;
   --toggle-line: #a7aea4;
   --toggle-track: #d9ddd4;
   --panel-bg: rgba(251, 250, 246, .95);
@@ -1006,6 +1007,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   animation: spin 1.6s linear infinite;
   pointer-events: none;
 }
+.bg-task-icon.is-subagent { color: var(--subagent-accent); font-size: 14px; }
+.bg-task-icon.is-subagent::before { border-top-color: var(--subagent-accent); border-right-color: var(--subagent-accent); }
+.chat-background.is-quiet .bg-task-icon.is-subagent::before { border-top-color: var(--muted); border-right-color: transparent; }
 .bg-task-glyph { line-height: 1; }
 .bg-inline-preview { flex: 1 1 100px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
 .chat-background-refresh { margin-left: auto; min-height: 24px; padding: 2px 9px; font-size: 11px; }
@@ -1022,6 +1026,8 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .task-detail-label { margin-bottom: 5px; color: var(--muted); font-size: 11px; }
 .task-detail-pre { max-height: 170px; margin: 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; background: var(--paper); color: var(--ink); font-family: var(--font-mono); font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .task-detail-output { max-height: 240px; }
+.task-detail-submeta { margin: 0 0 10px; color: var(--subagent-accent); font-size: 12px; font-weight: 600; }
+.task-detail-hint { margin-top: 12px; padding: 8px 10px; border-left: 3px solid var(--subagent-accent); background: var(--paper); color: var(--muted); font-size: 12px; line-height: 1.5; }
 .task-detail-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 .task-detail-meta { color: var(--muted); font-size: 11px; }
 .chat-approvals:empty { display: none; }
@@ -1658,6 +1664,7 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 
 /* ---- 暗色主题（html[data-theme="dark"]，由前端按 自动/亮/暗 三态解析写入）---- */
 :root[data-theme="dark"] {
+  --subagent-accent: #a395ff;
   --paper: #141815;
   --paper-deep: #1a201b;
   --card: #1f2621;

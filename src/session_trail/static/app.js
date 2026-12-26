@@ -3335,7 +3335,20 @@ function cleanBgToolTitle(raw) {
   return cleaned || String(raw || "").trim() || t("chat.step_tool");
 }
 
+function isBgSubagent(tool) {
+  return Boolean(tool && (tool.is_subagent || tool.subagent_type));
+}
+
+function bgSubagentLabel(tool) {
+  const stype = String(tool?.subagent_type || "").trim();
+  const desc = String(tool?.description || "").trim()
+    || cleanBgToolTitle(tool?.title).replace(/^(background\s+)?\S+\s+agent:\s*/i, "").trim();
+  if (stype && desc && stype !== desc) return `${stype} · ${desc}`;
+  return stype || desc || cleanBgToolTitle(tool?.title);
+}
+
 function bgToolGlyph(tool) {
+  if (isBgSubagent(tool)) return "✦";
   const kind = String(tool?.kind || "");
   const title = String(tool?.title || "");
   if (kind === "execute" || /^(Running|Starting background|Executing)\s*:/i.test(title)) return ">_";
@@ -3364,10 +3377,11 @@ function syncBgTaskIcons(host, tools) {
       });
     }
     btn._toolSnapshot = tool;
+    btn.classList.toggle("is-subagent", isBgSubagent(tool));
     const glyph = bgToolGlyph(tool);
     const glyphEl = btn.firstElementChild;
     if (glyphEl && glyphEl.textContent !== glyph) glyphEl.textContent = glyph;
-    const label = cleanBgToolTitle(tool.title || tool.kind || "");
+    const label = isBgSubagent(tool) ? bgSubagentLabel(tool) : cleanBgToolTitle(tool.title || tool.kind || "");
     const tip = t("chat.bg_open_detail", { label: label.slice(0, 90) });
     if (btn.title !== tip) btn.title = tip;
     if (btn.getAttribute("aria-label") !== tip) btn.setAttribute("aria-label", tip);
@@ -3404,15 +3418,26 @@ function ensureTaskDetailDialog() {
   toolTitle.id = "task-detail-tool-title";
   statusLine.append(badge, toolTitle);
 
+  const subMeta = element("div", "task-detail-submeta", "");
+  subMeta.id = "task-detail-subagent-meta";
+  subMeta.hidden = true;
+  const hint = element("div", "task-detail-hint", "");
+  hint.id = "task-detail-hint";
+  hint.hidden = true;
+
   const cmdSec = element("div", "task-detail-section");
+  const cmdLabel = element("div", "task-detail-label", t("chat.task_detail_command"));
+  cmdLabel.id = "task-detail-command-label";
   const cmdPre = element("pre", "task-detail-pre", "");
   cmdPre.id = "task-detail-command";
-  cmdSec.append(element("div", "task-detail-label", t("chat.task_detail_command")), cmdPre);
+  cmdSec.append(cmdLabel, cmdPre);
 
   const outSec = element("div", "task-detail-section");
+  const outLabel = element("div", "task-detail-label", t("chat.task_detail_output"));
+  outLabel.id = "task-detail-output-label";
   const outPre = element("pre", "task-detail-pre task-detail-output", "");
   outPre.id = "task-detail-output";
-  outSec.append(element("div", "task-detail-label", t("chat.task_detail_output")), outPre);
+  outSec.append(outLabel, outPre);
 
   const footer = element("div", "task-detail-footer");
   const metaSpan = element("span", "task-detail-meta", "");
@@ -3427,7 +3452,7 @@ function ensureTaskDetailDialog() {
   });
   footer.append(metaSpan, viewBtn);
 
-  dialog.append(top, statusLine, cmdSec, outSec, footer);
+  dialog.append(top, statusLine, subMeta, hint, cmdSec, outSec, footer);
   dialog.addEventListener("close", () => { bgDetailState = null; });
   document.body.append(dialog);
   return dialog;
@@ -3459,15 +3484,50 @@ function renderTaskDetailDialog() {
     bgDetailState.settled = true;
   }
   const tool = bgDetailState.lastTool || {};
+  const sub = isBgSubagent(tool);
   const badge = bgToolStatusBadge(tool, bgDetailState.settled);
   const badgeEl = document.getElementById("task-detail-status");
   badgeEl.textContent = badge.text;
   badgeEl.classList.toggle("is-done", badge.done);
-  document.getElementById("task-detail-tool-title").textContent = cleanBgToolTitle(tool.title || tool.kind || "");
+  const headingEl = document.getElementById("task-detail-heading");
+  if (headingEl) headingEl.textContent = sub ? t("chat.subagent_detail_title") : t("chat.task_detail_title");
+  document.getElementById("task-detail-tool-title").textContent = sub
+    ? bgSubagentLabel(tool)
+    : cleanBgToolTitle(tool.title || tool.kind || "");
+
+  const subMetaEl = document.getElementById("task-detail-subagent-meta");
+  const hintEl = document.getElementById("task-detail-hint");
+  const cmdLabelEl = document.getElementById("task-detail-command-label");
+  const outLabelEl = document.getElementById("task-detail-output-label");
+  if (subMetaEl) {
+    if (sub) {
+      const parts = [];
+      if (tool.subagent_type) parts.push(String(tool.subagent_type));
+      if (typeof tool.run_in_background === "boolean") {
+        parts.push(t(tool.run_in_background ? "chat.subagent_run_bg" : "chat.subagent_run_fg"));
+      }
+      subMetaEl.textContent = parts.join(" · ");
+      subMetaEl.hidden = !parts.length;
+    } else {
+      subMetaEl.hidden = true;
+      subMetaEl.textContent = "";
+    }
+  }
+  if (hintEl) {
+    hintEl.hidden = !(sub && !badge.done);
+    hintEl.textContent = sub && !badge.done ? t("chat.subagent_no_terminal_hint") : "";
+  }
+  if (cmdLabelEl) cmdLabelEl.textContent = sub ? t("chat.subagent_prompt_label") : t("chat.task_detail_command");
+  if (outLabelEl) outLabelEl.textContent = sub ? t("chat.subagent_result_label") : t("chat.task_detail_output");
 
   const detail = tool.detail && typeof tool.detail === "object" ? tool.detail : {};
   let cmdText = "";
-  if (tool.command) {
+  if (sub) {
+    cmdText = tool.prompt
+      || (detail.raw_input && typeof detail.raw_input.prompt === "string" ? detail.raw_input.prompt : "")
+      || tool.description
+      || "";
+  } else if (tool.command) {
     cmdText = tool.command;
   } else if (detail.raw_input && typeof detail.raw_input === "object" && Object.keys(detail.raw_input).length) {
     cmdText = JSON.stringify(detail.raw_input, null, 2);
