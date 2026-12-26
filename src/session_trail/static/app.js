@@ -3310,6 +3310,110 @@ async function loadChatActivity() {
   chatState.activity = map;
   applyActivityBadges();
   renderBackgroundNotice();
+  syncPostTurnMessagesToView(map);
+}
+
+// 回合外落库消息同步：后端把回合外内容写进独立 assistant 行（同一 message_id 原地更新，
+// 收束时终写并移出 /api/chat/activity）。这里按 persisted_revision 变化或收束信号自动把
+// 最新落库内容补进正在查看的消息流，不需要用户发消息或重新点选线程才看见。
+const postTurnSyncTrack = {}; // threadId → { revision, messageId, settled }
+const postTurnSyncInflight = new Set();
+
+function threadMessagesFingerprint(result) {
+  const parts = [];
+  const underlay = Array.isArray(result.underlay) ? result.underlay : [];
+  for (const u of underlay) {
+    parts.push(`u:${u.role || ""}:${(u.text || "").length}:${u.timestamp || ""}`);
+  }
+  const msgs = Array.isArray(result.messages) ? result.messages : [];
+  for (const m of msgs) {
+    if (m.role === "system" && String(m.text || "").startsWith("[compaction-point]")) continue;
+    const blocksText = Array.isArray(m.blocks) ? JSON.stringify(m.blocks) : "";
+    parts.push(`${m.id}:${m.role}:${(m.text || "").length}:${(m.thinking || "").length}:${m.duration_ms ?? ""}:${blocksText.length}:${(m.attachments || []).length}`);
+  }
+  return parts.join("|");
+}
+
+function syncPostTurnMessagesToView(map) {
+  const viewId = chatState.activeThreadId;
+  for (const id of Object.keys(postTurnSyncTrack)) {
+    if (!map[id] && (id !== viewId || postTurnSyncTrack[id].settled)) {
+      delete postTurnSyncTrack[id];
+    }
+  }
+  const doSync = (tid, nextTrack) => {
+    if (postTurnSyncInflight.has(tid)) return;
+    postTurnSyncInflight.add(tid);
+    refreshThreadMessagesFromPostTurn(tid)
+      .then((status) => {
+        if (status === "ok" || status === "skip") postTurnSyncTrack[tid] = nextTrack;
+      })
+      .finally(() => { postTurnSyncInflight.delete(tid); });
+  };
+  const candidates = new Set([...Object.keys(postTurnSyncTrack), ...Object.keys(map)]);
+  for (const tid of candidates) {
+    const item = map[tid];
+    if (tid !== viewId) {
+      if (item) {
+        postTurnSyncTrack[tid] = {
+          revision: Number(item.persisted_revision || 0),
+          messageId: item.message_id ?? null,
+          settled: false,
+        };
+      } else {
+        delete postTurnSyncTrack[tid];
+      }
+      continue;
+    }
+    const prev = postTurnSyncTrack[tid];
+    if (item) {
+      const next = {
+        revision: Number(item.persisted_revision || 0),
+        messageId: item.message_id ?? null,
+        settled: false,
+      };
+      if (!prev || prev.settled || prev.revision !== next.revision || prev.messageId !== next.messageId) {
+        doSync(tid, next);
+      }
+    } else if (prev && !prev.settled) {
+      doSync(tid, { ...prev, settled: true });
+    }
+  }
+}
+
+async function refreshThreadMessagesFromPostTurn(threadId) {
+  const notViewing = () => chatState.activeThreadId !== threadId || chatState.mode !== "thread";
+  if (notViewing()) return "skip";
+  if (chatState.streams[threadId]) return "skip";
+  let result;
+  try {
+    result = await api(`/api/chat/thread?id=${encodeURIComponent(threadId)}`);
+  } catch (error) {
+    return "defer";
+  }
+  if (notViewing()) return "skip";
+  if (chatState.streams[threadId]) return "skip";
+  const container = document.getElementById("chat-messages");
+  if (!container) return "skip";
+  const fp = threadMessagesFingerprint(result);
+  if (container.dataset.messagesFingerprint === fp) return "ok";
+  // 用户正在消息流里划选文字时先别重建 DOM，下一轮再补
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (sel && !sel.isCollapsed && sel.anchorNode && container.contains(sel.anchorNode)) {
+    return "defer";
+  }
+  const openDetails = [];
+  container.querySelectorAll("details").forEach((d, i) => { if (d.open) openDetails.push(i); });
+  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  const prevScrollTop = container.scrollTop;
+  const thread = result.thread || chatState.activeThread;
+  renderThreadMessageList(container, thread, result);
+  container.querySelectorAll("details").forEach((d, i) => {
+    if (openDetails.includes(i)) d.open = true;
+  });
+  if (nearBottom) container.scrollTop = container.scrollHeight;
+  else container.scrollTop = prevScrollTop;
+  return "ok";
 }
 
 // 侧栏条目上的「后台运行中」标记（增量改 DOM，不重建列表——重建会打断行内改名）
@@ -3814,76 +3918,7 @@ async function selectThread(threadId) {
   // 打开线程即轮询审批（此前只在发消息时启动——挂着审批的线程重开后
   // 卡片永远不出现，正是 2026-12-08 事故里用户看不见审批的洞之一）
   startApprovalPolling(threadId);
-  // 会话视图：底层历史(只读)与本线程消息按时间归并混排；
-  // 同时刻底层在前，无时间戳的底层视为最早。
-  const underlay = Array.isArray(result.underlay) ? result.underlay : [];
-  const merged = [
-    ...underlay.map((item) => ({ ...item, kind: "underlay", ts: item.timestamp || "" })),
-    ...result.messages.map((item) => ({ ...item, kind: "own", ts: item.created_at || "" })),
-  ].sort((a, b) => {
-    // 按真实时刻比较（Date.parse 容忍 +00:00/+08:00 混排）；
-    // 字符串比较会被非 UTC 时区的时间戳打乱顺序
-    const at = Date.parse(a.ts) || 0;
-    const bt = Date.parse(b.ts) || 0;
-    if (at !== bt) return at < bt ? -1 : 1;
-    return a.kind === "underlay" ? -1 : 1;
-  });
-  let dividerDone = !underlay.length;
-  let prevSpeaker = null; // 上一个渲染消息的身份：连续同源助手消息只显示一次头像
-  let lastOwnUser = null; // 最近一条本线程用户消息（助手的"重新生成"以它为基准）
-  for (const item of merged) {
-    if (item.kind === "underlay") {
-      const source = item.source || thread.source;
-      const node = makeMessageNode(item.role, markdownToHtml(item.text), {
-        agent: source,
-        showMeta: !(item.role === "assistant" && prevSpeaker === source),
-        ts: item.ts || "",
-      });
-      node.classList.add("is-underlay");
-      container.append(node);
-      prevSpeaker = item.role === "assistant" ? source : "user";
-      continue;
-    }
-    if (!dividerDone) {
-      dividerDone = true;
-      container.append(element("div", "chat-view-divider", t("overlay.divider")));
-      prevSpeaker = null; // 分隔线重新开头像
-    }
-    if (item.role === "system" && String(item.text || "").startsWith("[compaction-point]")) {
-      continue; // 内部长会话治理标记，不在对话流里刷屏展示
-    }
-    const showMeta = !(item.role === "assistant" && prevSpeaker === thread.source);
-    let node;
-    if (item.role === "assistant") {
-      const blocks = normalizeMessageBlocks(item);
-      node = makeAssistantBlocksNode(blocks, {
-        agent: thread.source,
-        showMeta,
-        ts: item.ts || "",
-        durationMs: item.duration_ms,
-      });
-    } else {
-      node = makeMessageNode(item.role, markdownToHtml(item.text), {
-        agent: thread.source,
-        showMeta,
-        ts: item.ts || "",
-      });
-    }
-    // 消息动作（图标，悬停浮现）：用户=编辑+删除；助手=重新生成。
-    // 底层只读消息无动作。重新生成需要它前面有一条本线程用户消息。
-    const prevOwnUser = (item.role === "assistant" && lastOwnUser) ? { ...lastOwnUser } : null;
-    if (item.id) {
-      node.append(messageActionRow(thread, item, prevOwnUser));
-    }
-    container.append(node);
-    prevSpeaker = item.role === "assistant" ? thread.source : "user";
-    if (item.role === "user" && item.id) {
-      lastOwnUser = { id: item.id, text: item.text, attachments: item.attachments || [] };
-    }
-    if (item.attachments && item.attachments.length) {
-      renderMessageAttachments(node, item.attachments, { previewByUrl: true });
-    }
-  }
+  const prevSpeaker = renderThreadMessageList(container, thread, result);
   container.scrollTop = container.scrollHeight;
   // 该线程回合进行中：把累计的有序过程块（思考/工具/正文）接回视图，
   // 后续流式事件从这里继续增量渲染。
@@ -3905,6 +3940,80 @@ async function selectThread(threadId) {
   loadThreadConfig(thread).catch(() => {});
   renderAgentSwitch(thread);
   renderViewChip(thread);
+}
+
+// 会话视图与本线程消息按时间归并混排渲染（selectThread 初开与回合外增量补显共用同一管线）
+function renderThreadMessageList(container, thread, result) {
+  const underlay = Array.isArray(result.underlay) ? result.underlay : [];
+  const ownMessages = Array.isArray(result.messages) ? result.messages : [];
+  const merged = [
+    ...underlay.map((item) => ({ ...item, kind: "underlay", ts: item.timestamp || "" })),
+    ...ownMessages.map((item) => ({ ...item, kind: "own", ts: item.created_at || "" })),
+  ].sort((a, b) => {
+    const at = Date.parse(a.ts) || 0;
+    const bt = Date.parse(b.ts) || 0;
+    if (at !== bt) return at < bt ? -1 : 1;
+    return a.kind === "underlay" ? -1 : 1;
+  });
+  const frag = document.createDocumentFragment();
+  let dividerDone = !underlay.length;
+  let prevSpeaker = null;
+  let lastOwnUser = null;
+  for (const item of merged) {
+    if (item.kind === "underlay") {
+      const source = item.source || thread.source;
+      const node = makeMessageNode(item.role, markdownToHtml(item.text), {
+        agent: source,
+        showMeta: !(item.role === "assistant" && prevSpeaker === source),
+        ts: item.ts || "",
+      });
+      node.classList.add("is-underlay");
+      frag.append(node);
+      prevSpeaker = item.role === "assistant" ? source : "user";
+      continue;
+    }
+    if (!dividerDone) {
+      dividerDone = true;
+      frag.append(element("div", "chat-view-divider", t("overlay.divider")));
+      prevSpeaker = null;
+    }
+    if (item.role === "system" && String(item.text || "").startsWith("[compaction-point]")) {
+      continue;
+    }
+    const showMeta = !(item.role === "assistant" && prevSpeaker === thread.source);
+    let node;
+    if (item.role === "assistant") {
+      const blocks = normalizeMessageBlocks(item);
+      node = makeAssistantBlocksNode(blocks, {
+        agent: thread.source,
+        showMeta,
+        ts: item.ts || "",
+        durationMs: item.duration_ms,
+      });
+    } else {
+      node = makeMessageNode(item.role, markdownToHtml(item.text), {
+        agent: thread.source,
+        showMeta,
+        ts: item.ts || "",
+      });
+    }
+    const prevOwnUser = (item.role === "assistant" && lastOwnUser) ? { ...lastOwnUser } : null;
+    if (item.id) {
+      node.dataset.messageId = String(item.id);
+      node.append(messageActionRow(thread, item, prevOwnUser));
+    }
+    frag.append(node);
+    prevSpeaker = item.role === "assistant" ? thread.source : "user";
+    if (item.role === "user" && item.id) {
+      lastOwnUser = { id: item.id, text: item.text, attachments: item.attachments || [] };
+    }
+    if (item.attachments && item.attachments.length) {
+      renderMessageAttachments(node, item.attachments, { previewByUrl: true });
+    }
+  }
+  container.replaceChildren(frag);
+  container.dataset.messagesFingerprint = threadMessagesFingerprint(result);
+  return prevSpeaker;
 }
 
 // 会话视图标记 + 刷新按钮（thread.overlay_ref 存在时显示）

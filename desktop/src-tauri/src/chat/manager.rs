@@ -505,6 +505,8 @@ pub struct PostTurnActivity {
     pub message_id: Option<i64>,
     /// 上次落库时的内容指纹（没变就不重复写）
     pub persisted_signature: (usize, usize, usize),
+    /// 成功落库/原地更新的次数：前端据此知道「库里这条消息又变了」该补拉消息流
+    pub persisted_revision: u64,
     pub started_at: Instant,
     pub started_at_iso: String,
     pub last_update: Instant,
@@ -521,6 +523,7 @@ impl PostTurnActivity {
             tools: Vec::new(),
             message_id: None,
             persisted_signature: (0, 0, 0),
+            persisted_revision: 0,
             started_at: now,
             started_at_iso: crate::store::utc_now(),
             last_update: now,
@@ -2842,25 +2845,24 @@ impl ChatManager {
     /// 既成事实，混到同一行会让时间戳说谎。
     /// 收束：静默超过 POST_TURN_IDLE_SECONDS 即视为 agent 停下，终写该行。
     pub(crate) fn flush_post_turn_activities(&self) {
+        self.flush_post_turn_activities_with_idle(Duration::from_secs(POST_TURN_IDLE_SECONDS));
+    }
+
+    fn flush_post_turn_activities_with_idle(&self, idle_limit: Duration) {
         let now = Instant::now();
-        let idle_limit = Duration::from_secs(POST_TURN_IDLE_SECONDS);
-        // 先在锁内收集快照，再在锁外落库（不持锁做 IO）
+        // 先在锁内收集快照，再在锁外落库（不持锁做 IO）。
+        // 收束项不先删：终写落库成功后再移除，避免前端看到「已结束」时库里还是旧内容。
         let mut dirty: Vec<(String, PostTurnActivity)> = Vec::new();
         let mut settled: Vec<(String, PostTurnActivity)> = Vec::new();
         {
             let mut activities = self.post_turn.lock().unwrap();
-            let idle: Vec<String> = activities
-                .iter()
-                .filter(|(_, activity)| now.duration_since(activity.last_update) >= idle_limit)
-                .map(|(thread_id, _)| thread_id.clone())
-                .collect();
-            for thread_id in idle {
-                if let Some(activity) = activities.remove(&thread_id) {
-                    settled.push((thread_id, activity));
+            for (thread_id, activity) in activities.iter() {
+                if now.duration_since(activity.last_update) >= idle_limit {
+                    settled.push((thread_id.clone(), activity.clone()));
                 }
             }
             for (thread_id, activity) in activities.iter_mut() {
-                if activity.blocks.is_empty() {
+                if activity.blocks.is_empty() || now.duration_since(activity.last_update) >= idle_limit {
                     continue;
                 }
                 let signature = (activity.text.len(), activity.thinking.len(), activity.blocks.len());
@@ -2874,8 +2876,24 @@ impl ChatManager {
         for (thread_id, activity) in dirty {
             self.persist_post_turn(&thread_id, &activity, false);
         }
-        for (thread_id, activity) in settled {
-            self.persist_post_turn(&thread_id, &activity, true);
+        for (thread_id, snapshot) in &settled {
+            self.persist_post_turn(thread_id, snapshot, true);
+        }
+        let mut removed_ids: Vec<String> = Vec::new();
+        {
+            let mut activities = self.post_turn.lock().unwrap();
+            for (thread_id, snapshot) in settled {
+                let unchanged = activities
+                    .get(&thread_id)
+                    .map(|cur| cur.started_at == snapshot.started_at && cur.last_update == snapshot.last_update)
+                    .unwrap_or(false);
+                if unchanged {
+                    activities.remove(&thread_id);
+                    removed_ids.push(thread_id);
+                }
+            }
+        }
+        for thread_id in removed_ids {
             crate::logging::info(&format!(
                 "chat post-turn activity settled: thread={thread_id} (静默超过 {POST_TURN_IDLE_SECONDS}s)"
             ));
@@ -2892,6 +2910,7 @@ impl ChatManager {
             .last_update
             .duration_since(activity.started_at)
             .as_millis() as i64;
+        let had_row = activity.message_id.is_some();
         let message_id = match activity.message_id {
             Some(message_id) => message_id,
             None => {
@@ -2915,7 +2934,7 @@ impl ChatManager {
             }
         };
         if settled {
-            let _ = self.store.finalize_chat_message(
+            let ok = self.store.finalize_chat_message(
                 message_id,
                 &activity.text,
                 &activity.thinking,
@@ -2923,16 +2942,30 @@ impl ChatManager {
                 &activity.last_update_at,
                 duration_ms,
             );
+            if let Err(error) = ok {
+                crate::logging::warn(&format!(
+                    "chat post-turn finalize failed: thread={thread_id} err={error}"
+                ));
+            }
         } else {
-            let _ = self.store.update_chat_message_content(
-                message_id,
-                &activity.text,
-                &activity.thinking,
-                Some(&blocks),
-            );
+            if had_row {
+                let ok = self.store.update_chat_message_content(
+                    message_id,
+                    &activity.text,
+                    &activity.thinking,
+                    Some(&blocks),
+                );
+                if let Err(error) = ok {
+                    crate::logging::warn(&format!(
+                        "chat post-turn update failed: thread={thread_id} err={error}"
+                    ));
+                    return;
+                }
+            }
             let mut activities = self.post_turn.lock().unwrap();
             if let Some(entry) = activities.get_mut(thread_id) {
                 entry.message_id = Some(message_id);
+                entry.persisted_revision = entry.persisted_revision.saturating_add(1);
             }
         }
     }
@@ -2968,6 +3001,8 @@ impl ChatManager {
                     "tools": activity.unfinished_tools(),
                     "quiet_secs": activity.last_update.elapsed().as_secs(),
                     "preview": activity.preview(),
+                    "message_id": activity.message_id,
+                    "persisted_revision": activity.persisted_revision,
                 })
             })
             .collect();
@@ -2994,6 +3029,8 @@ impl ChatManager {
             "tools": activity.unfinished_tools(),
             "quiet_secs": activity.last_update.elapsed().as_secs(),
             "preview": activity.preview(),
+            "message_id": activity.message_id,
+            "persisted_revision": activity.persisted_revision,
         }))
     }
 
@@ -6163,5 +6200,50 @@ mod post_turn_tool_detail_tests {
         assert!(act.unfinished_tools().is_empty());
         assert_eq!(act.tools[0]["output"].as_str(), Some("FINAL_SUB_SUMMARY"));
         assert_eq!(act.tools[0]["subagent_type"].as_str(), Some("general-purpose"));
+    }
+
+    #[test]
+    fn post_turn_status_exposes_persisted_revision_and_message_id_until_settled_in_db() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let tid = "thread-post-turn-sync";
+
+        manager.record_post_turn_update(tid, &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "POST_PART_ONE " }
+        }));
+        let st1 = manager.post_turn_status(tid).expect("活动条目存在");
+        assert_eq!(st1["message_id"].as_i64(), None, "尚未落库时 message_id 为 null");
+        assert_eq!(st1["persisted_revision"].as_u64(), Some(0));
+
+        manager.flush_post_turn_activities();
+        let st2 = manager.post_turn_status(tid).expect("非静默不应移出");
+        let mid = st2["message_id"].as_i64().expect("首次落库后应有 message_id");
+        assert_eq!(st2["persisted_revision"].as_u64(), Some(1));
+
+        manager.record_post_turn_update(tid, &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "POST_PART_TWO" }
+        }));
+        manager.flush_post_turn_activities();
+        let st3 = manager.post_turn_status(tid).expect("仍在活动");
+        assert_eq!(st3["persisted_revision"].as_u64(), Some(2), "每次原地更新落库后版本号递增");
+        assert_eq!(st3["message_id"].as_i64(), Some(mid), "原地更新复用同一消息行 id");
+        let summaries = manager.post_turn_summaries();
+        let sum = summaries.iter().find(|s| s["id"].as_str() == Some(tid)).expect("summaries 含该线程");
+        assert_eq!(sum["persisted_revision"].as_u64(), Some(2));
+        assert_eq!(sum["message_id"].as_i64(), Some(mid));
+
+        // 强制触发收束（idle_limit=0）：条目移出列表之前，终写必须已经落库可读
+        manager.flush_post_turn_activities_with_idle(Duration::ZERO);
+        assert!(manager.post_turn_status(tid).is_none(), "收束后活动列表应移除该线程");
+        assert!(manager.post_turn_summaries().iter().all(|s| s["id"].as_str() != Some(tid)));
+        let rows = manager.store.thread_messages(tid, 10).unwrap();
+        let last = rows.iter().rev().find(|m| m.role == "assistant").expect("已落库 assistant 行");
+        assert_eq!(last.id, mid);
+        assert!(last.text.contains("POST_PART_ONE") && last.text.contains("POST_PART_TWO"));
+        assert!(last.duration_ms.is_some(), "收束终写应已写入 duration_ms");
     }
 }
