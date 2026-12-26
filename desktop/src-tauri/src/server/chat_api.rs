@@ -1029,12 +1029,23 @@ pub async fn chat_handoff(
         .await
     {
         Ok((thread, stats, brief_path, transcript_path, task_id)) => {
+            let (project_root, project_created) = super::projects_api::ensure_handoff_project(
+                &state,
+                workdir.as_deref().or(Some(&thread.workdir)),
+            )
+            .map(|(root, created)| (Some(root), created))
+            .unwrap_or((None, false));
+            if project_root.is_some() {
+                super::projects_api::auto_init_memory_for_workdir(&state, &thread.workdir);
+            }
             let mut response = Json(serde_json::json!({
                 "thread": serde_json::to_value(thread).unwrap_or(Value::Null),
                 "stats": stats,
                 "brief_path": brief_path.to_string_lossy(),
                 "transcript_path": transcript_path.to_string_lossy(),
                 "task_id": task_id,
+                "project_root": project_root,
+                "project_created": project_created,
             }))
                 .into_response();
             super::embed::apply_security_headers(response.headers_mut());
@@ -1068,11 +1079,20 @@ pub async fn chat_overlay(
     };
     match chat.create_overlay_thread(target_source, Some(workdir), layers, title) {
         Ok((thread, stats, overlay_path, task_id)) => {
+            let (project_root, project_created) =
+                super::projects_api::ensure_handoff_project(&state, Some(&workdir))
+                    .map(|(root, created)| (Some(root), created))
+                    .unwrap_or((None, false));
+            if project_root.is_some() {
+                super::projects_api::auto_init_memory_for_workdir(&state, &thread.workdir);
+            }
             let mut response = Json(serde_json::json!({
                 "thread": serde_json::to_value(thread).unwrap_or(Value::Null),
                 "stats": stats,
                 "overlay_path": overlay_path.to_string_lossy(),
                 "task_id": task_id,
+                "project_root": project_root,
+                "project_created": project_created,
             }))
                 .into_response();
             super::embed::apply_security_headers(response.headers_mut());

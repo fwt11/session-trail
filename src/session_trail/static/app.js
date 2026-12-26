@@ -1317,9 +1317,10 @@ async function createHandoff() {
     });
     document.getElementById("handoff-dialog").close();
     showToast(t(isView ? "overlay.created" : "handoff.created"));
+    if (result.project_created) showToast(t("handoff.project_created"));
     if (result.stats?.warning) showToast(result.stats.warning);
     if (document.getElementById("view-chat").hidden) switchView("chat");
-    await loadChatThreads();
+    await Promise.all([loadChatThreads(), projectState.enabled ? loadProjects() : Promise.resolve()]);
     // 交接/视图接手即开工：后端已把说明作为首轮提示发给目标 agent，这里接上
     // 直播流（后端未自动开工或旧后端时 result.task_id 为空，跳过即可）
     if (result.task_id) {
@@ -1946,9 +1947,14 @@ function applyProjectSidebarLabels() {
   const heading = document.getElementById("threads-heading");
   const empty = document.getElementById("threads-empty");
   const addBtn = document.getElementById("project-add");
+  const hint = document.getElementById("project-scope-hint");
   if (heading) heading.textContent = t(projectState.enabled ? "project.heading" : "chat.threads");
   if (empty) empty.textContent = t(projectState.enabled ? "project.empty" : "chat.threads_empty");
   if (addBtn) addBtn.hidden = !projectState.enabled;
+  if (hint) {
+    hint.hidden = !projectState.enabled;
+    hint.textContent = t("project.scope_hint");
+  }
 }
 
 async function loadProjects() {
@@ -3578,6 +3584,26 @@ function threadMessagesFingerprint(result) {
   return parts.join("|");
 }
 
+// 仍在插话队列（未消费）的消息 id：这类消息只显示在队列卡里，不提前进聊天历史，
+// 等后端消费（从 /api/chat/steers 移除）后再随历史刷新显示出来。
+function pendingSteerMessageIds(threadId) {
+  const list = chatState.steers?.[threadId];
+  const ids = new Set();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (item.message_id != null) ids.add(String(item.message_id));
+  }
+  return ids;
+}
+
+function viewMessagesFingerprint(result, threadId) {
+  const pending = pendingSteerMessageIds(threadId);
+  const visible = {
+    ...result,
+    messages: (Array.isArray(result.messages) ? result.messages : []).filter((m) => !pending.has(String(m.id))),
+  };
+  return `${threadMessagesFingerprint(visible)}|q:${[...pending].sort().join(",")}`;
+}
+
 function syncPostTurnMessagesToView(map) {
   const viewId = chatState.activeThreadId;
   for (const id of Object.keys(postTurnSyncTrack)) {
@@ -3639,7 +3665,7 @@ async function refreshThreadMessagesFromPostTurn(threadId) {
   if (chatState.streams[threadId]) return "skip";
   const container = document.getElementById("chat-messages");
   if (!container) return "skip";
-  const fp = threadMessagesFingerprint(result);
+  const fp = viewMessagesFingerprint(result, threadId);
   if (container.dataset.messagesFingerprint === fp) return "ok";
   // 用户正在消息流里划选文字时先别重建 DOM，下一轮再补
   const sel = window.getSelection ? window.getSelection() : null;
@@ -4191,7 +4217,9 @@ async function selectThread(threadId) {
 // 会话视图与本线程消息按时间归并混排渲染（selectThread 初开与回合外增量补显共用同一管线）
 function renderThreadMessageList(container, thread, result) {
   const underlay = Array.isArray(result.underlay) ? result.underlay : [];
-  const ownMessages = Array.isArray(result.messages) ? result.messages : [];
+  const pending = pendingSteerMessageIds(thread.id);
+  const ownMessages = (Array.isArray(result.messages) ? result.messages : [])
+    .filter((m) => !pending.has(String(m.id)));
   // 顺序以落库顺序为准（/api/chat/thread 的 messages 是 ORDER BY id）：
   // assistant 行的 created_at 在回合收束时会被改写成"完成时刻"用于显示，
   // 若按 created_at 排序，长回合会被排到中途用户插话之后。underlay 属于
@@ -4257,7 +4285,7 @@ function renderThreadMessageList(container, thread, result) {
     }
   }
   container.replaceChildren(frag);
-  container.dataset.messagesFingerprint = threadMessagesFingerprint(result);
+  container.dataset.messagesFingerprint = viewMessagesFingerprint(result, thread.id);
   return prevSpeaker;
 }
 
@@ -5327,9 +5355,16 @@ async function loadSteers(threadId) {
   const result = await api(`/api/chat/steers?thread_id=${encodeURIComponent(threadId)}`);
   if (!chatState.steers) chatState.steers = {};
   const prevCount = Array.isArray(chatState.steers[threadId]) ? chatState.steers[threadId].length : 0;
+  const prevIds = [...pendingSteerMessageIds(threadId)].join(",");
   const nextList = Array.isArray(result.steers) ? result.steers : [];
   chatState.steers[threadId] = nextList;
-  if (chatState.activeThreadId === threadId) renderSteerQueue();
+  if (chatState.activeThreadId === threadId) {
+    renderSteerQueue();
+    const nextIds = [...pendingSteerMessageIds(threadId)].join(",");
+    if (nextIds !== prevIds && chatState.mode === "thread" && !chatState.streams[threadId]) {
+      refreshThreadMessagesFromPostTurn(threadId).catch(() => {});
+    }
+  }
   // 本地排队的插话由后端在回合结束后自动开新回合：检测到有新活动回合而前端未接流时自动接上
   const activeTaskId = result.active_task_id;
   const cur = chatState.streams[threadId];
@@ -5371,11 +5406,6 @@ async function sendSteerPrompt(prompt) {
     showToast(t("chat.attachment_failed"));
     return;
   }
-  const bubble = makeMessageNode("user", markdownToHtml(prompt), { ts: new Date().toISOString() });
-  renderMessageAttachments(bubble, attachmentsPayload, { previewByUrl: false });
-  const container = document.getElementById("chat-messages");
-  container.append(bubble);
-  if (chatNearBottom()) container.scrollTop = container.scrollHeight;
   const savedAtt = chatState.attachments.slice();
   input.value = "";
   chatState.attachments = [];
@@ -5394,7 +5424,6 @@ async function sendSteerPrompt(prompt) {
     if (chatState.activeThreadId === threadId) renderSteerQueue();
     loadChatThreads().catch(() => {});
   } catch (error) {
-    bubble.remove();
     input.value = prompt;
     chatState.attachments = savedAtt;
     renderAttachList();

@@ -664,7 +664,7 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 .chat-msg.role-user .chat-msg-del { align-self: flex-end; }
 .chat-msg.role-assistant .md-body { border: none; padding: 2px 0 0; background: none; }
-.chat-msg-blocks { display: grid; gap: 10px; min-width: 0; }
+.chat-msg-blocks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
 .chat-msg.is-streaming .md-body.is-streaming-tail::after,
 .chat-msg.is-streaming > .md-body::after {
   content: "▍";
@@ -914,8 +914,10 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 .chat-process-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   padding: 0 12px 10px;
+  min-width: 0;
 }
 .chat-process-body .chat-thought-body {
   padding: 4px 2px;
@@ -925,7 +927,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 .chat-thought-body {
   max-height: 200px;
+  min-width: 0;
   overflow-y: auto;
+  overflow-wrap: anywhere;
   padding: 2px 14px 10px;
   color: var(--muted);
   white-space: pre-wrap;
@@ -933,11 +937,13 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   font-family: var(--font-mono);
   font-size: 11px;
 }
-.chat-steps { display: grid; gap: 5px; max-width: 100%; }
+.chat-steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; max-width: 100%; }
 .chat-step {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 6px 11px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -1001,7 +1007,7 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.8px));
   animation: spin 1s linear infinite;
 }
-.chat-step-title { overflow: hidden; flex: 1; text-overflow: ellipsis; white-space: nowrap; }
+.chat-step-title { overflow: hidden; flex: 1 1 auto; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 /* 审批卡放输入框上方（composer 内）：页面顶部看不见，用户错过审批导致回合被超时杀 */
 .chat-approvals { display: grid; gap: 8px; width: 100%; margin: 0; padding: 0; }
 /* 回合外活动横幅：agent 在本回合结束后仍在继续工作。
@@ -1813,6 +1819,7 @@ div.hidden-main { cursor: default; }
 .onboard-note { margin: 14px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
 
 /* ---- 项目中心工作台（P0 项目列表 + 项目主页 + 记忆/任务）---- */
+.project-scope-hint { margin: 6px 4px 8px; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .project-add-button { margin-bottom: 8px; border-color: var(--forest); background: var(--forest); color: var(--accent-ink); }
 .project-add-button:hover:not(:disabled) { background: var(--forest-hover); color: var(--accent-ink); }
 .project-add-button .chat-new-plus { color: var(--accent-ink); }

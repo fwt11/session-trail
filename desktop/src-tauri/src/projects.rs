@@ -143,19 +143,13 @@ pub fn resolve_project_root(
     resolve_project_root_filtered(workdir, home_norm, manual_roots, &[], git_cache)
 }
 
-/// 带「已删除（隐藏墓碑）项目根」过滤的项目根解析：命中墓碑根时返回 None，
-/// 使该目录下的对话与原生会话自然归入收件箱，而不是指向一个已隐藏的项目卡片。
-pub fn resolve_project_root_filtered(
-    workdir: &str,
+/// 最长手动根匹配（含内嵌独立 worktree 边界优先），供已有登记根下的归属解析复用。
+fn longest_manual_root(
+    norm: &str,
     home_norm: &str,
     manual_roots: &[String],
-    hidden_roots: &[String],
     git_cache: &mut HashMap<String, Option<String>>,
 ) -> Option<String> {
-    let norm = normalize_path(workdir);
-    if is_non_project_root(&norm, home_norm) {
-        return None;
-    }
     let mut best_manual: Option<String> = None;
     for root in manual_roots {
         if is_non_project_root(root, home_norm) {
@@ -169,41 +163,83 @@ pub fn resolve_project_root_filtered(
             }
         }
     }
+    let manual = best_manual?;
     let git_root = git_cache
-        .entry(norm.clone())
-        .or_insert_with(|| find_git_root(&norm, home_norm))
+        .entry(norm.to_string())
+        .or_insert_with(|| find_git_root(norm, home_norm))
         .clone();
-    let resolved = if let Some(manual) = best_manual {
-        // manual 根目录内部若嵌套了独立 .git（如 .worktree/<slug> 的 .git 文件），
-        // 内嵌 worktree 边界优先，避免未单独注册的 worktree 对话被外层 manual 主仓吞掉。
-        if let Some(g) = &git_root {
-            if g != &manual && g.starts_with(&format!("{manual}/")) {
-                Some(g.clone())
-            } else {
-                Some(manual)
-            }
-        } else {
-            Some(manual)
+    // manual 根目录内部若嵌套了独立 .git（如 .worktree/<slug> 的 .git 文件），
+    // 内嵌 worktree 边界优先，避免未单独注册的 worktree 对话被外层 manual 主仓吞掉。
+    if let Some(g) = &git_root {
+        if g != &manual && g.starts_with(&format!("{manual}/")) {
+            return Some(g.clone());
         }
-    } else if let Some(g) = git_root {
-        Some(g)
-    } else {
-        Some(norm)
-    };
-    match resolved {
-        Some(root) if hidden_roots.iter().any(|h| h == &root) => None,
-        other => other,
     }
+    Some(manual)
+}
+
+/// 添加/恢复项目时解析规范根：手动根最长前缀优先 → 合法 git 根 → 原目录。
+/// 与归属解析不同，这里允许把未登记目录（含 git 子目录、隐藏墓碑根）登记为新项目。
+pub fn resolve_new_project_root(
+    workdir: &str,
+    home_norm: &str,
+    manual_roots: &[String],
+    git_cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let norm = normalize_path(workdir);
+    if is_non_project_root(&norm, home_norm) {
+        return None;
+    }
+    if let Some(manual) = longest_manual_root(&norm, home_norm, manual_roots, git_cache) {
+        return Some(manual);
+    }
+    Some(
+        git_cache
+            .entry(norm.clone())
+            .or_insert_with(|| find_git_root(&norm, home_norm))
+            .clone()
+            .unwrap_or(norm),
+    )
+}
+
+/// 对话/会话归属解析：只认本软件已登记的项目根（manual），其余目录（含 Agent
+/// 原生会话的临时工作目录、未登记 git 仓）一律返回 None 归入收件箱，不生成项目卡；
+/// 命中隐藏墓碑根同样返回 None，防止已移除项目复活。
+pub fn resolve_project_root_filtered(
+    workdir: &str,
+    home_norm: &str,
+    manual_roots: &[String],
+    hidden_roots: &[String],
+    git_cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let norm = normalize_path(workdir);
+    if is_non_project_root(&norm, home_norm) {
+        return None;
+    }
+    let root = longest_manual_root(&norm, home_norm, manual_roots, git_cache)?;
+    if hidden_roots.iter().any(|h| h == &root) {
+        return None;
+    }
+    Some(root)
 }
 
 pub fn load_manual_roots(store: &Store) -> Result<Vec<String>, rusqlite::Error> {
-    // 归档的手动根仍参与归属：否则归档一个项目会让其子目录线程散落，取消归档后找不回来
+    // 归档的手动根仍参与归属：否则归档一个项目会让其子目录线程散落，取消归档后找不回来；
+    // 已删除（hidden）的墓碑根不参与归属，让对话自然归入收件箱。
     let mut roots: Vec<String> = store
         .list_project_meta()?
         .into_iter()
-        .filter(|m| m.manual)
+        .filter(|m| m.manual && !m.hidden)
         .map(|m| normalize_path(&m.root_path))
         .collect();
+    // 登记父仓下的 linked worktree（含未单独写 meta 的）也是本软件项目树的合法归属根
+    for root in roots.clone() {
+        if let Ok(wts) = list_git_worktrees(&root) {
+            for w in wts.into_iter().skip(1) {
+                roots.push(w.path);
+            }
+        }
+    }
     roots.sort();
     roots.dedup();
     Ok(roots)
@@ -247,22 +283,17 @@ pub fn list_projects(
     let home_norm = home_normalized();
     let metas = store.list_project_meta()?;
     let mut meta_by_root: HashMap<String, ProjectMeta> = HashMap::new();
-    let mut manual_roots: Vec<String> = Vec::new();
     let mut hidden_roots: Vec<String> = Vec::new();
     for m in metas {
         let root = normalize_path(&m.root_path);
-        if m.manual {
-            manual_roots.push(root.clone());
-        }
         if m.hidden {
             hidden_roots.push(root.clone());
         }
         meta_by_root.insert(root, m);
     }
-    manual_roots.sort();
-    manual_roots.dedup();
     hidden_roots.sort();
     hidden_roots.dedup();
+    let manual_roots = load_manual_roots(store)?;
 
     let mut git_cache: HashMap<String, Option<String>> = HashMap::new();
     let thread_workdirs = store.list_thread_workdir_map()?;
@@ -286,12 +317,12 @@ pub fn list_projects(
 
     let session_stats = store.list_workdir_session_stats()?;
 
-    // 候选项目根 = 非墓碑元数据根 ∪ 有可见线程的根 ∪ 有可见会话的根；
-    // 只剩隐藏线程且未手动添加的根不进主列表（归档全部对话后项目不赖在主列表里）。
-    let mut candidate_roots: HashSet<String> = meta_by_root
-        .keys()
-        .filter(|r| !hidden_roots.contains(r))
-        .cloned()
+    // 候选项目根只取本软件明确登记（manual=1、非墓碑）的项目；
+    // Agent 原生会话与未登记目录的对话只留在时间线/收件箱，不自动派生项目卡。
+    let candidate_roots: HashSet<String> = meta_by_root
+        .iter()
+        .filter(|(r, m)| m.manual && !m.hidden && !hidden_roots.contains(r))
+        .map(|(r, _)| r.clone())
         .collect();
     let mut acc_by_root: HashMap<String, ProjectAcc> = HashMap::new();
     let mut inbox_acc = ProjectAcc::default();
@@ -300,7 +331,6 @@ pub fn list_projects(
         let root = thread_root_by_id.get(&t.id).cloned().flatten();
         match root {
             Some(r) => {
-                candidate_roots.insert(r.clone());
                 let acc = acc_by_root.entry(r).or_default();
                 acc.thread_count += 1;
                 acc.touch(&t.updated_at);
@@ -330,7 +360,6 @@ pub fn list_projects(
 
     for (wd_norm, count, last_at) in &session_stats {
         if let Some(root) = resolve_project_root_filtered(wd_norm, &home_norm, &manual_roots, &hidden_roots, &mut git_cache) {
-            candidate_roots.insert(root.clone());
             let acc = acc_by_root.entry(root).or_default();
             acc.session_count += count;
             acc.touch(last_at);
@@ -388,8 +417,9 @@ pub fn list_projects(
         if wts.len() < 2 {
             continue;
         }
+        // 只由主工作树发起子节点，避免登记过的 linked worktree 先占用 seen_mains
         let main_path = normalize_path(&wts[0].path);
-        if !seen_mains.insert(main_path.clone()) {
+        if main_path != p.root_path || !seen_mains.insert(main_path.clone()) {
             continue;
         }
         for w in wts.iter().skip(1) {
@@ -479,7 +509,7 @@ pub fn list_projects(
     let mut hidden_projects: Vec<Value> = Vec::new();
     // 只展示磁盘上仍存在的已移除项目：已从硬盘删除的项目保留 hidden 墓碑防对话重建幽灵卡片，
     // 但不应继续留在「已移除的项目」恢复列表里。
-    for m in meta_by_root.values().filter(|m| m.hidden) {
+    for m in meta_by_root.values().filter(|m| m.hidden && m.manual) {
         let root = normalize_path(&m.root_path);
         if !Path::new(&root).is_dir() {
             continue;
@@ -988,9 +1018,14 @@ mod tests {
 
         let mut cache = HashMap::new();
         assert_eq!(
-            resolve_project_root(&sub.to_string_lossy(), &home_norm, &[], &mut cache).as_deref(),
+            resolve_project_root(&sub.to_string_lossy(), &home_norm, &[], &mut cache),
+            None,
+            "未登记的 git 仓库子目录不归属任何软件项目"
+        );
+        assert_eq!(
+            resolve_project_root(&sub.to_string_lossy(), &home_norm, &[repo_norm.clone()], &mut cache).as_deref(),
             Some(repo_norm.as_str()),
-            "git 仓库子目录必须归到仓库根"
+            "登记 git 仓库后，其子目录必须归到仓库根"
         );
         assert_eq!(cache.len(), 1, "git 根查找结果写入请求级缓存");
 
@@ -999,8 +1034,14 @@ mod tests {
         make_dir(&wt);
         std::fs::write(wt.join(".git"), "gitdir: /somewhere/gitdir\n").unwrap();
         assert_eq!(
-            resolve_project_root(&wt.to_string_lossy(), &home_norm, &[], &mut cache).as_deref(),
-            Some(normalize_path(&wt.to_string_lossy()).as_str())
+            resolve_project_root(&wt.to_string_lossy(), &home_norm, &[], &mut cache),
+            None,
+            "未登记的 worktree 不归属任何软件项目"
+        );
+        let wt_norm = normalize_path(&wt.to_string_lossy());
+        assert_eq!(
+            resolve_project_root(&wt.to_string_lossy(), &home_norm, &[wt_norm.clone()], &mut cache).as_deref(),
+            Some(wt_norm.as_str())
         );
 
         // 家目录（即使放了 .git）、/、空串、. 都不是项目
@@ -1022,17 +1063,24 @@ mod tests {
             resolve_project_root(&ma.join("other").to_string_lossy(), &home_norm, &manual_roots, &mut cache).as_deref(),
             Some(normalize_path(&ma.to_string_lossy()).as_str())
         );
+        let ma2_norm = normalize_path(&ma2.to_string_lossy());
         assert_eq!(
-            resolve_project_root(&ma2.to_string_lossy(), &home_norm, &manual_roots, &mut cache).as_deref(),
-            Some(normalize_path(&ma2.to_string_lossy()).as_str()),
-            "兄弟目录前缀不能被 manual 根吞并"
+            resolve_project_root(&ma2.to_string_lossy(), &home_norm, &manual_roots, &mut cache),
+            None,
+            "未登记的兄弟目录前缀不能被 manual 根吞并，应进收件箱"
+        );
+        assert_eq!(
+            resolve_project_root(&ma2.to_string_lossy(), &home_norm, &[ma2_norm.clone()], &mut cache).as_deref(),
+            Some(ma2_norm.as_str()),
+            "兄弟目录登记后按精确边界归属自身"
         );
 
-        // 已删除目录的历史 workdir 仍归组到原路径，返回 None 仅限收件箱边界
+        // 已删除目录的历史 workdir 归收件箱；只有登记过对应根才仍归到该根
         let gone = normalize_path(&base.join("gone-nonexistent/sub").to_string_lossy());
+        assert_eq!(resolve_project_root(&gone, &home_norm, &[], &mut cache), None);
         assert_eq!(
-            resolve_project_root(&gone, &home_norm, &[], &mut cache),
-            Some(gone.clone())
+            resolve_project_root(&gone, &home_norm, &[gone.clone()], &mut cache),
+            Some(gone)
         );
     }
 
@@ -1082,11 +1130,16 @@ mod tests {
         let manual_parent_norm = normalize_path(&manual_parent.to_string_lossy());
         store.upsert_project_meta(&meta_for(&manual_parent_norm, true)).unwrap();
 
-        // git 项目（根 + 子目录都有会话/线程）
+        // 已登记的 git 项目（根 + 子目录都有会话/线程）
         let git_repo = dir.path().join("git-proj");
         let git_norm = make_git_repo(&git_repo);
+        store.upsert_project_meta(&meta_for(&git_norm, true)).unwrap();
         let git_sub = git_repo.join("src");
         make_dir(&git_sub);
+
+        // 未登记的 git 仓（Agent 原生会话所在目录）只留在时间线，不生成项目卡
+        let unregistered_repo = dir.path().join("agent-own-repo");
+        let unregistered_norm = make_git_repo(&unregistered_repo);
 
         let home_str = dirs::home_dir().unwrap().to_string_lossy().into_owned();
         let home_norm = normalize_path(&home_str);
@@ -1107,6 +1160,7 @@ mod tests {
         let sessions = vec![
             sample_session("codex", "gs1", &git_sub.to_string_lossy(), "2026-12-24T02:30:00+00:00"),
             sample_session("codex", "gs2", &git_sub.to_string_lossy(), "2026-12-24T02:40:00+00:00"),
+            sample_session("codex", "gs3", &unregistered_norm, "2026-12-24T02:45:00+00:00"),
         ];
         store.replace_source("codex", &sessions, Some("f1"), "t").unwrap();
         store.set_session_hidden("codex", "gs2", true).unwrap();
@@ -1118,11 +1172,12 @@ mod tests {
         ).unwrap();
 
         let manual_roots = load_manual_roots(&store).unwrap();
-        assert_eq!(manual_roots.len(), 2, "load_manual_roots 只返回 manual=true 的根");
+        assert_eq!(manual_roots.len(), 3, "load_manual_roots 只返回 manual=true 的根");
 
         let (projects, inbox, _) = list_projects(&store, None).unwrap();
         assert!(!projects.iter().any(|p| p.root_path == home_norm), "家目录绝不能成为项目");
-        assert_eq!(projects.len(), 3, "两个手动项目（含空项目）+ 一个 git 项目");
+        assert!(!projects.iter().any(|p| p.root_path == unregistered_norm), "未登记的 Agent 仓不能成为项目");
+        assert_eq!(projects.len(), 3, "两个手动项目（含空项目）+ 一个已登记 git 项目");
 
         let p_manual = projects.iter().find(|p| p.root_path == empty_norm).unwrap();
         assert_eq!(p_manual.name, "空项目别名");
@@ -1170,6 +1225,7 @@ mod tests {
         make_dir(&sub);
         make_git_repo(&repo);
         let root = normalize_path(&repo.to_string_lossy());
+        store.upsert_project_meta(&meta_for(&root, true)).unwrap();
         crate::project_memory::ensure_project_memory(&repo);
         std::fs::write(
             repo.join("AGENTS.md"),
@@ -1198,5 +1254,60 @@ mod tests {
         assert!(note.contains("会话 s-native-only"), "包含未关联原生会话标题");
         assert!(!note.contains("会话 s-prev-linked"), "已关联线程的原生会话在摘要中不重复出现");
         assert!(!note.contains("somewhere-else-ctx"), "不含其他项目对话");
+    }
+
+    #[test]
+    fn tmp_session_workdirs_never_create_project_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_dir.path().join("index.sqlite")).unwrap();
+        let tmp_dirs = ["/tmp/mimo-probe/work", "/tmp/acp-steer-probe/wd-kimi-code", "/tmp/.tmpABC123"];
+        for (i, wd) in tmp_dirs.iter().enumerate() {
+            store.create_thread(&thread_row(
+                &format!("th-tmp-{i}"),
+                wd,
+                "2026-12-26T01:00:00+00:00",
+            )).unwrap();
+        }
+        store.replace_source(
+            "kimi-code",
+            &tmp_dirs.iter().enumerate().map(|(i, wd)| {
+                sample_session("kimi-code", &format!("s-tmp-{i}"), wd, "2026-12-26T01:00:00+00:00")
+            }).collect::<Vec<_>>(),
+            Some("f-tmp"),
+            "t",
+        ).unwrap();
+
+        let (projects, inbox, _) = list_projects(&store, None).unwrap();
+        assert!(projects.is_empty(), "Agent 临时目录会话/对话不得生成项目卡");
+        assert_eq!(inbox["thread_count"], tmp_dirs.len() as i64, "未登记目录的对话应归入收件箱");
+
+        let home_norm = home_normalized();
+        let manual_roots = load_manual_roots(&store).unwrap();
+        let mut cache = HashMap::new();
+        for wd in tmp_dirs {
+            assert_eq!(
+                resolve_project_root_filtered(wd, &home_norm, &manual_roots, &[], &mut cache),
+                None,
+                "{wd} 不应归属任何软件项目"
+            );
+        }
+
+        // 登记一个真实项目后，其目录树内的 Agent 原生会话照常计入 session_count
+        let proj = dir.path().join("my-software-project");
+        let sub = proj.join("sub");
+        make_dir(&sub);
+        let proj_norm = normalize_path(&proj.to_string_lossy());
+        store.upsert_project_meta(&meta_for(&proj_norm, true)).unwrap();
+        store.replace_source(
+            "kimi-code",
+            &[sample_session("kimi-code", "s-in-proj", &sub.to_string_lossy(), "2026-12-26T02:00:00+00:00")],
+            Some("f-proj"),
+            "t",
+        ).unwrap();
+        let (projects, _, _) = list_projects(&store, None).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].root_path, proj_norm);
+        assert_eq!(projects[0].session_count, 1, "登记项目内子目录会话仍按目录归并");
     }
 }

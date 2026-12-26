@@ -689,7 +689,7 @@ mod tests {
         let threads = body["threads"].as_array().unwrap();
         assert_eq!(threads.len(), 123, "线程列表不得被旧 100 条硬上限截断");
         let sub_entry = threads.iter().find(|t| t["id"] == "th-sub").unwrap();
-        assert_eq!(sub_entry["project_root"], repo_norm);
+        assert!(sub_entry["project_root"].is_null(), "未登记 git 仓的对话应归收件箱");
         let home_entry = threads.iter().find(|t| t["id"] == "th-home").unwrap();
         assert!(home_entry["project_root"].is_null(), "家目录线程的 project_root 必须为 null");
 
@@ -703,6 +703,9 @@ mod tests {
         assert_eq!(body["project"]["root_path"], repo_norm, "添加 git 子目录应归到 git 仓库根");
         assert_eq!(body["project"]["manual"], true);
         assert_eq!(body["project"]["git_branch"], "dev");
+        let (_, body) = client.get("/api/chat/threads").await;
+        let sub_entry = body["threads"].as_array().unwrap().iter().find(|t| t["id"] == "th-sub").unwrap();
+        assert_eq!(sub_entry["project_root"], repo_norm, "登记项目后，其子目录对话归属到项目根");
 
         let empty_norm = crate::models::normalize_path(&empty_manual.to_string_lossy());
         let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": empty_manual.to_string_lossy(), "name": "空项目" })).await;
@@ -721,22 +724,27 @@ mod tests {
         assert!(projects.iter().any(|p| p["root_path"] == empty_norm), "刚添加的空项目必须立即可见");
         assert!(!projects.iter().any(|p| p["root_path"] == home_norm), "家目录不能出现在项目列表");
         let auto_norm = crate::models::normalize_path(&auto_proj.to_string_lossy());
-        assert!(projects.iter().any(|p| p["root_path"] == auto_norm && p["manual"] == false));
+        assert!(!projects.iter().any(|p| p["root_path"] == auto_norm), "仅由会话/线程自动发现的目录不得成为项目卡");
 
         let (status, body) = client.post("/api/projects/update", serde_json::json!({
             "root_path": auto_norm, "pinned": true, "name": "自动项目改名"
         })).await;
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(body["project"]["manual"], false, "仅改名/置顶不能把自动发现项目变成 manual 根");
-        assert_eq!(body["project"]["pinned"], true);
-        assert_eq!(body["project"]["name"], "自动项目改名");
+        assert_eq!(status, 404, "{body}");
+        assert_eq!(body["code"], "project_not_found");
 
         let (status, body) = client.post("/api/projects/update", serde_json::json!({
-            "root_path": auto_norm, "name": null
+            "root_path": empty_norm, "pinned": true, "name": "空项目改名"
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project"]["pinned"], true);
+        assert_eq!(body["project"]["name"], "空项目改名");
+
+        let (status, body) = client.post("/api/projects/update", serde_json::json!({
+            "root_path": empty_norm, "name": null
         })).await;
         assert_eq!(status, 200);
         assert!(body["project"]["alias"].is_null(), "name 传 null 必须清除别名覆盖");
-        assert_eq!(body["project"]["name"], "auto-proj");
+        assert_eq!(body["project"]["name"], "empty-manual");
 
         let (status, _) = client.post("/api/projects/update", serde_json::json!({
             "root_path": empty_norm, "archived": true
@@ -846,6 +854,8 @@ mod tests {
         runtime.store.create_thread(&proj_test_thread("th-del-root", &repo_norm)).unwrap();
         runtime.store.create_thread(&proj_test_thread("th-del-sub", &sub_str)).unwrap();
         let client = HttpClient::new(runtime.clone()).await;
+        let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": repo_norm })).await;
+        assert_eq!(status, 200, "{body}");
 
         let (status, body) = client.get("/api/projects").await;
         assert_eq!(status, 200);
@@ -1014,6 +1024,11 @@ mod tests {
 
         let client = HttpClient::new(runtime).await;
         let pa = crate::models::normalize_path(&proj_a.to_string_lossy());
+        let pb = crate::models::normalize_path(&proj_b.to_string_lossy());
+        for p in [&pa, &pb] {
+            let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": p })).await;
+            assert_eq!(status, 200, "{body}");
+        }
 
         let (status, body) = client.get(&format!("/api/chat/approvals?project={}", enc(&pa))).await;
         assert_eq!(status, 200, "{body}");
@@ -1069,6 +1084,8 @@ mod tests {
 
         let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, false, true).unwrap());
         let client = HttpClient::new(runtime).await;
+        let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": proj_str })).await;
+        assert_eq!(status, 200, "{body}");
 
         let (status, body) = client.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj_str })).await;
         assert_eq!(status, 200, "{body}");
@@ -1078,6 +1095,14 @@ mod tests {
         let agents = std::fs::read_to_string(proj.join("AGENTS.md")).unwrap();
         assert!(agents.contains("保留我") && agents.contains("session-trail:project-memory begin"));
         assert!(!proj.join("CLAUDE.md").exists(), "自动初始化绝不新建 CLAUDE.md");
+
+        let unregistered = work_root.path().join("unregistered");
+        std::fs::create_dir_all(&unregistered).unwrap();
+        let (status, _) = client.post("/api/chat/new", serde_json::json!({
+            "source": "kimi-code", "workdir": unregistered.to_string_lossy()
+        })).await;
+        assert_eq!(status, 200);
+        assert!(!unregistered.join(".session-trail").exists(), "未登记目录不得写入项目记忆");
 
         let (status, _) = client.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": "/" })).await;
         assert_eq!(status, 200);
@@ -1090,6 +1115,8 @@ mod tests {
         let proj2_str = proj2.to_string_lossy().into_owned();
         let runtime2 = Arc::new(Runtime::start(home.path(), data2.path(), false, false, false).unwrap());
         let client2 = HttpClient::new(runtime2).await;
+        let (status, body) = client2.post("/api/projects/add", serde_json::json!({ "path": proj2_str })).await;
+        assert_eq!(status, 200, "{body}");
         let (status, _) = client2.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj2_str })).await;
         assert_eq!(status, 200);
         assert!(!proj2.join(".session-trail").exists(), "--no-memory 时新建对话也不得创建记忆文件");
@@ -2148,6 +2175,22 @@ for line in sys.stdin:
         let (status, body) = c.post("/api/chat/steer", serde_json::json!({ "thread_id": tid_k, "prompt": "KIMI_QUEUE_B" })).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["steers"].as_array().unwrap().len(), 2, "当前回合未结束时两条都保持排队");
+        let queued_ids: Vec<i64> = body["steers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["message_id"].as_i64())
+            .collect();
+        assert_eq!(queued_ids.len(), 2, "排队项应带落库 message_id 供用户消息去重: {body}");
+        let (_, detail_k0) = c.get(&format!("/api/chat/thread?id={tid_k}")).await;
+        let by_id: std::collections::HashMap<i64, &serde_json::Value> = detail_k0["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_i64().map(|id| (id, m)))
+            .collect();
+        assert_eq!(by_id[&queued_ids[0]]["text"], "KIMI_QUEUE_A");
+        assert_eq!(by_id[&queued_ids[1]]["text"], "KIMI_QUEUE_B");
 
         let full_k = thread_has_assistant_text(&c, &tid_k, "FOLLOWUP:KIMI_QUEUE_A").await.expect("本地排队自动发出并回复");
         // 等二轮收束落盘完
@@ -2376,6 +2419,197 @@ for line in sys.stdin:
         assert_eq!(status, 200);
         let (_, hid2) = c.get(&format!("/api/sessions?hidden=true&workdir_tree={}", proj_norm)).await;
         assert!(!hid2["sessions"].as_array().unwrap().iter().any(|s| s["session_id"] == "native-keep-2"), "默认 hide_native=false 不应隐藏原生会话");
+    }
+
+    #[tokio::test]
+    async fn unregistered_git_repo_and_temporary_handoff_fall_into_inbox() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let unreg_repo = base.path().join("unregistered-git");
+        std::fs::create_dir_all(&unreg_repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&unreg_repo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false), "git init 失败");
+        let handoff = tempfile::tempdir().unwrap();
+        let repo_norm = crate::models::normalize_path(&unreg_repo.to_string_lossy());
+        let handoff_norm = crate::models::normalize_path(&handoff.path().to_string_lossy());
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        runtime.store.replace_source(
+            "kimi-code",
+            &[
+                proj_test_session("native-unreg-git", &repo_norm),
+                proj_test_session("native-tmp-handoff", &handoff_norm),
+            ],
+            Some("fp-separate"),
+            "2026-12-26T00:00:00+00:00",
+        ).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-unreg-git", &repo_norm)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-tmp-handoff", &handoff_norm)).unwrap();
+
+        let client = HttpClient::new(runtime).await;
+
+        let (status, body) = client.get("/api/projects").await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["projects"].as_array().unwrap().is_empty(), "未登记 git 仓与 /tmp 临时目录都不得生成项目卡: {body}");
+        assert_eq!(body["inbox"]["thread_count"], 2, "两条未登记线程都应进入收件箱: {body}");
+        assert!(body["hidden_projects"].as_array().unwrap().is_empty(), "未登记目录不应出现在已移除项目恢复面板");
+
+        let (_, body) = client.get("/api/chat/threads").await;
+        let by_id = |list: &[serde_json::Value], id: &str| -> serde_json::Value {
+            list.iter().find(|t| t["id"] == id).unwrap().clone()
+        };
+        let threads = body["threads"].as_array().unwrap();
+        assert!(by_id(threads, "th-unreg-git")["project_root"].is_null(), "未登记 git 仓线程归收件箱");
+        assert!(by_id(threads, "th-tmp-handoff")["project_root"].is_null(), "临时 handoff 线程归收件箱");
+
+        let (_, body) = client.get("/api/sessions").await;
+        let sids: Vec<&str> = body["sessions"].as_array().unwrap().iter().filter_map(|s| s["session_id"].as_str()).collect();
+        assert!(sids.contains(&"native-unreg-git") && sids.contains(&"native-tmp-handoff"), "Agent 原生会话仍完整保留在时间线: {sids:?}");
+        assert!(!unreg_repo.join(".session-trail").exists(), "未登记目录不得自动写入项目记忆");
+        assert!(!handoff.path().join(".session-trail").exists(), "临时目录不得自动写入项目记忆");
+
+        // 显式登记 git 仓后，其所属线程才归属项目；/tmp handoff 仍留收件箱
+        let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": repo_norm })).await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = client.get("/api/projects").await;
+        assert_eq!(body["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(body["inbox"]["thread_count"], 1, "仅剩 /tmp handoff 线程在收件箱: {body}");
+        let (_, body) = client.get("/api/chat/threads").await;
+        let threads = body["threads"].as_array().unwrap();
+        assert_eq!(by_id(threads, "th-unreg-git")["project_root"], repo_norm);
+        assert!(by_id(threads, "th-tmp-handoff")["project_root"].is_null());
+    }
+
+    #[tokio::test]
+    async fn legacy_manual_zero_meta_is_hidden_from_projects_and_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let legacy_arch = base.path().join("legacy-archived");
+        let legacy_hidden = base.path().join("legacy-hidden");
+        let registered = base.path().join("registered");
+        for dir in [&legacy_arch, &legacy_hidden, &registered] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let legacy_arch_norm = crate::models::normalize_path(&legacy_arch.to_string_lossy());
+        let legacy_hidden_norm = crate::models::normalize_path(&legacy_hidden.to_string_lossy());
+        let registered_norm = crate::models::normalize_path(&registered.to_string_lossy());
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        for (root, archived, hidden, manual) in [
+            (&legacy_arch_norm, true, false, false),
+            (&legacy_hidden_norm, false, true, false),
+            (&registered_norm, false, false, true),
+        ] {
+            let now = crate::store::utc_now();
+            runtime.store.upsert_project_meta(&crate::projects::ProjectMeta {
+                root_path: root.clone(),
+                name: None,
+                pinned: false,
+                archived,
+                default_source: None,
+                manual,
+                hidden,
+                created_at: now.clone(),
+                updated_at: now,
+            }).unwrap();
+        }
+        runtime.store.create_thread(&proj_test_thread("th-legacy-arch", &legacy_arch_norm)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-legacy-hidden", &legacy_hidden_norm)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-registered", &registered_norm)).unwrap();
+
+        let client = HttpClient::new(runtime.clone()).await;
+
+        let (status, body) = client.get("/api/projects").await;
+        assert_eq!(status, 200, "{body}");
+        let roots: Vec<&str> = body["projects"].as_array().unwrap().iter().filter_map(|p| p["root_path"].as_str()).collect();
+        assert_eq!(roots, vec![registered_norm.as_str()], "manual=0 历史归档/隐藏行不得出现在项目列表: {roots:?}");
+        assert_eq!(body["inbox"]["thread_count"], 2, "历史 manual=0 行的线程回到收件箱: {body}");
+        assert!(body["hidden_projects"].as_array().unwrap().is_empty(), "manual=0 的隐藏历史行不得出现在恢复面板: {body}");
+
+        let (_, body) = client.get("/api/chat/threads").await;
+        let threads = body["threads"].as_array().unwrap();
+        assert!(threads.iter().find(|t| t["id"] == "th-legacy-arch").unwrap()["project_root"].is_null());
+        assert!(threads.iter().find(|t| t["id"] == "th-legacy-hidden").unwrap()["project_root"].is_null());
+        assert_eq!(threads.iter().find(|t| t["id"] == "th-registered").unwrap()["project_root"], registered_norm);
+
+        for path in [&legacy_arch_norm, &legacy_hidden_norm] {
+            let (status, body) = client.post("/api/projects/update", serde_json::json!({ "root_path": path, "pinned": true })).await;
+            assert_eq!(status, 404, "{body}");
+            assert_eq!(body["code"], "project_not_found");
+            let (status, body) = client.post("/api/projects/delete", serde_json::json!({ "root_path": path })).await;
+            assert_eq!(status, 404, "{body}");
+        }
+
+        // 重新通过 /api/projects/add 登记历史行即可正常恢复
+        let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": legacy_hidden_norm })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project"]["manual"], true);
+        assert_eq!(runtime.store.get_project_meta(&legacy_hidden_norm).unwrap().unwrap().hidden, false);
+        let (_, body) = client.get("/api/projects").await;
+        assert!(body["projects"].as_array().unwrap().iter().any(|p| p["root_path"] == legacy_hidden_norm), "恢复后项目卡应可见");
+        let (_, body) = client.get("/api/chat/threads").await;
+        assert_eq!(body["threads"].as_array().unwrap().iter().find(|t| t["id"] == "th-legacy-hidden").unwrap()["project_root"], legacy_hidden_norm);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_from_timeline_registers_session_workdir_as_project() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let kimi = bin.join("kimi");
+        std::fs::write(&kimi, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+
+        let data = tempfile::tempdir().unwrap();
+        let handoff_dir = tempfile::tempdir().unwrap();
+        let handoff_norm = crate::models::normalize_path(&handoff_dir.path().to_string_lossy());
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        runtime.store.replace_source(
+            "kimi-code",
+            &[proj_test_session("handoff-src", &handoff_norm)],
+            Some("fpH"),
+            "2026-12-26T00:00:00+00:00",
+        ).unwrap();
+        let client = HttpClient::new(runtime).await;
+
+        let payload = serde_json::json!({
+            "source_session": "kimi-code:handoff-src",
+            "target_source": "kimi-code",
+            "workdir": handoff_norm,
+            "polish": false,
+        });
+        let (status, body) = client.post("/api/chat/handoff", payload.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project_created"], true, "首次交接应自动登记项目: {body}");
+        assert_eq!(body["project_root"], handoff_norm, "{body}");
+        let tid = body["thread"]["id"].as_str().unwrap();
+
+        let (_, body) = client.get("/api/projects").await;
+        let roots: Vec<&str> = body["projects"].as_array().unwrap().iter().filter_map(|p| p["root_path"].as_str()).collect();
+        assert_eq!(roots, vec![handoff_norm.as_str()], "交接后项目列表应出现源会话工作目录项目: {roots:?}");
+        let (_, body) = client.get("/api/chat/threads").await;
+        assert_eq!(body["threads"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["project_root"], handoff_norm);
+        assert!(handoff_dir.path().join(".session-trail/PROJECT.md").is_file(), "交接后项目记忆三件套应落在项目根");
+
+        let (status, body) = client.post("/api/chat/handoff", payload).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project_created"], false, "重复交接同一目录应幂等复用项目");
+        let (_, body) = client.get("/api/projects").await;
+        assert_eq!(body["projects"].as_array().unwrap().len(), 1, "不得重复生成项目卡");
     }
 }
 

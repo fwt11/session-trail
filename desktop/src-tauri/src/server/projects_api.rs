@@ -68,7 +68,7 @@ pub(crate) fn known_project_root(state: &SharedState, raw_root: &str) -> Option<
         .get_project_meta(&norm)
         .ok()
         .flatten()
-        .is_some()
+        .is_some_and(|m| m.manual)
     {
         return Some(norm);
     }
@@ -319,7 +319,7 @@ pub async fn add_project(
 
     let manual = manual_roots(&state);
     let mut git_cache = HashMap::new();
-    let Some(root) = projects::resolve_project_root(&norm, &projects::home_normalized(), &manual, &mut git_cache)
+    let Some(root) = projects::resolve_new_project_root(&norm, &projects::home_normalized(), &manual, &mut git_cache)
     else {
         return invalid();
     };
@@ -373,6 +373,9 @@ pub async fn update_project(
         Ok(meta) => meta,
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "read failed"),
     };
+    if existing.as_ref().is_some_and(|m| !m.manual) {
+        return not_found();
+    }
     if existing.is_none() && summary_for(&state, &root).is_none() && !worktree_child_exists(&state, &root) {
         return not_found();
     }
@@ -460,6 +463,9 @@ pub async fn delete_project(
         Ok(meta) => meta,
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "read failed"),
     };
+    if existing.as_ref().is_some_and(|m| !m.manual) {
+        return not_found();
+    }
     if existing.is_none() && known_project_root(&state, &norm).is_none() {
         return not_found();
     }
@@ -611,6 +617,46 @@ pub fn auto_init_memory_for_workdir(state: &SharedState, workdir: &str) {
     ) {
         crate::project_memory::ensure_project_memory(Path::new(&root));
     }
+}
+
+/// 从时间线交接会话时，把源会话工作目录显式登记为本软件项目（manual=true），
+/// 使交接线程归属该项目而非收件箱；已登记根幂等复用，返回 (项目根, 是否新登记)。
+pub(crate) fn ensure_handoff_project(
+    state: &SharedState,
+    workdir: Option<&str>,
+) -> Option<(String, bool)> {
+    let raw = workdir.map(str::trim).filter(|v| !v.is_empty())?;
+    let norm = normalize_path(raw);
+    let home_norm = projects::home_normalized();
+    if projects::is_non_project_root(&norm, &home_norm) || !Path::new(&norm).is_dir() {
+        return None;
+    }
+    let manual = manual_roots(state);
+    let mut cache = HashMap::new();
+    let root = projects::resolve_new_project_root(&norm, &home_norm, &manual, &mut cache)?;
+    let existing = state.runtime.store.get_project_meta(&root).ok().flatten();
+    if existing.as_ref().is_some_and(|m| m.manual && !m.hidden) {
+        return Some((root, false));
+    }
+    let now = now_iso();
+    let meta = ProjectMeta {
+        root_path: root.clone(),
+        name: existing.as_ref().and_then(|m| m.name.clone()),
+        pinned: existing.as_ref().map(|m| m.pinned).unwrap_or(false),
+        archived: false,
+        default_source: existing.as_ref().and_then(|m| m.default_source.clone()),
+        manual: true,
+        hidden: false,
+        created_at: existing
+            .as_ref()
+            .map(|m| m.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+    if state.runtime.store.upsert_project_meta(&meta).is_err() {
+        return None;
+    }
+    Some((root, true))
 }
 
 /// 供 chat_api 查询项目范围的线程 id 集合（含隐藏线程，避免审批静默丢失）。
@@ -1389,6 +1435,9 @@ pub async fn delete_project_from_disk(
     let Some(meta) = meta else {
         return not_found();
     };
+    if !meta.manual {
+        return not_found();
+    }
     if !meta.hidden && !meta.archived {
         return error_response(
             StatusCode::CONFLICT,

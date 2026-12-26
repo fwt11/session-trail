@@ -844,6 +844,8 @@ pub struct SteerItem {
     pub state: String,
     pub kind: String,
     pub created_at: String,
+    /// 落库的用户消息 id：前端在插话消费前只展示队列卡，不把它重复渲染进聊天历史
+    pub message_id: Option<i64>,
 }
 
 pub struct ChatManager {
@@ -2461,7 +2463,8 @@ impl ChatManager {
         } else {
             Some(Value::Array(user_attachments.clone()))
         };
-        self.store
+        let message_id = self
+            .store
             .append_chat_message(
                 thread_id,
                 "user",
@@ -2481,6 +2484,7 @@ impl ChatManager {
             state: "queued".to_string(),
             kind: "queue_turn".to_string(),
             created_at: crate::store::utc_now(),
+            message_id: Some(message_id),
         };
         self.put_steer_item(item.clone());
 
@@ -6015,6 +6019,19 @@ mod quota_avoid_tests {
         overwrite_fake_agent_echo_prompt(home.path());
         write_stub_exe(home.path(), "mcode");
         let repo = git_repo_dir();
+        let repo_norm = crate::models::normalize_path(&repo.path().to_string_lossy());
+        let now = crate::store::utc_now();
+        manager.store.upsert_project_meta(&crate::projects::ProjectMeta {
+            root_path: repo_norm,
+            name: None,
+            pinned: false,
+            archived: false,
+            default_source: None,
+            manual: true,
+            hidden: false,
+            created_at: now.clone(),
+            updated_at: now,
+        }).unwrap();
         let native_log = repo.path().join("native-kimi.jsonl");
         seed_session_with_log(
             &manager,
