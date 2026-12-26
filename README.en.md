@@ -49,7 +49,7 @@ A local agent workbench: on one side a cross-agent session timeline — it disco
 - **One timeline**: grouped by local date, newest first; filter by today/yesterday/last 7 days, agent, project directory, and title/directory text
 - **Session message viewer**: read the actual messages of a session in the detail dialog (with Markdown rendering), lazily parsed and stored locally only
 - **Full-text search**: a local FTS5 index over message bodies, searchable from the header box with highlighted snippets that jump to the session (falls back to LIKE when FTS5 is unavailable)
-- **In-app chat**: start threads and talk to Kimi Code (`kimi -p`, verified on a real machine), Claude Code (`claude -p`), Codex (`codex exec`) or OpenCode (`opencode run`) with streaming replies; thread history persists, resumes across turns, and can be stopped at any time
+- **In-app chat**: start threads and talk to Kimi Code (`kimi -p`, verified on a real machine), Claude Code (`claude -p`), Codex (`codex exec`), OpenCode (`opencode run`) or MiMo Code (`mimo acp`, verified on a real machine) with streaming replies; thread history persists, resumes across turns, and can be stopped at any time
 - **Chat attachments**: send images and files with a message — zero-copy on the same machine (server-side file browser selects the file, only the path is passed and the agent reads the original), drag/paste/upload auto-saves under `chat_uploads/`; transported via ACP `resource_link`
 - **Live updates**: on Linux, inotify watches the source files and reflects new sessions within seconds (falls back to interval polling automatically)
 - **Work segments**: sessions from the same tool, same directory, within 45 minutes fold into one segment — expandable down to every original session
@@ -68,7 +68,7 @@ A local agent workbench: on one side a cross-agent session timeline — it disco
 | System tray + embedded window | ✅ (native SNI + WebKit2GTK) | planned | planned |
 | Resume original session (verified tools) | ✅ | depends on each agent's CLI availability | same |
 
-Data paths: Windows/macOS locations for the open-source CLIs are confirmed from their sources/docs — Codex (`dirs::home_dir()/.codex`, same layout everywhere), Claude Code (`%USERPROFILE%/.claude`), OpenCode (Windows = `%LOCALAPPDATA%/opencode`, macOS same as Linux), Pi (`~/.pi/agent` everywhere); the adapters also honor their official override vars (`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `OPENCODE_DATA`). Closed-source tools were verified on a real Windows machine via snapshot diffing: Kimi Code, ZCode and MiniMax Code use the exact same layout as Linux (adapters work as-is); DeepSeek on Windows is a desktop product where only the `.dsh/storages` subset applies; CodeBuddy CN stores sessions under `%LOCALAPPDATA%/CodeBuddyExtension/Data` and is not supported yet.
+Data paths: Windows/macOS locations for the open-source CLIs are confirmed from their sources/docs — Codex (`dirs::home_dir()/.codex`, same layout everywhere), Claude Code (`%USERPROFILE%/.claude`), OpenCode (Windows = `%LOCALAPPDATA%/opencode`, macOS same as Linux), Pi (`~/.pi/agent` everywhere); the adapters also honor their official override vars (`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `OPENCODE_DATA`); MiMo Code honors `MIMOCODE_HOME` / `MIMOCODE_DB` and the XDG directory convention (`~/.local/share/mimocode` by default). Closed-source tools were verified on a real Windows machine via snapshot diffing: Kimi Code, ZCode and MiniMax Code use the exact same layout as Linux (adapters work as-is); DeepSeek on Windows is a desktop product where only the `.dsh/storages` subset applies; CodeBuddy CN stores sessions under `%LOCALAPPDATA%/CodeBuddyExtension/Data` and is not supported yet.
 
 ## Supported agents
 
@@ -77,6 +77,7 @@ Data paths: Windows/macOS locations for the open-source CLIs are confirmed from 
 | Kimi Code | ✅ | ✅ | ✅ | ✅ | chat `kimi -p --output-format stream-json` (verified on a real machine, `--session` resume supported) |
 | ZCode | ✅ | ✅ | ✅ | ➖ | **ACP main path** via the community zcode-acp-server driving the official headless `zcode app-server --stdio` (zcode.cjs auto-discovered; verified on a real machine — streaming, session resume, approvals inherit the official harness); bodies read from the CLI db |
 | MiniMax Code | ✅ | ✅ | ➖ | ✅ | bodies read from `local_runtime_message_rows` (msg_type=1 display messages); resume `mcode --session <id>` verified |
+| MiMo Code (Xiaomi mimocode) | ✅ | ✅ | ✅ | ✅ | **ACP main path** (`mimo acp`, probed on a real machine 0.1.18 — loadSession, session/new with model configOptions, session/load resume, session/prompt round trip); one-shot `mimo run --format json` fallback; bodies read from the `mimocode.db` message/part tables; resume `mimo --session <id>` |
 | CodeBuddy | ✅ | ✅ | ➖ | ✅ | bodies read from project JSONL; `ai-title` records serve as native titles; resume `codebuddy --resume <id>` verified |
 | OpenCode | ✅ | ✅ | ✅ | ✅ | chat `opencode run`; resume `opencode --session <id>`, verified |
 | Codex | ✅ | ✅ | ✅ | ➖ | chat `codex exec`; resume needs an interactive directory-trust decision |
@@ -177,7 +178,7 @@ claude / codex / opencode ─▶  ChatManager (argv whitelist) ─▶  subproces
 
 ## Known limitations
 
-- Message viewing covers Kimi Code, ZCode, MiniMax Code, CodeBuddy, OpenCode, Codex, Claude Code and Pi; DeepSeek Harness bodies are zstd-compressed and not parsed under the zero-dependency rule
+- Message viewing covers Kimi Code, ZCode, MiniMax Code, MiMo Code, CodeBuddy, OpenCode, Codex, Claude Code and Pi; DeepSeek Harness bodies are zstd-compressed and not parsed under the zero-dependency rule
 - In-app chat requires the CLI in PATH (kimi / claude / codex / opencode); ZCode, CodeBuddy and MiniMax have no verifiable headless mode yet and fall back to terminal resume
 - Some sessions appear as "Unnamed session", identified by directory and time
 - Adapters target current on-disk formats; tool upgrades may require adapter updates

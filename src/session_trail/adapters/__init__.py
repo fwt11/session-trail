@@ -6,6 +6,7 @@ from .codebuddy import CodeBuddyAdapter
 from .codex import CodexAdapter
 from .deepseek_harness import DeepSeekHarnessAdapter
 from .kimi_code import KimiCodeAdapter
+from .mimo_code import MimoCodeAdapter
 from .minimax_code import MiniMaxCodeAdapter
 from .opencode import OpenCodeAdapter
 from .pi import PiAdapter
@@ -19,6 +20,7 @@ def default_adapters(home: Path) -> list[BaseAdapter]:
         PiAdapter(home),
         DeepSeekHarnessAdapter(home),
         MiniMaxCodeAdapter(home),
+        MimoCodeAdapter(home),
         ZCodeAdapter(home),
         OpenCodeAdapter(home),
         CodexAdapter(home),

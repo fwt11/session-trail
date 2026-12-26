@@ -401,6 +401,76 @@ def _opencode_chat_backend() -> ChatBackend:
     )
 
 
+# --- mimo-code -------------------------------------------------------------
+# `mimo run --format json`：官方无头模式，输出 JSON 事件流（与 opencode 同源）。
+# - text 事件：part.text 是该段完整正文（非增量）→ 整段下发
+# - tool_use 事件：同一 callID 会重复下发 → 按 callID/part.id 去重
+# `mimo acp`：官方 ACP 服务（真机 2026-12-26 探针实证——loadSession=true、
+# session/new 带 configOptions、session/load 可恢复、session/prompt 正常收束）。
+
+
+def _mimo_argv(resume_ref: str | None) -> list[str]:
+    argv = ["mimo", "run", "--format", "json"]
+    if resume_ref:
+        argv += ["--session", resume_ref]
+    return argv
+
+
+class _MimoParser:
+    """`mimo run --format json` 事件解析（每回合独立实例，隔离去重状态）。"""
+
+    def __init__(self) -> None:
+        self._seen_tools: set[str] = set()
+
+    def __call__(self, raw: str) -> ChatEvent | None:
+        value = _json_dict(raw)
+        if value is None:
+            return None
+        kind = value.get("type")
+        part = value.get("part")
+        if not isinstance(part, dict):
+            return None
+        if kind == "text":
+            text = part.get("text")
+            if not isinstance(text, str) or not text:
+                return None
+            return ChatEvent(type="text", text=text)
+        if kind == "tool_use":
+            call_id = part.get("callID") if isinstance(part.get("callID"), str) else ""
+            tool_name = part.get("tool") if isinstance(part.get("tool"), str) else ""
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            status = state.get("status") if isinstance(state.get("status"), str) else "pending"
+            title = state.get("title") if isinstance(state.get("title"), str) else tool_name
+            key = call_id or (part.get("id") if isinstance(part.get("id"), str) else "")
+            if key:
+                if key in self._seen_tools:
+                    return None  # 同一工具调用的重复事件
+                self._seen_tools.add(key)
+            return ChatEvent(
+                type="tool",
+                text="",
+                tool={
+                    "toolCallId": call_id,
+                    "title": title,
+                    "kind": tool_name,
+                    "status": status,
+                },
+            )
+        return None
+
+
+def _mimo_chat_backend() -> ChatBackend:
+    return ChatBackend(
+        executable="mimo",
+        build_argv=_mimo_argv,
+        create_parser=_MimoParser,
+        prompt_via="argv",
+        extra_dirs=(str(Path.home() / ".mimocode" / "bin"),),
+        # `mimo acp`：官方 ACP 服务（真机 2026-12-26 探针实证）。
+        acp_command=("mimo", "acp"),
+    )
+
+
 # --- codebuddy -------------------------------------------------------------
 # 官方 ACP registry 确认：npx @tencent-ai/codebuddy-code --acp，即 CLI 的
 # `codebuddy --acp`（用户已在 Zed 中实测可用）。one-shot 回退为 CC 风格
@@ -581,6 +651,7 @@ CHAT_BACKENDS: dict[str, ChatBackend] = {
     "opencode": _opencode_chat_backend(),
     "kimi-code": _kimi_chat_backend(),
     "minimax-code": _mcode_chat_backend(),
+    "mimo-code": _mimo_chat_backend(),
     "codebuddy": _codebuddy_chat_backend(),
     "zcode": _zcode_chat_backend(),
 }

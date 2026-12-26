@@ -13,7 +13,9 @@ pub struct LaunchResult {
 }
 
 /// 允许恢复启动的 CLI 白名单（对齐 _allowed_executables）
-const ALLOWED_EXECUTABLES: &[&str] = &["kimi", "codebuddy", "mcode", "dst", "pi", "opencode", "codex"];
+const ALLOWED_EXECUTABLES: &[&str] = &[
+    "kimi", "codebuddy", "mcode", "dst", "pi", "opencode", "codex", "mimo",
+];
 
 /// Linux 检测列表（wezterm 优先于 x-terminal-emulator，理由见 Python 注释）
 #[cfg(not(windows))]

@@ -538,6 +538,67 @@ pub fn opencode_parse(raw: &str) -> Option<ChatEvent> {
     Some(ChatEvent::text(format!("{raw}\n"), false, true))
 }
 
+/// mimo 解析器：`mimo run --format json` 的事件流（与 opencode 同源）。
+/// - text 事件：part.text 是该段的完整正文（非增量）→ 整段下发
+/// - tool_use 事件：同一 callID 会重复下发 → 按 callID/part.id 去重
+#[derive(Default)]
+pub struct MimoEventParser {
+    seen_tools: std::collections::HashSet<String>,
+}
+
+impl LineParser for MimoEventParser {
+    fn parse(&mut self, raw: &str) -> Option<ChatEvent> {
+        let value = json_dict(raw)?;
+        let kind = value.get("type").and_then(Value::as_str)?;
+        let part = value.get("part")?;
+        match kind {
+            "text" => {
+                let text = part.get("text").and_then(Value::as_str)?;
+                if text.is_empty() {
+                    return None;
+                }
+                Some(ChatEvent::plain(text.to_string()))
+            }
+            "tool_use" => {
+                let call_id = part.get("callID").and_then(Value::as_str).unwrap_or("");
+                let tool_name = part.get("tool").and_then(Value::as_str).unwrap_or("");
+                let state = part.get("state");
+                let status = state
+                    .and_then(|state| state.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending");
+                let title = state
+                    .and_then(|state| state.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(tool_name);
+                let key = if call_id.is_empty() {
+                    part.get("id").and_then(Value::as_str).unwrap_or("")
+                } else {
+                    call_id
+                };
+                if !key.is_empty() && !self.seen_tools.insert(key.to_string()) {
+                    return None; // 同一工具调用的重复事件
+                }
+                Some(ChatEvent {
+                    kind: "tool".to_string(),
+                    text: String::new(),
+                    session_ref: None,
+                    replace: false,
+                    delta: false,
+                    tool: Some(serde_json::json!({
+                        "toolCallId": call_id,
+                        "title": title,
+                        "kind": tool_name,
+                        "status": status,
+                    })),
+                    config: None,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// zcode one-shot：无 CLI（走 ACP 桥），行全部忽略。
 pub fn zcode_parse(_raw: &str) -> Option<ChatEvent> {
     None
@@ -549,6 +610,10 @@ fn claude_parser_factory() -> Box<dyn LineParser> {
 
 fn codex_parser_factory() -> Box<dyn LineParser> {
     Box::new(CodexEventParser::default())
+}
+
+fn mimo_parser_factory() -> Box<dyn LineParser> {
+    Box::new(MimoEventParser::default())
 }
 
 struct StatelessParser(fn(&str) -> Option<ChatEvent>);
@@ -596,6 +661,16 @@ fn codex_argv(resume_ref: Option<&str>) -> Vec<String> {
 
 fn opencode_argv(resume_ref: Option<&str>) -> Vec<String> {
     let mut argv = svec(&["opencode", "run"]);
+    if let Some(resume_ref) = resume_ref {
+        argv.push("--session".into());
+        argv.push(resume_ref.into());
+    }
+    argv
+}
+
+fn mimo_argv(resume_ref: Option<&str>) -> Vec<String> {
+    // `mimo run --format json`：官方无头模式，输出 JSON 事件流。
+    let mut argv = svec(&["mimo", "run", "--format", "json"]);
     if let Some(resume_ref) = resume_ref {
         argv.push("--session".into());
         argv.push(resume_ref.into());
@@ -785,6 +860,13 @@ pub fn chat_backends() -> HashMap<&'static str, ChatBackend> {
             backend!(
                 "minimax-code", "mcode", PromptVia::Argv, mcode_argv, codex_parser_factory,
                 &[], no_env_extra, Some(&["mcode", "acp"]), no_builder
+            ),
+        ),
+        (
+            "mimo-code",
+            backend!(
+                "mimo-code", "mimo", PromptVia::Argv, mimo_argv, mimo_parser_factory,
+                &["~/.mimocode/bin"], no_env_extra, Some(&["mimo", "acp"]), no_builder
             ),
         ),
         (

@@ -50,7 +50,7 @@ sudo dpkg -i target-v2/session-trail-desktop_*_amd64.deb
 - **统一时间线**：按本地日期分组、按最后活动时间倒序；支持今天/昨天/最近 7 天、Agent、项目目录和标题/目录文本筛选
 - **会话正文查看**：在详情弹窗里直接查看会话消息（支持 Markdown 渲染），按需惰性读取，只落本机
 - **全文检索**：对会话正文建本地 FTS5 索引，顶栏搜索框即输即搜，命中片段高亮并可跳转会话（FTS5 不可用时自动降级 LIKE）
-- **应用内对话**：新建对话线程，与 Kimi Code（`kimi -p`，真机验证）、Claude Code（`claude -p`）、Codex（`codex exec`）、OpenCode（`opencode run`）流式对话；线程历史持久化、可续聊、可随时停止
+- **应用内对话**：新建对话线程，与 Kimi Code（`kimi -p`，真机验证）、Claude Code（`claude -p`）、Codex（`codex exec`）、OpenCode（`opencode run`）、MiMo Code（`mimo acp`，真机验证）流式对话；线程历史持久化、可续聊、可随时停止
 - **对话附件**：图片与文件可作为附件发送——同机零拷贝（服务端文件浏览器选文件，只传路径，agent 直读原文件），拖拽/粘贴/上传自动落盘 `chat_uploads/`；走 ACP `resource_link` 原语
 - **实时更新**：Linux 下用 inotify 监控源文件变化，秒级反映新会话（不可用时自动回退到定时轮询）
 - **工作段折叠**：同一 Agent、同一目录、相邻间隔 ≤45 分钟的会话可折叠为一段，展开仍能定位每个原会话
@@ -68,7 +68,7 @@ sudo dpkg -i target-v2/session-trail-desktop_*_amd64.deb
 | 系统托盘 + 内嵌窗口 | ✅（原生 SNI + WebKit2GTK） | 规划中 | 规划中 |
 | 回到原会话（已验证工具） | ✅ | 取决于该 Agent 的 CLI 是否存在 | 同左 |
 
-数据目录路径：开源工具的 Windows/macOS 路径已按其源码/官方文档确认——Codex（`dirs::home_dir()/.codex`，全平台同布局）、Claude Code（`%USERPROFILE%/.claude`）、OpenCode（Windows = `%LOCALAPPDATA%/opencode`，macOS 同 Linux）、Pi（`~/.pi/agent` 全平台一致）；三者并尊重各自的官方覆盖变量（`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `OPENCODE_DATA`）。闭源五家已在真机 Windows 上用快照对比实测：Kimi Code、ZCode、MiniMax Code 的目录与 Linux 完全一致（适配器直接可用）；DeepSeek 在 Windows 是 desktop 版，仅 `.dsh/storages` 子集可用；CodeBuddy 的 Windows 产品（CodeBuddy CN）改用 `%LOCALAPPDATA%/CodeBuddyExtension/Data` 存储，暂不支持。
+数据目录路径：开源工具的 Windows/macOS 路径已按其源码/官方文档确认——Codex（`dirs::home_dir()/.codex`，全平台同布局）、Claude Code（`%USERPROFILE%/.claude`）、OpenCode（Windows = `%LOCALAPPDATA%/opencode`，macOS 同 Linux）、Pi（`~/.pi/agent` 全平台一致）；三者并尊重各自的官方覆盖变量（`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `OPENCODE_DATA`）；MiMo Code 同样尊重 `MIMOCODE_HOME` / `MIMOCODE_DB` 与 XDG 目录约定（默认 `~/.local/share/mimocode`）。闭源五家已在真机 Windows 上用快照对比实测：Kimi Code、ZCode、MiniMax Code 的目录与 Linux 完全一致（适配器直接可用）；DeepSeek 在 Windows 是 desktop 版，仅 `.dsh/storages` 子集可用；CodeBuddy 的 Windows 产品（CodeBuddy CN）改用 `%LOCALAPPDATA%/CodeBuddyExtension/Data` 存储，暂不支持。
 
 ## 支持的 Agent
 
@@ -77,6 +77,7 @@ sudo dpkg -i target-v2/session-trail-desktop_*_amd64.deb
 | Kimi Code | ✅ | ✅ | ✅ | ✅ | **ACP 主通道**（`kimi acp`，真机全能力实证：流式/思考流/工具步骤/模型与思考强度与模式切换/多轮上下文/会话恢复）；恢复 `kimi --session <id>` |
 | ZCode | ✅ | ✅ | ✅ | ➖ | **ACP 主通道**（社区适配器 `zcode-acp-server` 驱动官方无头 `zcode app-server --stdio`，自动定位桌面 App 内置 zcode.cjs；真机验证：流式/会话恢复/审批继承官方 harness）；正文读 CLI 库 message/part 表 |
 | MiniMax Code | ✅ | ✅ | ✅ | ✅ | **ACP 主通道**（`mcode acp`，官方文档确认 + 客户端链路已验证；本机未装 CLI，真机待验）；正文读 `local_runtime_message_rows`；恢复 `mcode --session <id>` |
+| MiMo Code（小米 mimocode） | ✅ | ✅ | ✅ | ✅ | **ACP 主通道**（`mimo acp`，真机 0.1.18 探针实证：loadSession / session/new 带模型 configOptions / session/load 恢复 / session/prompt 正常收束）；one-shot `mimo run --format json` 回退；正文读 `mimocode.db` 的 message/part 表；恢复 `mimo --session <id>` |
 | CodeBuddy | ✅ | ✅ | ✅ | ✅ | **ACP 主通道**（`codebuddy --acp`，官方 ACP registry 确认，已在 Zed 实测可用；本机未装 CLI，真机待验）；正文读项目 JSONL；`ai-title` 作原生标题；恢复 `codebuddy --resume <id>` |
 | OpenCode | ✅ | ✅ | ✅ | ✅ | **ACP 主通道**（`opencode acp`，v2.4.2 原生支持）；恢复 `opencode --session <id>`，真机验证 |
 | Codex | ✅ | ✅ | ✅ | ➖ | **ACP 主通道**经官方适配器 `@agentclientprotocol/codex-acp`（需 Node）；one-shot `codex exec` 回退；恢复需目录信任决策 |
@@ -177,7 +178,7 @@ claude / codex / opencode ─▶ ChatManager（argv 白名单）─▶ 子进程
 - 应用内对话走 ACP 通道：Kimi Code（真机验证）与 MiniMax Code（官方文档确认）原生支持；ZCode 经社区适配器 zcode-acp-server（真机验证，ZCODE_BIN 自动发现）；Claude Code / Codex 经 npm 适配器接入（需 Node）；CodeBuddy 官方称兼容 ACP 但入口未验证
 - 对话/恢复对 CLI 的探测会自动补全常见安装目录（`~/.kimi-code/bin`、`~/.local/bin`、`~/.opencode/bin` 等）——从桌面图标启动（PATH 不含 shell 配置）也能找到 Agent
 - 交互审批（允许/拒绝卡片）按 ACP `session/request_permission` 协议实现并经合成链路验证；实测 kimi 当前在 default 模式不发起权限请求，触发待上游支持
-- 正文查看支持 Kimi Code、ZCode、MiniMax Code、CodeBuddy、OpenCode、Codex、Claude Code、Pi；DeepSeek Harness 的正文是 zstd 压缩格式，零依赖原则下不解析
+- 正文查看支持 Kimi Code、ZCode、MiniMax Code、MiMo Code、CodeBuddy、OpenCode、Codex、Claude Code、Pi；DeepSeek Harness 的正文是 zstd 压缩格式，零依赖原则下不解析
 - 部分会话只有"未命名会话"，以目录和时间辅助识别
 - 适配器基于当前各工具的本机数据格式，工具升级后可能需要更新
 - "回到工作现场"指原 Agent 会话与目录，不保证恢复未保存的文件或桌面布局

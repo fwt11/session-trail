@@ -201,7 +201,6 @@
   - 与已有「归档」（进「已归档项目」面板、归档本身）区分开：删除把 `projects.hidden=1`、`archived=0`、`pinned=0`，`resolve_project_root_filtered` 对命中墓碑根（含子目录）返回 `None`，因此该项目下所有对话与原生会话自然归入「收件箱」（`project_root=null`）且对话行完整保留；墓碑防止 `.git`/历史会话自动归集把卡片立刻重建（若只 `delete_project_meta` 删元数据行，git 根仍在磁盘、会话统计仍在，下次 `list_projects` 会立刻复活）。
   - 恢复闭环：侧栏底部新增「已移除的项目（N）」面板（`GET /api/projects` 返回 `hidden_projects`）一键「恢复」（`POST /api/projects/delete {root_path, hidden:false}`）；手动「添加项目」选同一目录也会自动 `hidden=false` 恢复。Worktree 磁盘目录删除仍走原 `/api/projects/worktree/remove`（`git worktree remove` 不带 `--force`）不变。
   - 入口：侧栏项目行右侧可见小「删除」按钮（复用 `row-delete-btn` 色系）、右键菜单末项「删除项目」（末项自动 rust 危险色）、项目工作台头部「删除项目」按钮；统一弹确认框说明不删磁盘文件、对话移入收件箱可恢复。
-
 - 2026-12-26 Worktree 展示改为「左树子节点、右栏纯对话」，并修嵌套 worktree 归属与标题污染：
   - 展示模型：`GET /api/projects` 顶层 `projects` 只放非 linked-worktree 项目（已归档的 linked worktree 仍以顶层 `archived=true` 返回供恢复面板展示），每个 `ProjectSummary` 新增 `worktrees: Vec<WorktreeChild>` 子节点数组（含全部 `git worktree list` 的非主工作树，**含未注册进 manual meta 的 worktree**，带 `root_path/branch/head/detached/exists/各计数`）。前端左栏 `merge` 下用 `.project-children` 缩进树线 + `▾/▸` 折叠箭头（`projectState.treeCollapsed`）渲染子节点；右键与项目工作台右侧对话 Tab 顶部的巨大「Worktree 列表」卡片已移除，新建/删除/打开目录入口移到父仓头部/右键菜单与子节点菜单/按钮里。子节点右侧「删除」执行真正的 `worktree/remove`（确认框明确删目录、留分支），与主项目卡片「从列表移除（收件箱兜底可恢复）」区分。worktree 子节点头部提供「在此项目新建对话」与「删除 Worktree」。
   - 归属保持精确到 worktree 自身：`resolve_project_root_filtered` 中若嵌套 `.git`（worktree `.git` 文件）根位于外层 manual 根内部，内嵌 worktree 根优先于外层 manual 前缀，避免未单独注册的 `.worktree/<slug>` 对话被主仓 `manual` 根吞掉。`summary_for` 支持查 worktree 子节点并合成原 `ProjectSummary` 形状（`name="主仓名 / 分支"`、`git_branch` 字段不变，保住 `worktree/add`、`projects/add`、归档等旧 API 契约）；`known_project_root` 白名单同时认树内子 worktree（`/api/open-path`、memory 等接口对未注册 worktree 子节点也可用）。隐藏/已删除项目主仓与归档 worktree 的逻辑保留兼容。
@@ -212,3 +211,10 @@
   - **子进程 TMPDIR 注入**：`ChatManager` 新增 `prepare_scoped_tmp_dir` / `apply_scoped_tmp_env`（FNV-1a 64 位哈希 scope 名映射到 `<data_dir>/tmp/t<hash>`，防 `../` 路径穿越，Unix 权限 0700，同时设 `TMPDIR`/`TEMP`/`TMP`），注入 ACP 线程会话启动、预建会话（`prefetch:<source>`）、one-shot（`thread:<id>`）与 polish（`polish:<workdir>`）。目录刻意放在 `data_dir/tmp` 而**不在 `/tmp` 根下**，避免向上找祖先 `.git` 时遇到 `/tmp` 根目录共享对象。回合结束不删（后台 detached 任务可能仍写），物理删除对话（`delete_thread`）时清理该线程目录；启动时 `start_background` 清一次 mtime 超 24h 的孤儿目录（`file_type().is_dir()` 不跟软链）。
   - **硬性边界说明**：`TMPDIR` 对标准库临时目录接口是进程级默认路径硬生效，但拦不住 shell/代码写死 `/tmp/xxx` 字面量，也拦不住 Codex bwrap 沙箱外壳在 `/tmp` 根建的挂载目标目录（不认 `TMPDIR`）。因此**不**默认给第三方 agent 套 `unshare`（嵌套自家沙箱兼容风险），只对测试命令推荐 `unshare -rm` 私有 `/tmp`（已写进 `AGENTS.md` user-conventions 段，位于托管 marker 之外不会被桥接覆盖）。
   - **`.git` 有效性校验**：`has_valid_dotgit`（目录型 `.git` 必须存在 `HEAD` 文件；文件型 `.git` ≤4KB 且去前导空白后以 `gitdir:` 开头），`find_git_root` 与 `is_git_workdir` 共用——Codex 沙箱留下的**无 HEAD 空 `.git` 占位目录**会被跳过继续向上找合法父仓，即使它闪现也污染不了项目归属。同时把测试里写死的 `/tmp/m-a` 字面量改为测试专属 `base` 临时目录。
+
+- 2026-12-26 新增小米 MiMo 智能体支持，源 id 统一为 `mimo-code`（显示名 "MiMo Code"；图标用品牌橙 #ff6900 的 "MM" 字母徽标，暂不落官方 logo 文件）：
+  - 数据源以 mimocode 自身解析为准：`MIMOCODE_HOME`（必须绝对路径）→ `<home>/data`，否则 `XDG_DATA_HOME`→`<xdg>/mimocode`，否则平台默认（Linux/macOS `~/.local/share/mimocode`，Windows `%LOCALAPPDATA%/mimocode`）；库为 `<data>/mimocode.db`，`MIMOCODE_DB` 可覆盖（绝对路径直接用、相对路径相对 `<data>`）。
+  - 会话口径：`parent_id` 非空 = agent 内部子代理跑出来的子会话 → 不入列表；**消息数为 0 的会话也不入列表**（本应用启动时的 ACP 预建会在用户库里留下空会话行，空会话不是一次对话；用户真发消息后即正常出现）。
+  - 正文口径：只取 `type=text` 且非 `synthetic` 的 part（synthetic 是 CLI 注入的 system-reminder，属系统噪声）；`message.data.role` 只认 user/assistant；无正文的消息不产出气泡。
+  - 应用内对话：ACP 为主通道（`mimo acp`），one-shot `mimo run --format json` 为回退；tool_use 事件按 callID/part.id 去重（同一工具调用会重复下发）。
+  - 恢复与周边：CLI 续接用 `mimo --session <id>`（launcher 白名单放行 `mimo`）；用户技能目录 `~/.config/mimocode/skills`；PATH 探测目录 `~/.mimocode/bin`；交接待办读 mimocode.db 的 todo 表（无 priority 列）。

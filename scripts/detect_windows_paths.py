@@ -39,7 +39,7 @@ HOME = Path(os.environ.get("USERPROFILE") or Path.home())
 APPDATA = Path(os.environ.get("APPDATA") or HOME / "AppData" / "Roaming")
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData" / "Local")
 
-AGENT_NAMES = ("kimi-code", "codebuddy", "minimax-code", "zcode", "deepseek-harness")
+AGENT_NAMES = ("kimi-code", "codebuddy", "minimax-code", "mimo-code", "zcode", "deepseek-harness")
 
 # 各闭源工具的候选目录（Windows 惯例猜测——猜不中没关系，快照对比会兜底）
 CANDIDATES: dict[str, list[str]] = {
@@ -57,6 +57,11 @@ CANDIDATES: dict[str, list[str]] = {
     "minimax-code": [
         ".minimax", "AppData/Roaming/minimax-code", "AppData/Roaming/MiniMax",
         "AppData/Local/MiniMax", "AppData/Local/minimax-code",
+    ],
+    "mimo-code": [
+        ".mimocode", ".mimo",
+        "AppData/Roaming/mimocode", "AppData/Roaming/MiMoCode",
+        "AppData/Local/mimocode", "AppData/Local/MiMoCode",
     ],
     "zcode": [
         ".zcode", "AppData/Roaming/zcode", "AppData/Roaming/ZCode",
@@ -216,7 +221,7 @@ def diff_report(before: dict, after: dict, out_path: Path) -> str:
         groups[group][kind] += 1
         exts[group][Path(key).suffix.lower() or "(无)"] += 1
 
-    keywords = ("kimi", "codebuddy", "minimax", "zcode", "dsh", "deepseek", "mavis")
+    keywords = ("kimi", "codebuddy", "minimax", "mimo", "zcode", "dsh", "deepseek", "mavis")
     def rank(item):
         group_lower = item[0].lower()
         is_agent = any(k in group_lower for k in keywords)

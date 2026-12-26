@@ -13,6 +13,7 @@ pub const AGENT_SKILL_DIRS: &[(&str, &str)] = &[
     ("minimax-code", ".minimax/skills"),
     ("codebuddy", ".codebuddy/skills"),
     ("opencode", ".config/opencode/skills"),
+    ("mimo-code", ".config/mimocode/skills"),
 ];
 
 pub const AGENT_LABELS: &[(&str, &str)] = &[
@@ -22,6 +23,7 @@ pub const AGENT_LABELS: &[(&str, &str)] = &[
     ("minimax-code", "MiniMax Code"),
     ("codebuddy", "CodeBuddy"),
     ("opencode", "OpenCode"),
+    ("mimo-code", "MiMo Code"),
 ];
 
 /// SKILL.md 正文在详情里的最大字符数
