@@ -8,6 +8,10 @@
 
 ## 当前状态
 
+- 2026-12-26：**多 agent 临时目录隔离与 `.git` 有效性加固（本地代码已验证，未打包装机）**——所有 agent ACP/one-shot/polish 子进程注入 `data_dir/tmp` 下独立 `TMPDIR`（0700，非 `/tmp` 根），删对话清理 + 启动清超 24h 孤儿目录；`find_git_root`/`is_git_workdir` 要求目录 `.git` 含 `HEAD`、文件 `.git` 含 `gitdir:`，彻底免疫外部 Codex 沙箱在 `/tmp` 建的无 HEAD 空 `.git` 占位目录；测试固定 `/tmp/m-a` 字面量清理并写入 `AGENTS.md` 非托管约定。125/125 测试、parity、树形与恢复面板浏览器 E2E 全过。
+
+- 2026-12-26：**Worktree 树形侧栏 + 右侧去 Worktree 列表 + 标题污染修复（本地代码已验证，未打包装机）**——左栏主仓 `merge` 唯一顶层卡，`mimo`/`ui` 等全部 linked worktree（含未注册）作为 `worktrees` 子节点缩进挂树下可折叠；右侧对话 Tab 移除大块 Worktree 列表（新建/删除挪到头部/右键与子节点菜单），子节点只显示自己的对话；修嵌套未注册 worktree 被主仓 manual 根吞归属、以及 Codex 回传系统说明前缀 `session_info_update.title` 覆盖用户标题导致「多出陌生对话」观感。隔离命名空间（tmpfs `/tmp` 避开外部 Codex 沙箱挂载闪烁）`cargo test` 122/122 两轮全绿，Chromium 树形与统一恢复面板 E2E 全过。
+
 - 2026-12-26：**项目可见「删除」按钮 + 统一「已归档与已移除」面板（本地 `0.2.29` 已打包装机，未推远端）**——`projects` 增 `hidden` 墓碑列，删除只移除项目卡片、对话与记录归入收件箱、不删磁盘与文件（防 git 自动归集重建）；恢复走左下统一面板或手动添加同目录。三处入口（侧栏行可见删除/右键菜单/头部按钮）+ 确认框。侧栏原「已归档项目」「已归档（对话）」等三个近似面板合并为单一 `#recovery-panel`「已归档与已移除」（内分已归档项目/已移除的项目/已归档对话三个非空才显示的分区，总徽标=三者之和，空则整面板隐藏）。`cargo test` 119/119、parity OK、i18n 496/496；`0.2.29` deb 已 `dpkg -i` 装机（`dpkg -l`/`--version` 均 0.2.29），并对装机二进制 `/usr/bin/session-trail-desktop` 复跑统一面板+项目删除 E2E 与彩色动画 E2E 全过；运行中的旧桌面进程需托盘退出重开生效。
 
 - 2026-12-26：**彩色运行动画与状态条溢出修复（本地 `0.2.28` 已打包装机，未推远端）**——正常回合活跃过程块顶部多色跑马灯流光（`chat-flow-gradient`）+ summary 彩虹 `conic-gradient` 环 + 直播 `in_progress` 工具行柔光扫过与彩虹环（固定 `height:14px`+`border-radius:50%`），回合结束或历史非直播行一律停转；后台状态条非静默底部流光、静默停转；修复 `.composer` Grid 子项 `min-width:auto` 被长预览撑宽轨道（863>781px）导致整条框越界（加 `min-width:0; max-width:100%; overflow:hidden`、按钮 `flex:0 0 auto`、预览限 48 字+ellipsis）。已 `dpkg -i` 装机并通过装机二进制两项 Chromium E2E；运行中的旧桌面进程需托盘退出重开生效。
