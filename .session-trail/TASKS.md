@@ -96,3 +96,4 @@
   - 顺带对齐头部 `session_count` 口径：`list_workdir_session_stats` SQL 加入与 `exclude_linked_threads` 相同的 `NOT EXISTS` 子句（排除可见线程关联的原生会话，不再出现「头部 79 条、列表去重后几十条」的口径不一致）；
   - 测试：101/101 cargo test 全绿（新增 `delete_thread_hide_native_and_session_count_alignment`）；隔离无头真实 Chromium E2E 通过（取消确认不误删、删除刷新列表与 Tab 计数、不复活/隐藏区恢复回主列表、历史直接删除、隐藏计数更新、`⋯` 菜单、英文标签零 pageerror）。
 - [ ] 后续候选：原生会话从项目列表「合并成一条」（点击原生卡片同时可跳转对应应用内线程）；项目内子目录 workdir 新建对话入口；修复既有 CSP 首帧内联脚本拦截与 favicon 404。
+- [x] 换 Agent 上下文地图与首轮内联速览（2026-12-26 完成，本地提交未推送）：`chat/context_map.rs` 生成 `context-map.md` + `session-index.md` + 已缓存干净正文 `.md`；`set_thread_agent` 种子带双附件并累积历任原生底稿（含未扫描入库磁盘兜底与 Kimi `wire.jsonl` 定位）；`begin_turn` 首轮内存内联速览与三件套路径、次轮不重复；`thread-history.md` 不混入种子文字。113/113 cargo test 绿、parity OK、隔离真实 Chromium E2E 全过。发版/装机待用户确认。

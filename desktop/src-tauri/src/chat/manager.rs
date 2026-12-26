@@ -37,6 +37,7 @@ pub const SYSTEM_SEED_NAMES: &[&str] = &[
     "transcript.md",
     "overlay-context.md",
     "thread-history.md",
+    "context-map.md",
 ];
 /// 系统交接提示（起始页 handoff / 会话视图 / 换 Agent）的共同标记：
 /// 这类提示只落库展示、不单独发模型，start_turn 并入 prompt 时靠它识别。
@@ -1242,6 +1243,28 @@ impl ChatManager {
                 handoff_notes.push(seed.text.clone());
             }
         }
+        // 换 Agent 首轮：把资料地图里的内联速览段（最近主线 + 三件套/底稿/索引路径）
+        // 直接拼进发往 agent 的 prompt；只写内存变量、不落 chat_messages，下一轮不再重复。
+        for seed in &pending_seeds {
+            for att in &seed.attachments {
+                if att.get("name").and_then(Value::as_str)
+                    != Some(crate::chat::context_map::CONTEXT_MAP_FILENAME)
+                {
+                    continue;
+                }
+                let Some(path) = att.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(raw) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                if let Some(inline) = crate::chat::context_map::extract_inline_section(&raw) {
+                    if !handoff_notes.contains(&inline) {
+                        handoff_notes.push(inline);
+                    }
+                }
+            }
+        }
         for seed in &pending_seeds {
             for att in &seed.attachments {
                 let Some(name) = att.get("name").and_then(Value::as_str) else {
@@ -1581,32 +1604,80 @@ impl ChatManager {
         values.insert("thinking".to_string(), Value::from(""));
         values.insert("mode".to_string(), Value::from(""));
         let _ = self.store.set_thread_settings(thread_id, &values);
-        // 会话视图自层注入：线程历史物化为只读附件，新 agent 首回合自动并入
+        // 会话视图自层注入：线程历史物化为只读附件 + 资料地图，新 agent 首回合自动并入
         let messages = self
             .store
             .thread_messages(thread_id, 10_000)
             .map_err(|error| ChatError(error.to_string()))?;
-        if messages.iter().any(|message| !message.text.trim().is_empty()) {
-            if let Some(path) = self.write_thread_history(thread_id, &messages, false) {
-                let note = format!(
-                    "你刚接手本线程（此前由 {} 处理）。请先阅读附件 thread-history.md 了解此前对话再继续；不要向用户复述本说明或描述阅读过程，直接给出工作结果。",
-                    thread.source
-                );
-                let _ = self.store.append_chat_message(
-                    thread_id,
-                    "user",
-                    &note,
-                    &crate::store::utc_now(),
-                    Some(&json!([{
-                        "kind": "upload",
-                        "name": "thread-history.md",
-                        "path": path.to_string_lossy(),
-                        "mime": "text/markdown",
-                    }])),
-                    "",
-                    None,
-                );
+        let history_path = self.write_thread_history(thread_id, &messages, false);
+        let project_root = self.project_root_of_workdir(&thread.workdir);
+        let uploads_root = self.uploads_root();
+        let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let map_result = crate::chat::context_map::build_switch_context(
+            &self.store,
+            &crate::chat::context_map::SwitchContextInput {
+                thread_id,
+                workdir: &thread.workdir,
+                project_root: project_root.as_deref(),
+                memory_enabled: self.memory_enabled,
+                home_dir: &home_dir,
+                uploads_root: &uploads_root,
+                messages: &messages,
+                thread_history_path: history_path.clone(),
+                outgoing: Some(crate::chat::context_map::OutgoingSession {
+                    source: thread.source.clone(),
+                    session_id: thread.acp_session_id.clone(),
+                    session_ref: thread.session_ref.clone(),
+                }),
+            },
+        );
+        let map_path = match map_result {
+            Ok(paths) => {
+                crate::logging::info(&format!(
+                    "chat switch-agent context map built: thread={thread_id} map={} index={}",
+                    paths.map_path.display(),
+                    paths.index_path.display()
+                ));
+                Some(paths.map_path)
             }
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "chat switch-agent context map build failed: thread={thread_id} err={error}"
+                ));
+                None
+            }
+        };
+        let mut seed_attachments: Vec<Value> = Vec::new();
+        if let Some(map_path) = map_path {
+            seed_attachments.push(json!({
+                "kind": "upload",
+                "name": crate::chat::context_map::CONTEXT_MAP_FILENAME,
+                "path": map_path.to_string_lossy(),
+                "mime": "text/markdown",
+            }));
+        }
+        if let Some(path) = history_path {
+            seed_attachments.push(json!({
+                "kind": "upload",
+                "name": "thread-history.md",
+                "path": path.to_string_lossy(),
+                "mime": "text/markdown",
+            }));
+        }
+        if !seed_attachments.is_empty() {
+            let note = format!(
+                "你刚接手本线程（此前由 {} 处理）。请先阅读附件 context-map.md（资料地图与记忆/历史索引位置）和 thread-history.md 了解此前对话，并按地图指引检索所需细节后继续；不要向用户复述本说明或描述阅读过程，直接给出工作结果。",
+                thread.source
+            );
+            let _ = self.store.append_chat_message(
+                thread_id,
+                "user",
+                &note,
+                &crate::store::utc_now(),
+                Some(&json!(seed_attachments)),
+                "",
+                None,
+            );
         }
         self.get_thread(thread_id)
     }
@@ -1785,7 +1856,7 @@ impl ChatManager {
         }
         let history: Vec<String> = messages
             .iter()
-            .filter(|message| !message.text.trim().is_empty())
+            .filter(|message| !message.text.trim().is_empty() && !Self::is_system_seed(message))
             .map(|message| {
                 crate::handoff::format_transcript_entry(
                     &message.role,
@@ -4294,7 +4365,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         );
     }
 
-    fn make_manager(home: &Path, data_dir: &Path) -> Arc<ChatManager> {
+    pub(super) fn make_manager(home: &Path, data_dir: &Path) -> Arc<ChatManager> {
         let store = Arc::new(Store::open(&data_dir.join("index.sqlite")).unwrap());
         let manager = ChatManager::new(store, Some(data_dir.join("chat_uploads")), true, false);
         let fake_acp = write_fake_agent(home);
@@ -4319,7 +4390,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             .unwrap()
     }
 
-    async fn wait_turn(
+    pub(super) async fn wait_turn(
         manager: &Arc<ChatManager>,
         task_id: &str,
         timeout_secs: u64,
@@ -4660,7 +4731,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     }
 
     /// 覆写 fake agent：回显收到的完整 prompt 文本（说明/附件路径是否送达）
-    fn overwrite_fake_agent_echo_prompt(home: &Path) {
+    pub(super) fn overwrite_fake_agent_echo_prompt(home: &Path) {
         let script = home.join("bin").join("kimi");
         std::fs::write(
             &script,
@@ -5392,6 +5463,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 #[cfg(test)]
 mod quota_avoid_tests {
     use super::*;
+    use super::e2e_tests::{E2E_MUTEX, make_manager, overwrite_fake_agent_echo_prompt, wait_turn};
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
@@ -5477,5 +5549,191 @@ mod quota_avoid_tests {
         .unwrap();
         let err = manager.pick_available_agent("kimi-code").unwrap_err().to_string();
         assert!(err.contains("rate-limited"), "全受限时给出明确错误：{err}");
+    }
+
+    fn write_stub_exe(home: &Path, name: &str) {
+        let path = home.join("bin").join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn seed_session_with_log(
+        manager: &Arc<ChatManager>,
+        source: &str,
+        session_id: &str,
+        workdir: &Path,
+        log_path: &Path,
+        updated_at: &str,
+    ) {
+        std::fs::write(log_path, "{\"type\":\"raw\"}\n").unwrap();
+        manager
+            .store
+            .replace_source(
+                source,
+                &[crate::models::ActivitySession {
+                    source: source.to_string(),
+                    session_id: session_id.to_string(),
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    updated_at: updated_at.to_string(),
+                    workdir_normalized: crate::models::normalize_path(&workdir.to_string_lossy()),
+                    title: Some(format!("会话-{session_id}")),
+                    title_source: "native".to_string(),
+                    created_at: None,
+                    additions: None,
+                    deletions: None,
+                    files_changed: None,
+                    source_locator: log_path.to_string_lossy().into_owned(),
+                    resume_kind: "cli".to_string(),
+                    resume_ref: Some(session_id.to_string()),
+                    source_missing: false,
+                    archived: false,
+                    adapter_version: 1,
+                    source_fingerprint: "fp".to_string(),
+                    last_scanned_at: updated_at.to_string(),
+                    group_id: None,
+                }],
+                None,
+                updated_at,
+            )
+            .unwrap();
+    }
+
+    fn git_repo_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "git init 失败");
+        dir
+    }
+
+    #[tokio::test]
+    async fn switch_agent_delivers_map_inline_summary_and_attaches_both_files() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        overwrite_fake_agent_echo_prompt(home.path());
+        write_stub_exe(home.path(), "mcode");
+        let repo = git_repo_dir();
+        let native_log = repo.path().join("native-kimi.jsonl");
+        seed_session_with_log(
+            &manager,
+            "kimi-code",
+            "kimi-native-100",
+            repo.path(),
+            &native_log,
+            "2026-12-26T07:00:00+00:00",
+        );
+
+        let thread = manager
+            .create_thread(
+                "kimi-code",
+                Some(&repo.path().to_string_lossy()),
+                None,
+                &Default::default(),
+                false,
+            )
+            .unwrap();
+        manager.store.set_thread_acp_session(&thread.id, Some("kimi-native-100")).unwrap();
+        for (role, text) in [
+            ("user", "需求A-实现徽章功能"),
+            ("assistant", "结论B-已改三处核心文件"),
+        ] {
+            manager
+                .store
+                .append_chat_message(&thread.id, role, text, &crate::store::utc_now(), None, "", None)
+                .unwrap();
+        }
+
+        manager.set_thread_agent(&thread.id, "minimax-code").unwrap();
+        let dir = manager.uploads_root().join(&thread.id);
+        let map_path = dir.join("context-map.md");
+        assert!(map_path.is_file(), "切换后应生成 context-map.md");
+        assert!(dir.join("session-index.md").is_file(), "切换后应生成 session-index.md");
+        let map_text = std::fs::read_to_string(&map_path).unwrap();
+        assert!(map_text.contains(&native_log.to_string_lossy().to_string()), "地图应列当前卸任原生底稿路径");
+
+        let task_id = manager.start_turn(&thread.id, "接着往下做", &[]).unwrap();
+        wait_turn(&manager, &task_id, 30).await;
+        let messages = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let reply1 = messages.iter().filter(|m| m.role == "assistant").last().unwrap().text.clone();
+        assert!(reply1.contains("你刚接手本线程"), "首轮带接手说明：{reply1}");
+        assert!(reply1.contains("context-map.md") && reply1.contains("thread-history.md"), "首轮带两个上下文附件：{reply1}");
+        assert!(reply1.contains("需求A-实现徽章功能") && reply1.contains("结论B-已改三处核心文件"), "首轮 prompt 内联近期主线：{reply1}");
+        let proj_md = repo.path().join(".session-trail").join("PROJECT.md");
+        assert!(proj_md.is_file(), "切换在项目内初始化三件套");
+        assert!(reply1.contains(&proj_md.to_string_lossy().to_string()), "首轮 prompt 内联三件套绝对路径：{reply1}");
+        assert!(reply1.contains(&native_log.to_string_lossy().to_string()), "首轮 prompt 内联原生底稿路径：{reply1}");
+
+        let task2 = manager.start_turn(&thread.id, "第二轮只发原话", &[]).unwrap();
+        wait_turn(&manager, &task2, 30).await;
+        let messages2 = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let reply2 = messages2.iter().filter(|m| m.role == "assistant").last().unwrap().text.clone();
+        assert!(reply2.contains("第二轮只发原话"), "第二轮正常送达用户原话：{reply2}");
+        assert!(!reply2.contains("你刚接手本线程"), "第二轮不再重复接手说明：{reply2}");
+        assert!(!reply2.contains("需求A-实现徽章功能"), "第二轮不再重复内联速览：{reply2}");
+    }
+
+    #[tokio::test]
+    async fn switch_agent_twice_accumulates_native_sources_without_seed_noise() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        overwrite_fake_agent_echo_prompt(home.path());
+        write_stub_exe(home.path(), "mcode");
+        write_stub_exe(home.path(), "codebuddy");
+        let repo = git_repo_dir();
+        let log1 = repo.path().join("native-first-1.jsonl");
+        let log2 = repo.path().join("native-second-2.jsonl");
+        seed_session_with_log(&manager, "kimi-code", "native-first-1", repo.path(), &log1, "2026-12-26T06:00:00+00:00");
+        seed_session_with_log(&manager, "minimax-code", "native-second-2", repo.path(), &log2, "2026-12-26T07:00:00+00:00");
+
+        let thread = manager
+            .create_thread(
+                "kimi-code",
+                Some(&repo.path().to_string_lossy()),
+                None,
+                &Default::default(),
+                false,
+            )
+            .unwrap();
+        manager.store.set_thread_acp_session(&thread.id, Some("native-first-1")).unwrap();
+        manager
+            .store
+            .append_chat_message(&thread.id, "user", "第一轮的问题", &crate::store::utc_now(), None, "", None)
+            .unwrap();
+
+        manager.set_thread_agent(&thread.id, "minimax-code").unwrap();
+        let t1 = manager.start_turn(&thread.id, "第一跳接手后回复", &[]).unwrap();
+        wait_turn(&manager, &t1, 30).await;
+        // 模拟第二任也建立了原生会话（覆盖假 ACP 的 session id 以便映射到底稿文件）
+        manager.store.set_thread_acp_session(&thread.id, Some("native-second-2")).unwrap();
+
+        manager.set_thread_agent(&thread.id, "codebuddy").unwrap();
+        let t2 = manager.start_turn(&thread.id, "第二跳请继续", &[]).unwrap();
+        wait_turn(&manager, &t2, 30).await;
+
+        let dir = manager.uploads_root().join(&thread.id);
+        let map_text = std::fs::read_to_string(dir.join("context-map.md")).unwrap();
+        assert!(map_text.contains(&log1.to_string_lossy().to_string()), "二次切换地图保留第一跳底稿");
+        assert!(map_text.contains(&log2.to_string_lossy().to_string()), "二次切换地图记录第二跳底稿");
+        let hist = std::fs::read_to_string(dir.join("thread-history.md")).unwrap();
+        assert!(!hist.contains("\n\n你刚接手本线程（此前由"), "导出的历史文件不应混入系统接手种子正文：{hist}");
+        assert_eq!(hist.matches("## [用户]").count(), 2, "两条真实用户消息，不含种子用户消息：{hist}");
+
+        let messages = manager.store.thread_messages(&thread.id, 200).unwrap();
+        let reply = messages.iter().filter(|m| m.role == "assistant").last().unwrap().text.clone();
+        assert!(reply.contains("第二跳请继续"), "第三任正常收到用户原话：{reply}");
+        assert!(reply.contains("此前由 minimax-code 处理"), "第三任接手说明显示上一任 agent：{reply}");
+        assert!(reply.contains("context-map.md") && reply.contains("thread-history.md"), "第三任仍拿到最新上下文附件：{reply}");
     }
 }
