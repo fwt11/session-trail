@@ -101,3 +101,5 @@
 - [x] 修复回合外落库回复界面不实时显示（需发消息/重开线程才刷出）：后端透出 `message_id`+`persisted_revision` 且收束先终写落库再移出活动列表；前端抽共享 `renderThreadMessageList` 按指纹增量补显并保留滚动/展开态/文字选区，直播进行中跳过（2026-12-26 已随本地 `0.2.27` 打包装机并提交本地 commit，未推远端）。验证：后端 TDD 1 新测、`cargo test` 118/118、`PARITY OK`、真实 Chromium E2E 正向（中途自动补显+原地更新同一行+滚动/展开保留+收束终写耗时刷新）与反向对照（旧 0.2.26 装机二进制库里有、DOM 里没有）双过。
 
   - 装机补充：`0.2.27` deb 已 `dpkg -i` 覆盖安装，装机二进制 `/usr/bin/session-trail-desktop` 隔离复跑子 agent 图标 E2E 与回合外自动补显 E2E 全部通过。
+- [x] 正常回合彩色运行动画与后台状态条长预览溢出修复（已随本地 `0.2.28` 打包装机并提交，未推远端）：①用户要求彩色跑马灯等活泼效果，改为活跃过程块 `data-running="1"` 顶部多色流动光带（`chat-flow-gradient`）+ summary `conic-gradient` 彩虹环 + 直播 `.chat-step:has(.status-in_progress)` 行柔光扫过与彩虹图标环（注意须设 `height:14px` 和 `border-radius:50%` 防 `font-size:0` 高度塌陷与方框）；回合结束或非直播行一律停动画。②后台状态条非静默时底部加彩色流动光带，静默 `is-quiet` 停止；③长预览撑破根因是 `.composer` Grid 子项 `min-width:auto` 撑宽轨道（863>781px），加 `min-width:0; max-width:100%; overflow:hidden`、按钮 `flex:0 0 auto`、预览限 48 字+ellipsis。真实 Chromium 计算样式断言与局部截图已核。
+  - 装机验证：`0.2.28` deb 已 `dpkg -i` 覆盖安装（`dpkg -l`/`--version` 均为 0.2.28），装机二进制 `/usr/bin/session-trail-desktop` 隔离复跑彩色运行动画/状态条边界 E2E 与回合外自动补显 E2E 全部通过。
