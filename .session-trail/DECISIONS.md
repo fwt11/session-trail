@@ -218,3 +218,5 @@
   - 正文口径：只取 `type=text` 且非 `synthetic` 的 part（synthetic 是 CLI 注入的 system-reminder，属系统噪声）；`message.data.role` 只认 user/assistant；无正文的消息不产出气泡。
   - 应用内对话：ACP 为主通道（`mimo acp`），one-shot `mimo run --format json` 为回退；tool_use 事件按 callID/part.id 去重（同一工具调用会重复下发）。
   - 恢复与周边：CLI 续接用 `mimo --session <id>`（launcher 白名单放行 `mimo`）；用户技能目录 `~/.config/mimocode/skills`；PATH 探测目录 `~/.mimocode/bin`；交接待办读 mimocode.db 的 todo 表（无 priority 列）。
+
+- 2026-12-26 测试锁教训（实证根因）：`manager::e2e_tests::make_manager` 内部会调 `setup_env` 直接 `set_var("PATH", ...)` 改进程全局 PATH——**任何调用 `make_manager` / `setup_env` 的测试必须全程持有 `E2E_MUTEX`**。本次新写的 `per_thread_tmp_dir...` 单测没拿锁就调 `make_manager`，几毫秒结束释放 `TempDir` 删掉自己的 `<home>/bin` 后，全局 PATH 残留为已删除目录，把并行跑的 `switch_agent_seed...` 测试砸出 `pick_available_agent` 候选为空 `executable not found`（本地概率低、CI 上 3 次挂 2 次）。排查方法论：本机 2 核/最小 PATH 模拟均不复现时，用临时 draft PR 分支在真实 CI 环境打 `eprintln!` 探针（打印失败瞬间 PATH 与文件元数据），一轮即定位是「PATH 指向已不存在的临时目录」，避免盲目改锁顺序猜测。临时 PR 与分支已清理。

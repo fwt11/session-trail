@@ -8,6 +8,8 @@
 
 ## 当前状态
 
+- 2026-12-26：**`main` 已推送远端 `fwt11/session-trail` 且最终 HEAD 远端 CI 全绿**——先推 `8769982`（含 MiMo 合并、worktree 树形、临时隔离与本地 0.2.30 bump，未打新 tag、远端 Release 仍 0.2.22），其 CI 暴露我们新增的 `per_thread_tmp_dir` 单测漏拿 `E2E_MUTEX` 调 `make_manager` 锁外改全局 PATH、删除临时目录后残留死 PATH 致并行测试偶发失败；用临时 draft PR 探针在真实 CI 打印 PATH 定位实证后修复（补锁），诊断 PR/分支已删，修复提交 `8049866` 推上 `main` 后远端 Linux+Windows CI 全绿（Cargo test 127/127、build、冒烟、parity、Windows check 全过）。本地随后仅追加本条记忆提交。
+
 - 2026-12-26：**本地 `main` 已推送远端 `origin/main`（`fwt11/session-trail`），远端 CI 绿**——合并后的 `0.2.30` 本地代码连同本地打包 bump 与项目记忆共 28 个提交推送（`3b06295..173244e main -> main`），未打新 tag、未触发新 GitHub Release（远端 Release 仍 `desktop-v0.2.22`，应用内更新检查不受影响）。首次 push CI 中 Windows 编译门绿、Linux 仅 `switch_agent_seed_delivered_after_config_probe` 偶发报 `executable not found`（`pick_available_agent` 候选为空；本地干净环境 3 轮全量 127/127 不复现），`gh run rerun --failed` 重跑后 Linux 全绿、parity 冒烟通过；本地 Windows 交叉 `cargo check` 亦通过。推送前曾因本机交叉 target 目录把我们的测试临时产物叠加写满 32G tmpfs `/tmp`，已清理本次会话自建测试临时目录，腾出至 ~11% 占用。
 
 - 2026-12-26：**合并 mimo 分支 + worktree 树形 + 临时目录隔离三合一随本地 `0.2.30` 打包装机（未推远端）**——本地 `main` 合并 `mimo` 分支（提交 `9f62e2b`，含 MiMo 适配器 `mimocode.db` + `mimo acp` ACP 主通道 + `mimo run` 回退 + 前端徽标），记忆三件套冲突按双方并集保留。合并后按 CI 同款在私有 `/tmp` 命名空间验证：`cargo test` 127/127、build、无头冒烟 API、`PARITY OK: 4 sessions identical`、i18n 497/497。版本号本地 bump 至 `0.2.30` 后 `dpkg -i` 装机（`dpkg -l`/`--version` 均 0.2.30），并对装机二进制跑过 worktree 树形 E2E、统一恢复面板/项目删除 E2E，另用真实库临时副本验证老库迁移（补 `hidden` 列、对话与消息行数无损、`/api/projects` 带 `worktrees`/`hidden_projects`、status sources 含 `mimo-code` `kind=ok` 扫到 6 条）。注意：MiMo 默认模型 `alibaba-cn/xiaomi/mimo-v2.6-pro-ultraspeed` 401，聊天需在模型选择器切 `xiaomi-token-plan-cn/...`（详见 TASKS 遗留项）。运行中的旧桌面进程需托盘退出重开切到 0.2.30。
