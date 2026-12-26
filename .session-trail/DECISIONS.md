@@ -196,3 +196,8 @@
   - 根因：Kimi 在后台任务完成时以 `prompt.steered` 结束当前 `session/prompt`（`turn.ended`）并立刻自起内部新回合（turn 2）继续干活；我们后端把 turn 1 判为 `end_turn` 关 SSE，把 turn 2 全量归入 `PostTurnActivity` 落独立 assistant 行；前端 4s 轮询 `loadChatActivity` 只更新横幅/图标/徽标，从不重拉消息列表，只有 `selectThread` 或用户发消息才拉。
   - 后端信号与顺序：`PostTurnActivity` 新增 `persisted_revision`（每次成功新增/原地更新落库 +1），`/api/chat/activity` 与 `post_turn_status` 透出 `message_id`、`persisted_revision`；收束（600s 静默）改为先在锁外 `finalize_chat_message` 终写落库、再比对 `started_at`/`last_update` 未变才从活动表移除（`flush_post_turn_activities_with_idle`），消除「活动已消失但库行未终写」窗口。
   - 前端增量补显：`selectThread` 的消息构建循环抽成共享 `renderThreadMessageList`（own 节点带 `data-message-id`，并写 `container.dataset.messagesFingerprint`）；`syncPostTurnMessagesToView` 只针对当前查看线程在 `persisted_revision`/`message_id` 变化或 `active→消失` 时调 `refreshThreadMessagesFromPostTurn`（拉 `/api/chat/thread`、按消息指纹去重后才重建 DOM），保留 `<details>` 展开态、非贴底滚动位置（贴底才跟底）与用户文字选区；`chatState.streams[threadId]` 直播进行中或切走时跳过。不调用 `selectThread` 以免重置审批卡、header 与强制滚底。
+
+- 2026-12-26 项目「删除」语义：仅移除项目卡片归属（`projects.hidden` 墓碑），绝不删磁盘目录/代码/对话/原生会话文件：
+  - 与已有「归档」（进「已归档项目」面板、归档本身）区分开：删除把 `projects.hidden=1`、`archived=0`、`pinned=0`，`resolve_project_root_filtered` 对命中墓碑根（含子目录）返回 `None`，因此该项目下所有对话与原生会话自然归入「收件箱」（`project_root=null`）且对话行完整保留；墓碑防止 `.git`/历史会话自动归集把卡片立刻重建（若只 `delete_project_meta` 删元数据行，git 根仍在磁盘、会话统计仍在，下次 `list_projects` 会立刻复活）。
+  - 恢复闭环：侧栏底部新增「已移除的项目（N）」面板（`GET /api/projects` 返回 `hidden_projects`）一键「恢复」（`POST /api/projects/delete {root_path, hidden:false}`）；手动「添加项目」选同一目录也会自动 `hidden=false` 恢复。Worktree 磁盘目录删除仍走原 `/api/projects/worktree/remove`（`git worktree remove` 不带 `--force`）不变。
+  - 入口：侧栏项目行右侧可见小「删除」按钮（复用 `row-delete-btn` 色系）、右键菜单末项「删除项目」（末项自动 rust 危险色）、项目工作台头部「删除项目」按钮；统一弹确认框说明不删磁盘文件、对话移入收件箱可恢复。
