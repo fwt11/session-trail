@@ -477,8 +477,13 @@ pub fn list_projects(
         "last_activity_at": inbox_acc.last_activity_at,
     });
     let mut hidden_projects: Vec<Value> = Vec::new();
+    // 只展示磁盘上仍存在的已移除项目：已从硬盘删除的项目保留 hidden 墓碑防对话重建幽灵卡片，
+    // 但不应继续留在「已移除的项目」恢复列表里。
     for m in meta_by_root.values().filter(|m| m.hidden) {
         let root = normalize_path(&m.root_path);
+        if !Path::new(&root).is_dir() {
+            continue;
+        }
         let name = m
             .name
             .clone()
@@ -578,6 +583,101 @@ pub fn list_git_branches(root: &str) -> Vec<String> {
         .filter(|s| !s.is_empty() && !s.starts_with('-'))
         .map(String::from)
         .collect()
+}
+
+/// Worktree 删除前的安全检查结论：未提交/未跟踪文件 + 尚未合并到主分支的提交。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorktreeSafetyCheck {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub dirty: bool,
+    pub dirty_count: usize,
+    pub dirty_files: Vec<String>,
+    pub unmerged: bool,
+    pub unmerged_count: i64,
+    pub main_branch: Option<String>,
+    pub needs_confirm: bool,
+}
+
+/// 检查 worktree 的未提交改动，以及其 HEAD 相对主分支是否还有未合并提交。
+/// 主分支取主工作树当前检出分支（分离 HEAD 时依次回退 main/master，最后用主工作树 HEAD 提交）。
+fn main_branch_and_tip(main_root: &str) -> (Option<String>, Option<String>) {
+    let branch = run_git_lines(main_root, &["symbolic-ref", "--short", "HEAD"])
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .next()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| {
+            for candidate in ["main", "master"] {
+                if run_git_lines(main_root, &["rev-parse", "--verify", "--quiet", candidate])
+                    .is_ok()
+                {
+                    return Some(candidate.to_string());
+                }
+            }
+            None
+        });
+    let ref_name = branch.as_deref().unwrap_or("HEAD");
+    let tip = run_git_lines(main_root, &["rev-parse", "--verify", "--quiet", ref_name])
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .next()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+        });
+    (branch, tip)
+}
+
+pub fn check_worktree_safety(
+    main_root: &str,
+    wt: &WorktreeEntry,
+) -> WorktreeSafetyCheck {
+    let wt_root = wt.path.as_str();
+    let status_lines: Vec<String> = run_git_lines(
+        wt_root,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(|l| l.chars().take(160).collect())
+    .collect();
+    let dirty_count = status_lines.len();
+    let dirty = dirty_count > 0;
+    let dirty_files: Vec<String> = status_lines.into_iter().take(30).collect();
+
+    let (main_branch, main_tip) = main_branch_and_tip(main_root);
+    let unmerged_count = main_tip
+        .as_deref()
+        .and_then(|tip| {
+            let range = format!("{tip}..HEAD");
+            run_git_lines(wt_root, &["rev-list", "--count", &range])
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+    let unmerged = unmerged_count > 0;
+
+    WorktreeSafetyCheck {
+        path: wt.path.clone(),
+        branch: wt.branch.clone(),
+        head: wt.head.clone(),
+        dirty,
+        dirty_count,
+        dirty_files,
+        unmerged,
+        unmerged_count,
+        main_branch,
+        needs_confirm: dirty || unmerged,
+    }
 }
 
 /// linked worktree（目录下是 .git 文件而非目录）默认显示「主仓名 / 分支」，便于在侧栏区分。

@@ -1685,6 +1685,7 @@ div.hidden-main { cursor: default; }
 }
 .hidden-meta { font-size: 11px; color: var(--muted); }
 .hidden-restore { font-size: 11.5px; white-space: nowrap; }
+.hidden-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 
 /* ---- 消息时间行：用户=发送时间；助手=结束时间+耗时 ---- */
 
@@ -1788,7 +1789,7 @@ div.hidden-main { cursor: default; }
   box-shadow: 0 30px 100px rgba(23, 38, 33, .25);
 }
 .confirm-dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
-.confirm-dialog p { margin: 0 0 16px; font-size: 13px; line-height: 1.7; }
+.confirm-dialog p { margin: 0 0 16px; font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .search-hit.is-highlighted { background: var(--paper-deep); outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 

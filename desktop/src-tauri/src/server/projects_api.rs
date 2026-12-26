@@ -90,6 +90,130 @@ fn worktree_child_exists(state: &SharedState, root: &str) -> bool {
     list.iter().any(|p| p.worktrees.iter().any(|w| w.root_path == root))
 }
 
+/// 解析并白名单校验目标路径必须是该仓库已注册的非主 worktree。
+fn resolve_registered_worktree(
+    root: &str,
+    raw_target: &str,
+) -> Result<(String, usize, Vec<projects::WorktreeEntry>), Response> {
+    if raw_target.len() > 1000 || !Path::new(raw_target).is_absolute() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_worktree_path",
+            "worktree path must be absolute",
+        ));
+    }
+    let target_norm = normalize_path(raw_target);
+    let list = projects::list_git_worktrees(root)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, "worktree_list_failed", &e))?;
+    let Some(pos) = list.iter().position(|w| w.path == target_norm) else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "not_registered_worktree",
+            "path is not a registered worktree of this repository",
+        ));
+    };
+    if pos == 0 {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "cannot_remove_main_worktree",
+            "refusing to remove the main working tree",
+        ));
+    }
+    Ok((target_norm, pos, list))
+}
+
+fn confirmation_required(check: &projects::WorktreeSafetyCheck) -> Response {
+    let mut response = (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "status": "error",
+            "code": "worktree_needs_confirmation",
+            "message": "worktree has uncommitted changes or commits not merged into the main branch; confirm before deleting from disk",
+            "check": check,
+        })),
+    )
+        .into_response();
+    super::embed::apply_security_headers(response.headers_mut());
+    response
+}
+
+async fn run_worktree_remove(
+    main_root: &str,
+    target_norm: &str,
+    force: bool,
+    dirty: bool,
+) -> Result<(), Response> {
+    let mut args: Vec<&str> = vec!["-C", main_root, "worktree", "remove"];
+    if force && dirty {
+        args.push("--force");
+    }
+    args.push(target_norm);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new("git")
+            .args(&args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output(),
+    )
+    .await;
+    let output = match run {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worktree_remove_failed",
+                &e.to_string(),
+            ))
+        }
+        Err(_) => {
+            return Err(error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "worktree_remove_timeout",
+                "git worktree remove timed out",
+            ))
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("git worktree remove failed");
+        let msg: String = msg.chars().take(300).collect();
+        return Err(error_response(StatusCode::CONFLICT, "worktree_remove_failed", &msg));
+    }
+    Ok(())
+}
+
+/// 物理删除项目后保留 hidden 墓碑（只墓碑、不删元数据行）：其下历史对话仍归收件箱，
+/// 不会因可见线程残留的 workdir 重新归集出幽灵项目卡片。
+fn tombstone_project(state: &SharedState, root: &str) {
+    let now = now_iso();
+    let prefix = format!("{root}/");
+    let metas = state.runtime.store.list_project_meta().unwrap_or_default();
+    for m in metas {
+        let norm = normalize_path(&m.root_path);
+        if norm != root && !norm.starts_with(&prefix) {
+            continue;
+        }
+        let tomb = ProjectMeta {
+            root_path: norm,
+            name: m.name,
+            pinned: false,
+            archived: false,
+            default_source: m.default_source,
+            manual: m.manual,
+            hidden: true,
+            created_at: m.created_at,
+            updated_at: now.clone(),
+        };
+        if let Err(e) = state.runtime.store.upsert_project_meta(&tomb) {
+            crate::logging::warn(&format!("project disk delete: tombstone failed error={e}"));
+        }
+    }
+}
+
 fn summary_for(state: &SharedState, root: &str) -> Option<ProjectSummary> {
     let (list, _, _) =
         projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref()).ok()?;
@@ -1163,6 +1287,36 @@ pub async fn add_worktree(
     }
 }
 
+/// GET /api/projects/worktree/check?root_path=<repo>&path=<worktree>
+/// 删除前检查：未提交/未跟踪文件 + 尚未合并到主分支的提交，供前端决定是否二次确认。
+pub async fn check_worktree(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = super::api::parse_query(raw.as_deref());
+    let Some(root_raw) = query.get("root_path").and_then(|v| v.first()).map(String::as_str) else {
+        return invalid();
+    };
+    let Some(root) = known_project_root(&state, root_raw) else {
+        return not_found();
+    };
+    if !projects::is_git_workdir(&root) {
+        return error_response(StatusCode::BAD_REQUEST, "not_git_repo", "not a git repository");
+    }
+    let Some(raw_target) = query.get("path").and_then(|v| v.first()).map(String::as_str) else {
+        return invalid();
+    };
+    let (target_norm, pos, list) = match resolve_registered_worktree(&root, raw_target) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let main_root = normalize_path(&list[0].path);
+    let check = projects::check_worktree_safety(&main_root, &list[pos]);
+    json_response(serde_json::json!({ "path": target_norm, "check": check }))
+}
+
+/// POST /api/projects/worktree/remove { root_path, path, force?=false }
+/// 有未提交改动或未合并提交时必须 force=true（用户已确认）才能从硬盘删除。
 pub async fn remove_worktree(
     State(state): State<SharedState>,
     Json(body): Json<Value>,
@@ -1179,61 +1333,122 @@ pub async fn remove_worktree(
     if !projects::is_git_workdir(&root) {
         return error_response(StatusCode::BAD_REQUEST, "not_git_repo", "not a git repository");
     }
+    let force = match payload.get("force") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return invalid(),
+    };
     let Some(raw_target) = payload.get("path").and_then(Value::as_str).map(str::trim) else {
         return invalid();
     };
-    if raw_target.len() > 1000 || !Path::new(raw_target).is_absolute() {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_worktree_path", "worktree path must be absolute");
+    let (target_norm, pos, list) = match resolve_registered_worktree(&root, raw_target) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let main_root = normalize_path(&list[0].path);
+    let check = projects::check_worktree_safety(&main_root, &list[pos]);
+    if check.needs_confirm && !force {
+        return confirmation_required(&check);
     }
-    let target_norm = normalize_path(raw_target);
-    let list = match projects::list_git_worktrees(&root) {
-        Ok(list) => list,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, "worktree_list_failed", &e),
-    };
-    let Some(pos) = list.iter().position(|w| w.path == target_norm) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "not_registered_worktree",
-            "path is not a registered worktree of this repository",
-        );
-    };
-    if pos == 0 {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "cannot_remove_main_worktree",
-            "refusing to remove the main working tree",
-        );
+    if let Err(resp) = run_worktree_remove(&main_root, &target_norm, force, check.dirty).await {
+        return resp;
     }
 
-    let run = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        tokio::process::Command::new("git")
-            .args(["-C", root.as_str(), "worktree", "remove", target_norm.as_str()])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output(),
-    )
-    .await;
-    let output = match run {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "worktree_remove_failed", &e.to_string()),
-        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "worktree_remove_timeout", "git worktree remove timed out"),
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("git worktree remove failed");
-        let msg: String = msg.chars().take(300).collect();
-        return error_response(StatusCode::CONFLICT, "worktree_remove_failed", &msg);
-    }
-
-    if let Err(e) = state.runtime.store.delete_project_meta(&target_norm) {
-        crate::logging::warn(&format!("worktree remove: delete project meta failed path={target_norm} error={e}"));
-    }
+    tombstone_project(&state, &target_norm);
     json_response(serde_json::json!({
         "removed": true,
         "path": target_norm,
+        "check": check,
+    }))
+}
+
+/// POST /api/projects/delete-disk { root_path, force?=false }
+/// 仅允许把「已归档」或「已移除」的项目从硬盘永久删除；活动项目需先归档/移除。
+/// linked worktree 走 git worktree remove 并复用安全确认门禁，其余目录直接 remove_dir_all。
+pub async fn delete_project_from_disk(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(payload) = body.as_object() else {
+        return invalid();
+    };
+    let Some(raw_root) = payload.get("root_path").and_then(Value::as_str).map(str::trim) else {
+        return invalid();
+    };
+    if raw_root.is_empty() || raw_root.len() > 1000 || !Path::new(raw_root).is_absolute() {
+        return invalid();
+    }
+    let root = normalize_path(raw_root);
+    if projects::is_non_project_root(&root, &projects::home_normalized()) {
+        return not_found();
+    }
+    let meta = match state.runtime.store.get_project_meta(&root) {
+        Ok(meta) => meta,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "read failed"),
+    };
+    let Some(meta) = meta else {
+        return not_found();
+    };
+    if !meta.hidden && !meta.archived {
+        return error_response(
+            StatusCode::CONFLICT,
+            "project_not_archived_or_removed",
+            "archive or remove the project before deleting it from disk",
+        );
+    }
+    let force = match payload.get("force") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return invalid(),
+    };
+
+    let existed = Path::new(&root).is_dir();
+    if projects::is_git_workdir(&root) {
+        if let Ok(list) = projects::list_git_worktrees(&root) {
+            let main_root = normalize_path(&list[0].path);
+            match list.iter().position(|w| w.path == root) {
+                Some(0) if list.len() > 1 => {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "main_worktree_with_linked",
+                        "remove linked worktrees before deleting the main working tree",
+                    );
+                }
+                Some(pos) if pos > 0 => {
+                    let check = projects::check_worktree_safety(&main_root, &list[pos]);
+                    if check.needs_confirm && !force {
+                        return confirmation_required(&check);
+                    }
+                    if let Err(resp) = run_worktree_remove(&main_root, &root, force, check.dirty).await {
+                        return resp;
+                    }
+                    tombstone_project(&state, &root);
+                    return json_response(serde_json::json!({
+                        "deleted": true,
+                        "path": root,
+                        "existed": existed,
+                        "worktree": true,
+                        "check": check,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    if existed {
+        if let Err(e) = tokio::fs::remove_dir_all(Path::new(&root)).await {
+            return error_response(
+                StatusCode::CONFLICT,
+                "disk_delete_failed",
+                &format!("failed to delete directory: {e}"),
+            );
+        }
+    }
+    tombstone_project(&state, &root);
+    json_response(serde_json::json!({
+        "deleted": true,
+        "path": root,
+        "existed": existed,
+        "worktree": false,
     }))
 }

@@ -193,6 +193,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/projects/add", post(projects_api::add_project))
         .route("/api/projects/update", post(projects_api::update_project))
         .route("/api/projects/delete", post(projects_api::delete_project))
+        .route("/api/projects/delete-disk", post(projects_api::delete_project_from_disk))
         .route("/api/projects/memory", get(projects_api::get_memory))
         .route("/api/projects/memory/init", post(projects_api::init_memory))
         .route(
@@ -204,6 +205,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/projects/tasks/dispatch", post(projects_api::dispatch_project_task))
         .route("/api/projects/memory/organize", post(projects_api::organize_memory))
         .route("/api/projects/worktree/list", get(projects_api::list_worktrees))
+        .route("/api/projects/worktree/check", get(projects_api::check_worktree))
         .route("/api/projects/worktree/add", post(projects_api::add_worktree))
         .route("/api/projects/worktree/remove", post(projects_api::remove_worktree))
         .route("/api/chat/steer", post(chat_api::chat_steer))
@@ -1687,16 +1689,18 @@ for l in sys.stdin:
         assert_eq!(status, 400, "未注册的目录不得通过 worktree remove 删除");
         assert!(stray.join("keep.txt").exists());
 
-        // 3. 有未提交修改的 worktree：git 拒绝（409），目录与项目登记保留
+        // 3. 有未提交修改的 worktree：拒绝并要求用户确认（409 + check），目录与项目登记保留
         let (status, body) = c.post("/api/projects/worktree/remove", serde_json::json!({
             "root_path": repo_norm, "path": wt_dirty_norm
         })).await;
         assert_eq!(status, 409, "含未提交改动的 worktree 应拒绝且不强删: {body}");
+        assert_eq!(body["code"], "worktree_needs_confirmation");
+        assert_eq!(body["check"]["dirty"], true);
         assert!(!body["message"].as_str().unwrap_or("").is_empty());
         assert!(wt_dirty.exists());
         assert!(rt.store.get_project_meta(&wt_dirty_norm).unwrap().is_some());
 
-        // 4. 干净 worktree：移除目录、保留分支、清理 projects 元数据
+        // 4. 干净 worktree：移除目录、保留分支、保留 hidden 墓碑防幽灵卡片
         let (status, body) = c.post("/api/projects/worktree/remove", serde_json::json!({
             "root_path": repo_norm, "path": wt_clean_norm
         })).await;
@@ -1710,10 +1714,228 @@ for l in sys.stdin:
                 .success(),
             "移除 worktree 不应删除分支"
         );
-        assert!(rt.store.get_project_meta(&wt_clean_norm).unwrap().is_none(), "已移除 worktree 的 projects 元数据应清理");
+        assert_eq!(rt.store.get_project_meta(&wt_clean_norm).unwrap().unwrap().hidden, true);
         let (_, plist) = c.get("/api/projects").await;
         let roots: Vec<&str> = plist["projects"].as_array().unwrap().iter().filter_map(|p| p["root_path"].as_str()).collect();
         assert!(!roots.contains(&wt_clean_norm.as_str()), "侧栏项目列表不应残留已移除 worktree 卡片");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_check_and_confirmation_gate_for_uncommitted_and_unmerged() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_out = |cwd: &std::path::Path, args: &[&str]| -> std::io::Result<std::process::Output> {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+        };
+        let must_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_out(cwd, args).unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        must_git(&repo, &["init", "-b", "main"]);
+        must_git(&repo, &["config", "user.email", "t@example.com"]);
+        must_git(&repo, &["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        must_git(&repo, &["add", "."]);
+        must_git(&repo, &["commit", "-m", "init"]);
+
+        let wt_clean = base.path().join("wt-clean");
+        let wt_dirty = base.path().join("wt-dirty");
+        let wt_unmerged = base.path().join("wt-unmerged");
+        must_git(&repo, &["worktree", "add", "-b", "feat-clean", wt_clean.to_str().unwrap()]);
+        must_git(&repo, &["worktree", "add", "-b", "feat-dirty", wt_dirty.to_str().unwrap()]);
+        must_git(&repo, &["worktree", "add", "-b", "feat-unmerged", wt_unmerged.to_str().unwrap()]);
+        std::fs::write(wt_dirty.join("README.md"), "uncommitted\n").unwrap();
+        std::fs::write(wt_dirty.join("new.txt"), "untracked\n").unwrap();
+        std::fs::write(wt_unmerged.join("feature.txt"), "committed\n").unwrap();
+        must_git(&wt_unmerged, &["add", "."]);
+        must_git(&wt_unmerged, &["commit", "-m", "feature not merged"]);
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        let repo_norm = crate::models::normalize_path(&repo.to_string_lossy());
+        let wt_clean_norm = crate::models::normalize_path(&wt_clean.to_string_lossy());
+        let wt_dirty_norm = crate::models::normalize_path(&wt_dirty.to_string_lossy());
+        let wt_unmerged_norm = crate::models::normalize_path(&wt_unmerged.to_string_lossy());
+        let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": repo_norm })).await;
+        assert_eq!(status, 200);
+
+        let check = |target: String| {
+            let c = &c;
+            let repo_norm = &repo_norm;
+            async move {
+                let (status, body) = c.get(&format!(
+                    "/api/projects/worktree/check?root_path={}&path={}",
+                    urlencoding_lite(repo_norm),
+                    urlencoding_lite(&target)
+                )).await;
+                assert_eq!(status, 200, "{body}");
+                assert_eq!(body["path"], target);
+                body
+            }
+        };
+
+        let clean = check(wt_clean_norm.clone()).await;
+        assert_eq!(clean["check"]["dirty"], false);
+        assert_eq!(clean["check"]["unmerged"], false);
+        assert_eq!(clean["check"]["needs_confirm"], false);
+        assert_eq!(clean["check"]["main_branch"], "main");
+
+        let dirty = check(wt_dirty_norm.clone()).await;
+        assert_eq!(dirty["check"]["dirty"], true);
+        assert!(dirty["check"]["dirty_count"].as_u64().unwrap() >= 2);
+        assert!(dirty["check"]["dirty_files"].as_array().unwrap().iter().any(|f| f.as_str().unwrap_or("").contains("README.md")));
+        assert_eq!(dirty["check"]["unmerged"], false);
+        assert_eq!(dirty["check"]["needs_confirm"], true);
+
+        let unmerged = check(wt_unmerged_norm.clone()).await;
+        assert_eq!(unmerged["check"]["dirty"], false);
+        assert_eq!(unmerged["check"]["unmerged"], true);
+        assert_eq!(unmerged["check"]["unmerged_count"], 1);
+        assert_eq!(unmerged["check"]["needs_confirm"], true);
+
+        // 未确认：脏 worktree 与未合并 worktree 都拒绝强删（409 + 检查结论）
+        for target in [&wt_dirty_norm, &wt_unmerged_norm] {
+            let (status, body) = c.post("/api/projects/worktree/remove", serde_json::json!({
+                "root_path": repo_norm, "path": target
+            })).await;
+            assert_eq!(status, 409, "需用户确认的 worktree 不得直接删除: {body}");
+            assert_eq!(body["code"], "worktree_needs_confirmation");
+            assert_eq!(body["check"]["needs_confirm"], true);
+        }
+        assert!(wt_dirty.exists() && wt_unmerged.exists());
+
+        // 用户确认后允许强删（未提交改动与未合并提交丢失，分支保留）
+        for (target, branch) in [(&wt_dirty_norm, "feat-dirty"), (&wt_unmerged_norm, "feat-unmerged")] {
+            let (status, body) = c.post("/api/projects/worktree/remove", serde_json::json!({
+                "root_path": repo_norm, "path": target, "force": true
+            })).await;
+            assert_eq!(status, 200, "用户确认后应允许删除: {body}");
+            assert_eq!(body["removed"], true);
+            assert!(!std::path::Path::new(target).exists());
+            assert!(git_out(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).unwrap().status.success());
+        }
+        // 干净且已合并的 worktree 无需 force
+        let (status, _) = c.post("/api/projects/worktree/remove", serde_json::json!({
+            "root_path": repo_norm, "path": wt_clean_norm
+        })).await;
+        assert_eq!(status, 200);
+        assert!(!wt_clean.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_delete_from_disk_archived_removed_and_worktree_guards() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let git_out = |cwd: &std::path::Path, args: &[&str]| -> std::io::Result<std::process::Output> {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+        };
+        let must_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_out(cwd, args).unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+
+        // 1. 普通项目：必须先归档或移除才能从硬盘删除
+        let plain = base.path().join("plain-project");
+        std::fs::create_dir_all(plain.join(".session-trail")).unwrap();
+        std::fs::write(plain.join(".session-trail/PROJECT.md"), "# 项目\n").unwrap();
+        std::fs::write(plain.join("keep.txt"), "data\n").unwrap();
+        let plain_norm = crate::models::normalize_path(&plain.to_string_lossy());
+        let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": plain_norm })).await;
+        assert_eq!(status, 200);
+        rt.store.create_thread(&proj_test_thread("th-plain", &plain_norm)).unwrap();
+
+        let (status, body) = c.post("/api/projects/delete-disk", serde_json::json!({ "root_path": plain_norm })).await;
+        assert_eq!(status, 409, "活动项目不得直接从硬盘删除: {body}");
+        assert_eq!(body["code"], "project_not_archived_or_removed");
+        assert!(plain.join("keep.txt").exists());
+
+        // 归档后物理删除：目录消失，无幽灵项目卡片，对话移到收件箱
+        let (status, _) = c.post("/api/projects/update", serde_json::json!({ "root_path": plain_norm, "archived": true })).await;
+        assert_eq!(status, 200);
+        let (status, body) = c.post("/api/projects/delete-disk", serde_json::json!({ "root_path": plain_norm })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["deleted"], true);
+        assert_eq!(body["worktree"], false);
+        assert!(!plain.exists(), "归档项目应从硬盘删除");
+        let (_, plist) = c.get("/api/projects").await;
+        assert!(!plist["projects"].as_array().unwrap().iter().any(|p| p["root_path"] == plain_norm));
+        assert!(!plist["hidden_projects"].as_array().unwrap().iter().any(|p| p["root_path"] == plain_norm));
+        let (_, tlist) = c.get("/api/chat/threads").await;
+        let t = tlist["threads"].as_array().unwrap().iter().find(|t| t["id"] == "th-plain").unwrap();
+        assert!(t["project_root"].is_null(), "删盘后对话应归收件箱且保留");
+
+        // 2. 已移除（hidden）项目同样可从硬盘删除
+        let removed = base.path().join("removed-project");
+        std::fs::create_dir_all(&removed).unwrap();
+        std::fs::write(removed.join("file.txt"), "x\n").unwrap();
+        let removed_norm = crate::models::normalize_path(&removed.to_string_lossy());
+        let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": removed_norm })).await;
+        assert_eq!(status, 200);
+        let (status, _) = c.post("/api/projects/delete", serde_json::json!({ "root_path": removed_norm })).await;
+        assert_eq!(status, 200);
+        let (status, body) = c.post("/api/projects/delete-disk", serde_json::json!({ "root_path": removed_norm })).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!removed.exists());
+
+        // 3. 主工作树含 linked worktree 时禁止整仓删盘；linked worktree 需过风险确认门禁
+        let repo = base.path().join("main-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        must_git(&repo, &["init", "-b", "main"]);
+        must_git(&repo, &["config", "user.email", "t@example.com"]);
+        must_git(&repo, &["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        must_git(&repo, &["add", "."]);
+        must_git(&repo, &["commit", "-m", "init"]);
+        let wt = repo.join(".worktree/feat-x");
+        let wt_norm = crate::models::normalize_path(&wt.to_string_lossy());
+        must_git(&repo, &["worktree", "add", "-b", "feat-x", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("dirty.txt"), "uncommitted\n").unwrap();
+        let repo_norm = crate::models::normalize_path(&repo.to_string_lossy());
+        for p in [&repo_norm, &wt_norm] {
+            let (status, _) = c.post("/api/projects/add", serde_json::json!({ "path": p })).await;
+            assert_eq!(status, 200);
+        }
+        let (status, _) = c.post("/api/projects/update", serde_json::json!({ "root_path": repo_norm, "archived": true })).await;
+        assert_eq!(status, 200);
+        let (status, body) = c.post("/api/projects/delete-disk", serde_json::json!({ "root_path": repo_norm })).await;
+        assert_eq!(status, 409, "存在 linked worktree 的主工作树不得直接删盘: {body}");
+        assert_eq!(body["code"], "main_worktree_with_linked");
+        assert!(repo.exists() && wt.exists());
+
+        let (status, _) = c.post("/api/projects/update", serde_json::json!({ "root_path": wt_norm, "archived": true })).await;
+        assert_eq!(status, 200);
+        let (status, body) = c.post("/api/projects/delete-disk", serde_json::json!({ "root_path": wt_norm })).await;
+        assert_eq!(status, 409, "有未提交文件的归档 worktree 仍需二次确认: {body}");
+        assert_eq!(body["code"], "worktree_needs_confirmation");
+        assert_eq!(body["check"]["dirty"], true);
+        assert!(wt.exists());
+        let (status, body) = c.post("/api/projects/delete-disk", serde_json::json!({ "root_path": wt_norm, "force": true })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["worktree"], true);
+        assert!(!wt.exists(), "归档 worktree 确认后应从硬盘删除");
+        assert!(repo.exists(), "主工作树不得被连带删除");
+        assert!(git_out(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/feat-x"]).unwrap().status.success());
     }
 
     #[cfg(unix)]

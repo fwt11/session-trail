@@ -135,6 +135,7 @@ impl Turn {
                     "type": "system",
                     "code": event.get("code").cloned().unwrap_or(Value::Null),
                     "title": event.get("title").cloned().unwrap_or(Value::Null),
+                    "n": event.get("n").cloned().unwrap_or(Value::Null),
                     "text": text,
                 }));
             }
@@ -6446,5 +6447,20 @@ for line in sys.stdin:
         assert_eq!(last.id, mid);
         assert!(last.text.contains("POST_PART_ONE") && last.text.contains("POST_PART_TWO"));
         assert!(last.duration_ms.is_some(), "收束终写应已写入 duration_ms");
+    }
+
+    #[test]
+    fn system_block_preserves_stall_seconds_for_static_rerender() {
+        let turn = Turn::new();
+        turn.emit(json!({
+            "type": "system",
+            "code": "stream_stall",
+            "n": 120,
+            "text": "已 120 秒无流式更新，agent 可能仍在后台执行长任务。",
+        }));
+        let blocks = turn.blocks.lock().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["code"].as_str(), Some("stream_stall"));
+        assert_eq!(blocks[0]["n"].as_u64(), Some(120), "落库块必须保留秒数，否则重渲染显示为「已 秒」");
     }
 }

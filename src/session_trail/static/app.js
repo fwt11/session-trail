@@ -1980,6 +1980,7 @@ function renderProjectHiddenPanel() {
       element("span", "hidden-title", item.name),
       element("span", "hidden-meta", item.root_path),
     );
+    const actions = element("span", "hidden-actions");
     const restore = element("button", "text-button hidden-restore", t("project.restore_item"));
     restore.type = "button";
     restore.addEventListener("click", async () => {
@@ -1996,7 +1997,12 @@ function renderProjectHiddenPanel() {
         showToast(error.payload?.message || t("project.save_failed"));
       }
     });
-    row.append(main, restore);
+    const delDisk = element("button", "text-button hidden-restore row-delete-btn", t("project.delete_from_disk"));
+    delDisk.type = "button";
+    delDisk.title = item.root_path;
+    delDisk.addEventListener("click", () => deleteProjectFromDiskFlow(item.root_path, item.name).catch(() => {}));
+    actions.append(restore, delDisk);
+    row.append(main, actions);
     list.append(row);
   }
   syncRecoveryPanelVisibility();
@@ -2017,10 +2023,16 @@ function renderProjectArchivePanel() {
       element("span", "hidden-meta", project.root_path),
     );
     main.addEventListener("click", () => openProject(project.root_path).catch(() => {}));
+    const actions = element("span", "hidden-actions");
     const restore = element("button", "text-button hidden-restore", t("project.unarchive"));
     restore.type = "button";
     restore.addEventListener("click", () => updateProjectMeta(project.root_path, { archived: false }).catch(() => {}));
-    row.append(main, restore);
+    const delDisk = element("button", "text-button hidden-restore row-delete-btn", t("project.delete_from_disk"));
+    delDisk.type = "button";
+    delDisk.title = project.root_path;
+    delDisk.addEventListener("click", () => deleteProjectFromDiskFlow(project.root_path, project.name).catch(() => {}));
+    actions.append(restore, delDisk);
+    row.append(main, actions);
     list.append(row);
   }
   syncRecoveryPanelVisibility();
@@ -2181,16 +2193,64 @@ function makeWorktreeChildItem(parent, wt) {
   return row;
 }
 
+function worktreeRiskLines(check) {
+  if (!check) return "";
+  const lines = [];
+  if (check.dirty) {
+    const files = (check.dirty_files || []).slice(0, 3).join("、");
+    lines.push(t("project.wt_dirty_risk", {
+      n: check.dirty_count ?? (check.dirty_files || []).length,
+      files: files || "...",
+    }));
+  }
+  if (check.unmerged) {
+    lines.push(t("project.wt_unmerged_risk", {
+      n: check.unmerged_count ?? 0,
+      branch: check.main_branch || "HEAD",
+    }));
+  }
+  return lines.join("\n");
+}
+
+function worktreeRiskMessage(check) {
+  return t("project.wt_risk_confirm", {
+    path: check.path || "",
+    risks: worktreeRiskLines(check),
+  });
+}
+
 async function removeWorktreeFlow(parentRoot, wtPath) {
   if (!(await confirmDialog(t("project.wt_remove_confirm", { path: wtPath })))) return;
+  let check = null;
   try {
-    await api("/api/projects/worktree/remove", {
-      method: "POST",
-      body: JSON.stringify({ root_path: parentRoot, path: wtPath }),
-    });
+    const result = await api(`/api/projects/worktree/check?root_path=${encodeURIComponent(parentRoot)}&path=${encodeURIComponent(wtPath)}`);
+    check = result.check || null;
   } catch (error) {
-    showToast(error.payload?.message || t("project.wt_remove_failed"));
+    showToast(error.payload?.message || t("project.wt_check_failed"));
     return;
+  }
+  const force = Boolean(check?.needs_confirm);
+  if (force && !(await confirmDialog(worktreeRiskMessage(check)))) return;
+  const doRemove = async (ack) => api("/api/projects/worktree/remove", {
+    method: "POST",
+    body: JSON.stringify({ root_path: parentRoot, path: wtPath, force: ack }),
+  });
+  try {
+    await doRemove(force);
+  } catch (error) {
+    // 检查到检查之间目录状态可能变化：后端返回 409 + 最新检查结论，再向用户确认一次
+    if (error.payload?.code === "worktree_needs_confirmation" && error.payload.check) {
+      if (!(await confirmDialog(worktreeRiskMessage(error.payload.check)))) return;
+      try {
+        await doRemove(true);
+      } catch (retryError) {
+        showToast(retryError.payload?.message || t("project.wt_remove_failed"));
+        return;
+      }
+    } else {
+      showToast(error.payload?.message || t("project.wt_remove_failed"));
+      return;
+    }
   }
   await Promise.all([loadProjects(), loadChatThreads()]);
   if (projectState.selectedRoot === wtPath) {
@@ -2519,6 +2579,39 @@ async function deleteProjectByRoot(root, name) {
     await openProject(next ? next.root_path : "none");
   }
   showToast(t("project.deleted_toast"));
+}
+
+async function deleteProjectFromDiskFlow(root, name) {
+  if (!root || root === "none") return;
+  const label = name || projectDisplayName(root) || root;
+  if (!(await confirmDialog(t("project.delete_from_disk_confirm", { name: label, path: root })))) return;
+  const doDelete = async (force) => api("/api/projects/delete-disk", {
+    method: "POST",
+    body: JSON.stringify({ root_path: root, force }),
+  });
+  try {
+    await doDelete(false);
+  } catch (error) {
+    // 归档/移除的 linked worktree 同样要过未提交/未合并检查，风险需二次确认
+    if (error.payload?.code === "worktree_needs_confirmation" && error.payload.check) {
+      if (!(await confirmDialog(worktreeRiskMessage(error.payload.check)))) return;
+      try {
+        await doDelete(true);
+      } catch (retryError) {
+        showToast(retryError.payload?.message || t("project.disk_delete_failed"));
+        return;
+      }
+    } else {
+      showToast(error.payload?.message || t("project.disk_delete_failed"));
+      return;
+    }
+  }
+  await Promise.all([loadProjects(), loadChatThreads()]);
+  if (projectState.selectedRoot === root && chatState.mode === "project") {
+    const next = projectState.projects.find((p) => !p.archived && p.root_path !== root);
+    await openProject(next ? next.root_path : "none");
+  }
+  showToast(t("project.disk_deleted_toast", { name: label }));
 }
 
 async function archiveProjectByRoot(root) {
@@ -4099,15 +4192,14 @@ async function selectThread(threadId) {
 function renderThreadMessageList(container, thread, result) {
   const underlay = Array.isArray(result.underlay) ? result.underlay : [];
   const ownMessages = Array.isArray(result.messages) ? result.messages : [];
+  // 顺序以落库顺序为准（/api/chat/thread 的 messages 是 ORDER BY id）：
+  // assistant 行的 created_at 在回合收束时会被改写成"完成时刻"用于显示，
+  // 若按 created_at 排序，长回合会被排到中途用户插话之后。underlay 属于
+  // 本线程之前的会话视图，固定排在最前并以分割线隔开。
   const merged = [
     ...underlay.map((item) => ({ ...item, kind: "underlay", ts: item.timestamp || "" })),
     ...ownMessages.map((item) => ({ ...item, kind: "own", ts: item.created_at || "" })),
-  ].sort((a, b) => {
-    const at = Date.parse(a.ts) || 0;
-    const bt = Date.parse(b.ts) || 0;
-    if (at !== bt) return at < bt ? -1 : 1;
-    return a.kind === "underlay" ? -1 : 1;
-  });
+  ];
   const frag = document.createDocumentFragment();
   let dividerDone = !underlay.length;
   let prevSpeaker = null;
@@ -5083,6 +5175,7 @@ function renderBlocksInto(blocksHost, blocks, { streaming = false } = {}) {
 
 function makeAssistantBlocksNode(blocks, { streaming = false, agent = null, showMeta = true, ts = "", durationMs = null } = {}) {
   const node = element("div", `chat-msg role-assistant${streaming ? " is-streaming" : ""}`);
+  if (streaming) node.dataset.liveStream = "1";
   if (agent && showMeta) {
     const meta = element("div", "chat-msg-meta");
     meta.append(makeToolMark(agent));
@@ -5093,6 +5186,13 @@ function makeAssistantBlocksNode(blocks, { streaming = false, agent = null, show
   node.append(blocksHost);
   if (!streaming && ts) node.append(makeMsgTimeLine("assistant", ts, durationMs));
   return node;
+}
+
+// 直播气泡的稳定锚点：用户插话时会在直播气泡后面追加用户气泡，
+// 此时 ".chat-msg.is-streaming:last-of-type" 会失效（不再是最后一个 div），
+// 导致后续每个流式事件都新建气泡并把累计 blocks 整段重复渲染到插话之后。
+function liveStreamBubble(container) {
+  return container.querySelector('.chat-msg.is-streaming[data-live-stream="1"]');
 }
 
 // 流式事件按线程路由：累计进该线程的 stream.blocks 缓冲，只有"正在查看这个线程"
@@ -5119,7 +5219,7 @@ function handleChatEvent(threadId, event) {
       showToast(systemNoteText(event));
       return;
     }
-    const bubble = container.querySelector(".chat-msg.is-streaming:last-of-type");
+    const bubble = liveStreamBubble(container);
     if (bubble) {
       const blocksHost = bubble.querySelector(".chat-msg-blocks");
       if (blocksHost) renderBlocksInto(blocksHost, stream.blocks, { streaming: true });
@@ -5144,7 +5244,7 @@ function handleChatEvent(threadId, event) {
     }
     appendStreamBlock(stream.blocks, event);
     if (!displayed) return;
-    let bubble = container.querySelector(".chat-msg.is-streaming:last-of-type");
+    let bubble = liveStreamBubble(container);
     if (!bubble) {
       const thread = chatState.threads.find((item) => item.id === threadId);
       bubble = makeAssistantBlocksNode(stream.blocks, {
@@ -5161,9 +5261,10 @@ function handleChatEvent(threadId, event) {
   }
   if (event.type === "error") {
     if (displayed) {
-      const bubble = container.querySelector(".chat-msg.is-streaming:last-of-type");
+      const bubble = liveStreamBubble(container);
       if (bubble) {
         bubble.classList.remove("is-streaming");
+        delete bubble.dataset.liveStream;
         const blocksHost = bubble.querySelector(".chat-msg-blocks");
         if (blocksHost) renderBlocksInto(blocksHost, stream.blocks, { streaming: false });
       }
@@ -5176,9 +5277,10 @@ function handleChatEvent(threadId, event) {
   }
   if (event.type === "done") {
     if (displayed) {
-      const bubble = container.querySelector(".chat-msg.is-streaming:last-of-type");
+      const bubble = liveStreamBubble(container);
       if (bubble) {
         bubble.classList.remove("is-streaming");
+        delete bubble.dataset.liveStream;
         const blocksHost = bubble.querySelector(".chat-msg-blocks");
         if (blocksHost) renderBlocksInto(blocksHost, stream.blocks, { streaming: false });
       }
