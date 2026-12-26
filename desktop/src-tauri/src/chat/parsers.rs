@@ -208,6 +208,13 @@ pub fn user_path_env() -> String {
 pub fn resolve_executable(name: &str, extra_dirs: &[String]) -> Option<String> {
     let mut search_dirs = user_path_dirs();
     search_dirs.extend(extra_dirs.iter().cloned());
+    if std::env::var("PROBE_VERBOSE_EXEC").as_deref() == Ok("1") && name == "mcode" {
+        for d in &search_dirs {
+            let ed = shellexpand_part(d);
+            let cand = Path::new(&ed).join(name);
+            eprintln!("PROBE_MCODE dir={d} expanded={ed} cand={cand:?} is_file={} mode={:?}", cand.is_file(), std::fs::metadata(&cand).map(|m| { #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; m.permissions().mode() } #[cfg(not(unix))] { 0 } }));
+        }
+    }
     for directory in search_dirs {
         let directory = shellexpand_part(&directory);
         #[cfg(windows)]

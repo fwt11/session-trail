@@ -1131,7 +1131,10 @@ impl ChatManager {
         others.sort();
         candidates.extend(others);
         if candidates.is_empty() {
-            eprintln!("PROBE_EMPTY_CANDIDATES PATH_var={:?}", std::env::var("PATH"));
+            std::env::set_var("PROBE_VERBOSE_EXEC", "1");
+            let _ = crate::chat::parsers::resolve_executable("mcode", &[]);
+            std::env::remove_var("PROBE_VERBOSE_EXEC");
+            eprintln!("PROBE_HOME_BIN_LIST {:?}", std::fs::read_dir(std::env::var("PATH").unwrap().split(':').next().unwrap()).map(|it| it.flatten().map(|e| e.path().to_string_lossy().into_owned()).collect::<Vec<_>>()));
             eprintln!("PROBE_EMPTY_CANDIDATES PATH_os={:?}", std::env::var_os("PATH"));
             eprintln!("PROBE_EMPTY_CANDIDATES dirs={:?}", crate::chat::parsers::user_path_dirs());
             eprintln!("PROBE_EMPTY_CANDIDATES preferred={} resolved={:?} all={:?}", preferred, self.backend(preferred).ok().and_then(|x| x.resolve_executable()), chat_backends().into_iter().map(|(k, be)| (k, be.executable, be.resolve_executable())).collect::<Vec<_>>());
