@@ -3710,8 +3710,10 @@ function renderBackgroundNotice() {
   const previewEl = document.getElementById("bg-inline-preview");
   if (!tools.length && activity.preview) {
     previewEl.hidden = false;
-    if (previewEl.textContent !== activity.preview) previewEl.textContent = activity.preview;
-    previewEl.title = activity.preview;
+    const fullPreview = String(activity.preview);
+    const shortPreview = fullPreview.length > 48 ? `${fullPreview.slice(0, 48)}…` : fullPreview;
+    if (previewEl.textContent !== shortPreview) previewEl.textContent = shortPreview;
+    previewEl.title = fullPreview;
   } else {
     previewEl.hidden = true;
   }
