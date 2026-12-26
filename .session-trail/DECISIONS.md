@@ -196,3 +196,10 @@
   - 根因：Kimi 在后台任务完成时以 `prompt.steered` 结束当前 `session/prompt`（`turn.ended`）并立刻自起内部新回合（turn 2）继续干活；我们后端把 turn 1 判为 `end_turn` 关 SSE，把 turn 2 全量归入 `PostTurnActivity` 落独立 assistant 行；前端 4s 轮询 `loadChatActivity` 只更新横幅/图标/徽标，从不重拉消息列表，只有 `selectThread` 或用户发消息才拉。
   - 后端信号与顺序：`PostTurnActivity` 新增 `persisted_revision`（每次成功新增/原地更新落库 +1），`/api/chat/activity` 与 `post_turn_status` 透出 `message_id`、`persisted_revision`；收束（600s 静默）改为先在锁外 `finalize_chat_message` 终写落库、再比对 `started_at`/`last_update` 未变才从活动表移除（`flush_post_turn_activities_with_idle`），消除「活动已消失但库行未终写」窗口。
   - 前端增量补显：`selectThread` 的消息构建循环抽成共享 `renderThreadMessageList`（own 节点带 `data-message-id`，并写 `container.dataset.messagesFingerprint`）；`syncPostTurnMessagesToView` 只针对当前查看线程在 `persisted_revision`/`message_id` 变化或 `active→消失` 时调 `refreshThreadMessagesFromPostTurn`（拉 `/api/chat/thread`、按消息指纹去重后才重建 DOM），保留 `<details>` 展开态、非贴底滚动位置（贴底才跟底）与用户文字选区；`chatState.streams[threadId]` 直播进行中或切走时跳过。不调用 `selectThread` 以免重置审批卡、header 与强制滚底。
+
+- 2026-12-26 新增小米 MiMo 智能体支持，源 id 统一为 `mimo-code`（显示名 "MiMo Code"；图标用品牌橙 #ff6900 的 "MM" 字母徽标，暂不落官方 logo 文件）：
+  - 数据源以 mimocode 自身解析为准：`MIMOCODE_HOME`（必须绝对路径）→ `<home>/data`，否则 `XDG_DATA_HOME`→`<xdg>/mimocode`，否则平台默认（Linux/macOS `~/.local/share/mimocode`，Windows `%LOCALAPPDATA%/mimocode`）；库为 `<data>/mimocode.db`，`MIMOCODE_DB` 可覆盖（绝对路径直接用、相对路径相对 `<data>`）。
+  - 会话口径：`parent_id` 非空 = agent 内部子代理跑出来的子会话 → 不入列表；**消息数为 0 的会话也不入列表**（本应用启动时的 ACP 预建会在用户库里留下空会话行，空会话不是一次对话；用户真发消息后即正常出现）。
+  - 正文口径：只取 `type=text` 且非 `synthetic` 的 part（synthetic 是 CLI 注入的 system-reminder，属系统噪声）；`message.data.role` 只认 user/assistant；无正文的消息不产出气泡。
+  - 应用内对话：ACP 为主通道（`mimo acp`），one-shot `mimo run --format json` 为回退；tool_use 事件按 callID/part.id 去重（同一工具调用会重复下发）。
+  - 恢复与周边：CLI 续接用 `mimo --session <id>`（launcher 白名单放行 `mimo`）；用户技能目录 `~/.config/mimocode/skills`；PATH 探测目录 `~/.mimocode/bin`；交接待办读 mimocode.db 的 todo 表（无 priority 列）。
