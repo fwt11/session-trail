@@ -1650,6 +1650,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 
 /* ---- 侧栏「已隐藏会话」管理 ---- */
 
+.recovery-panel-body { max-height: 42vh; overflow-y: auto; padding-right: 2px; }
+.recovery-sec + .recovery-sec { margin-top: 8px; }
+.recovery-sec-title { margin: 4px 0 5px; font-size: 11px; font-weight: 600; color: var(--muted); }
 .hidden-panel { margin-top: 10px; }
 .hidden-panel summary {
   cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--ink);
@@ -1675,6 +1678,7 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   flex: 1; min-width: 0; padding: 0; border: none; background: none;
   display: grid; gap: 2px; text-align: left; cursor: pointer;
 }
+div.hidden-main { cursor: default; }
 .hidden-title {
   font-size: 12.5px; color: var(--ink); font-weight: 600;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1974,6 +1978,8 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .dialog-error { color: var(--danger, #b3261e); font-size: 12.5px; margin: 8px 0 0; white-space: pre-wrap; }
 
 .project-session-side { display: flex; align-items: center; gap: 8px; flex: none; }
+.project-row-side { margin-left: auto; align-self: flex-start; flex: 0 0 auto; }
+.project-row-side .project-row-del { padding: 2px 7px; font-size: 11px; min-height: 0; }
 .row-more-btn, .row-delete-btn { padding: 3px 8px; font-size: 12px; min-height: 0; }
 .row-delete-btn { color: var(--danger-bg); }
 .project-hidden-details { margin-top: 14px; }

@@ -192,6 +192,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/projects", get(projects_api::list_projects))
         .route("/api/projects/add", post(projects_api::add_project))
         .route("/api/projects/update", post(projects_api::update_project))
+        .route("/api/projects/delete", post(projects_api::delete_project))
         .route("/api/projects/memory", get(projects_api::get_memory))
         .route("/api/projects/memory/init", post(projects_api::init_memory))
         .route(
@@ -754,6 +755,77 @@ mod tests {
         let body_str = serde_json::json!({ "root_path": repo_norm, "pinned": true }).to_string();
         let raw_no_origin = client.raw("POST", "/api/projects/update", Some(&body_str), true, false).await;
         assert!(raw_no_origin.starts_with("HTTP/1.1 403"), "POST 无 Origin 必须 403");
+    }
+
+    #[tokio::test]
+    async fn project_delete_tombstone_moves_threads_to_inbox_and_restores() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let repo = base_dir.path().join("del-repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let repo_norm = crate::models::normalize_path(&repo.to_string_lossy());
+        let sub_str = repo.join("sub").to_string_lossy().into_owned();
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        runtime.store.create_thread(&proj_test_thread("th-del-root", &repo_norm)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-del-sub", &sub_str)).unwrap();
+        let client = HttpClient::new(runtime.clone()).await;
+
+        let (status, body) = client.get("/api/projects").await;
+        assert_eq!(status, 200);
+        assert!(body["projects"].as_array().unwrap().iter().any(|p| p["root_path"] == repo_norm));
+
+        // 删除项目卡片（非物理删项目）：应从 projects 消失、进入 hidden_projects，且重算列表不复活
+        let (status, body) = client.post("/api/projects/delete", serde_json::json!({ "root_path": repo_norm })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["hidden"], true);
+
+        for _ in 0..2 {
+            let (status, body) = client.get("/api/projects").await;
+            assert_eq!(status, 200);
+            assert!(body["projects"].as_array().unwrap().iter().all(|p| p["root_path"] != repo_norm), "删除后不得因 git 自动归集复活");
+            assert!(body["hidden_projects"].as_array().unwrap().iter().any(|p| p["root_path"] == repo_norm));
+        }
+        assert!(repo.join(".git").is_dir(), "项目磁盘目录与文件绝不能被删除");
+
+        // 其下根目录与子目录线程都归入收件箱（project_root=null）但对话记录本身保留
+        let (status, body) = client.get("/api/chat/threads").await;
+        assert_eq!(status, 200);
+        for id in ["th-del-root", "th-del-sub"] {
+            let t = body["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).expect("线程对话必须保留");
+            assert!(t["project_root"].is_null(), "删除项目后对话应移到收件箱：{t}");
+        }
+        assert!(runtime.store.get_thread("th-del-root").unwrap().is_some());
+
+        // 恢复项目：回到主列表、对话归属还原
+        let (status, body) = client.post("/api/projects/delete", serde_json::json!({ "root_path": repo_norm, "hidden": false })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["hidden"], false);
+        let (_, body) = client.get("/api/projects").await;
+        assert!(body["projects"].as_array().unwrap().iter().any(|p| p["root_path"] == repo_norm));
+        assert!(body["hidden_projects"].as_array().unwrap().is_empty());
+        let (_, body) = client.get("/api/chat/threads").await;
+        let t = body["threads"].as_array().unwrap().iter().find(|t| t["id"] == "th-del-sub").unwrap();
+        assert_eq!(t["project_root"], repo_norm);
+
+        // 再次删除后手动「添加项目」同路径也应自动解除墓碑恢复
+        let (status, _) = client.post("/api/projects/delete", serde_json::json!({ "root_path": repo_norm })).await;
+        assert_eq!(status, 200);
+        let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": repo_norm })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["project"]["root_path"], repo_norm);
+        let (_, body) = client.get("/api/projects").await;
+        assert!(body["hidden_projects"].as_array().unwrap().is_empty());
+
+        // 未知路径拒绝建墓碑
+        let missing = base_dir.path().join("never-existed").to_string_lossy().into_owned();
+        let (status, _) = client.post("/api/projects/delete", serde_json::json!({ "root_path": missing })).await;
+        assert_eq!(status, 404);
+        assert!(runtime.store.get_project_meta(&crate::models::normalize_path(&missing)).unwrap().is_none());
     }
 
     #[tokio::test]

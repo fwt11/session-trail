@@ -1102,11 +1102,13 @@ impl ChatManager {
 
     fn project_root_of_workdir(&self, workdir: &str) -> Option<String> {
         let manual = crate::projects::load_manual_roots(&self.store).unwrap_or_default();
+        let hidden = crate::projects::load_hidden_roots(&self.store).unwrap_or_default();
         let mut cache = std::collections::HashMap::new();
-        crate::projects::resolve_project_root(
+        crate::projects::resolve_project_root_filtered(
             workdir,
             &crate::projects::home_normalized(),
             &manual,
+            &hidden,
             &mut cache,
         )
     }

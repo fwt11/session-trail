@@ -16,6 +16,7 @@ pub struct ProjectMeta {
     pub archived: bool,
     pub default_source: Option<String>,
     pub manual: bool,
+    pub hidden: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -106,6 +107,18 @@ pub fn resolve_project_root(
     manual_roots: &[String],
     git_cache: &mut HashMap<String, Option<String>>,
 ) -> Option<String> {
+    resolve_project_root_filtered(workdir, home_norm, manual_roots, &[], git_cache)
+}
+
+/// 带「已删除（隐藏墓碑）项目根」过滤的项目根解析：命中墓碑根时返回 None，
+/// 使该目录下的对话与原生会话自然归入收件箱，而不是指向一个已隐藏的项目卡片。
+pub fn resolve_project_root_filtered(
+    workdir: &str,
+    home_norm: &str,
+    manual_roots: &[String],
+    hidden_roots: &[String],
+    git_cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
     let norm = normalize_path(workdir);
     if is_non_project_root(&norm, home_norm) {
         return None;
@@ -123,16 +136,22 @@ pub fn resolve_project_root(
             }
         }
     }
-    if best_manual.is_some() {
-        return best_manual;
+    let resolved = if let Some(manual) = best_manual {
+        Some(manual)
+    } else {
+        let git_root = git_cache
+            .entry(norm.clone())
+            .or_insert_with(|| find_git_root(&norm, home_norm));
+        if let Some(found) = git_root {
+            Some(found.clone())
+        } else {
+            Some(norm)
+        }
+    };
+    match resolved {
+        Some(root) if hidden_roots.iter().any(|h| h == &root) => None,
+        other => other,
     }
-    let git_root = git_cache
-        .entry(norm.clone())
-        .or_insert_with(|| find_git_root(&norm, home_norm));
-    if let Some(found) = git_root {
-        return Some(found.clone());
-    }
-    Some(norm)
 }
 
 pub fn load_manual_roots(store: &Store) -> Result<Vec<String>, rusqlite::Error> {
@@ -141,6 +160,18 @@ pub fn load_manual_roots(store: &Store) -> Result<Vec<String>, rusqlite::Error> 
         .list_project_meta()?
         .into_iter()
         .filter(|m| m.manual)
+        .map(|m| normalize_path(&m.root_path))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
+pub fn load_hidden_roots(store: &Store) -> Result<Vec<String>, rusqlite::Error> {
+    let mut roots: Vec<String> = store
+        .list_project_meta()?
+        .into_iter()
+        .filter(|m| m.hidden)
         .map(|m| normalize_path(&m.root_path))
         .collect();
     roots.sort();
@@ -168,22 +199,28 @@ impl ProjectAcc {
 pub fn list_projects(
     store: &Store,
     chat: Option<&ChatManager>,
-) -> Result<(Vec<ProjectSummary>, Value), rusqlite::Error> {
+) -> Result<(Vec<ProjectSummary>, Value, Vec<Value>), rusqlite::Error> {
     use std::collections::HashSet;
 
     let home_norm = home_normalized();
     let metas = store.list_project_meta()?;
     let mut meta_by_root: HashMap<String, ProjectMeta> = HashMap::new();
     let mut manual_roots: Vec<String> = Vec::new();
+    let mut hidden_roots: Vec<String> = Vec::new();
     for m in metas {
         let root = normalize_path(&m.root_path);
         if m.manual {
             manual_roots.push(root.clone());
         }
+        if m.hidden {
+            hidden_roots.push(root.clone());
+        }
         meta_by_root.insert(root, m);
     }
     manual_roots.sort();
     manual_roots.dedup();
+    hidden_roots.sort();
+    hidden_roots.dedup();
 
     let mut git_cache: HashMap<String, Option<String>> = HashMap::new();
     let thread_workdirs = store.list_thread_workdir_map()?;
@@ -191,7 +228,7 @@ pub fn list_projects(
 
     let mut thread_root_by_id: HashMap<String, Option<String>> = HashMap::new();
     for (tid, wd) in &thread_workdirs {
-        let root = resolve_project_root(wd, &home_norm, &manual_roots, &mut git_cache);
+        let root = resolve_project_root_filtered(wd, &home_norm, &manual_roots, &hidden_roots, &mut git_cache);
         thread_root_by_id.insert(tid.clone(), root);
     }
 
@@ -207,9 +244,13 @@ pub fn list_projects(
 
     let session_stats = store.list_workdir_session_stats()?;
 
-    // 候选项目根 = 已登记元数据根 ∪ 有可见线程的根 ∪ 有可见会话的根；
+    // 候选项目根 = 非墓碑元数据根 ∪ 有可见线程的根 ∪ 有可见会话的根；
     // 只剩隐藏线程且未手动添加的根不进主列表（归档全部对话后项目不赖在主列表里）。
-    let mut candidate_roots: HashSet<String> = meta_by_root.keys().cloned().collect();
+    let mut candidate_roots: HashSet<String> = meta_by_root
+        .keys()
+        .filter(|r| !hidden_roots.contains(r))
+        .cloned()
+        .collect();
     let mut acc_by_root: HashMap<String, ProjectAcc> = HashMap::new();
     let mut inbox_acc = ProjectAcc::default();
 
@@ -246,7 +287,7 @@ pub fn list_projects(
     }
 
     for (wd_norm, count, last_at) in &session_stats {
-        if let Some(root) = resolve_project_root(wd_norm, &home_norm, &manual_roots, &mut git_cache) {
+        if let Some(root) = resolve_project_root_filtered(wd_norm, &home_norm, &manual_roots, &hidden_roots, &mut git_cache) {
             candidate_roots.insert(root.clone());
             let acc = acc_by_root.entry(root).or_default();
             acc.session_count += count;
@@ -302,7 +343,31 @@ pub fn list_projects(
         "background_count": inbox_acc.background_count,
         "last_activity_at": inbox_acc.last_activity_at,
     });
-    Ok((projects, inbox))
+    let mut hidden_projects: Vec<Value> = Vec::new();
+    for m in meta_by_root.values().filter(|m| m.hidden) {
+        let root = normalize_path(&m.root_path);
+        let name = m
+            .name
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                worktree_display_name(&root).unwrap_or_else(|| {
+                    Path::new(&root)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| root.clone())
+                })
+            });
+        hidden_projects.push(serde_json::json!({
+            "root_path": root,
+            "name": name,
+            "exists": Path::new(&root).is_dir(),
+        }));
+    }
+    hidden_projects.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+    Ok((projects, inbox, hidden_projects))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -611,6 +676,7 @@ mod tests {
             archived: false,
             default_source: None,
             manual,
+            hidden: false,
             created_at: "2026-12-24T00:00:00+00:00".to_string(),
             updated_at: "2026-12-24T00:00:00+00:00".to_string(),
         }
@@ -759,7 +825,7 @@ mod tests {
         let manual_roots = load_manual_roots(&store).unwrap();
         assert_eq!(manual_roots.len(), 2, "load_manual_roots 只返回 manual=true 的根");
 
-        let (projects, inbox) = list_projects(&store, None).unwrap();
+        let (projects, inbox, _) = list_projects(&store, None).unwrap();
         assert!(!projects.iter().any(|p| p.root_path == home_norm), "家目录绝不能成为项目");
         assert_eq!(projects.len(), 3, "两个手动项目（含空项目）+ 一个 git 项目");
 
