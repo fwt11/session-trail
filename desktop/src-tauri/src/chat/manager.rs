@@ -6279,6 +6279,7 @@ for line in sys.stdin:
 
     #[test]
     fn per_thread_tmp_dir_is_isolated_under_data_dir_and_applied_to_env() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manager = make_manager(home.path(), data.path());
