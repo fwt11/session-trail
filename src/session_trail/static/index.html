@@ -164,14 +164,22 @@
         <div id="thread-list" class="thread-list"></div>
         <p id="threads-empty" class="thread-empty" data-i18n="project.empty">还没有项目。点上方「添加项目」选择一个代码目录。</p>
       </section>
-      <details id="project-archive-panel" class="hidden-panel" hidden>
-        <summary><span data-i18n="project.archived">已归档项目</span><span id="project-archive-count" class="hidden-count"></span></summary>
-        <div id="project-archive-list" class="hidden-list"></div>
-      </details>
-      <details id="thread-archive-panel" class="hidden-panel" hidden>
-        <summary><span data-i18n="chat.archived_threads">已归档</span><span id="thread-archive-count" class="hidden-count"></span></summary>
-        <p id="thread-archive-empty" class="filter-note" data-i18n="chat.thread_archived_empty">还没有归档的对话。</p>
-        <div id="thread-archive-list" class="hidden-list"></div>
+      <details id="recovery-panel" class="hidden-panel" hidden>
+        <summary><span data-i18n="project.recovery_panel">已归档与已移除</span><span id="recovery-count" class="hidden-count"></span></summary>
+        <div class="recovery-panel-body">
+          <div id="recovery-sec-projects" class="recovery-sec">
+            <div class="recovery-sec-title" data-i18n="project.archived">已归档项目</div>
+            <div id="project-archive-list" class="hidden-list"></div>
+          </div>
+          <div id="recovery-sec-hidden" class="recovery-sec">
+            <div class="recovery-sec-title" data-i18n="project.removed_projects">已移除的项目</div>
+            <div id="project-hidden-list" class="hidden-list"></div>
+          </div>
+          <div id="recovery-sec-threads" class="recovery-sec">
+            <div class="recovery-sec-title" data-i18n="chat.archived_threads">已归档对话</div>
+            <div id="thread-archive-list" class="hidden-list"></div>
+          </div>
+        </div>
       </details>
     </aside>
     <section class="chat-area is-start" aria-labelledby="chat-title" id="chat-area">

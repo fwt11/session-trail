@@ -184,6 +184,7 @@ impl Store {
                 archived INTEGER NOT NULL DEFAULT 0,
                 default_source TEXT,
                 manual INTEGER NOT NULL DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -210,6 +211,8 @@ impl Store {
         let _ = connection.execute("ALTER TABLE chat_threads ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         // 助手回合耗时（毫秒）：回合收束时写入；NULL=旧消息
         let _ = connection.execute("ALTER TABLE chat_messages ADD COLUMN duration_ms INTEGER", []);
+        // 项目删除（从列表移除、对话归入收件箱的墓碑，可恢复；绝不删磁盘目录）
+        let _ = connection.execute("ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         self.fts_available = create_fts(&mut connection);
         Ok(())
     }
@@ -782,7 +785,7 @@ impl Store {
     }
 
     const PROJECT_META_COLUMNS: &'static str =
-        "root_path, name, pinned, archived, default_source, manual, created_at, updated_at";
+        "root_path, name, pinned, archived, default_source, manual, created_at, updated_at, hidden";
 
     fn project_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::projects::ProjectMeta> {
         Ok(crate::projects::ProjectMeta {
@@ -794,6 +797,7 @@ impl Store {
             manual: row.get::<_, i64>(5)? != 0,
             created_at: row.get(6)?,
             updated_at: row.get(7)?,
+            hidden: row.get::<_, i64>(8)? != 0,
         })
     }
 
@@ -829,11 +833,12 @@ impl Store {
     ) -> Result<(), rusqlite::Error> {
         let connection = self.connection.lock().unwrap();
         connection.execute(
-            "INSERT INTO projects (root_path, name, pinned, archived, default_source, manual, created_at, updated_at) \
-             VALUES (?,?,?,?,?,?,?,?) \
+            "INSERT INTO projects (root_path, name, pinned, archived, default_source, manual, created_at, updated_at, hidden) \
+             VALUES (?,?,?,?,?,?,?,?,?) \
              ON CONFLICT(root_path) DO UPDATE SET \
              name=excluded.name, pinned=excluded.pinned, archived=excluded.archived, \
-             default_source=excluded.default_source, manual=excluded.manual, updated_at=excluded.updated_at",
+             default_source=excluded.default_source, manual=excluded.manual, updated_at=excluded.updated_at, \
+             hidden=excluded.hidden",
             params_from_iter([
                 SqlValue::from(meta.root_path.clone()),
                 SqlValue::from(meta.name.clone()),
@@ -843,6 +848,7 @@ impl Store {
                 SqlValue::from(if meta.manual { 1_i64 } else { 0_i64 }),
                 SqlValue::from(meta.created_at.clone()),
                 SqlValue::from(meta.updated_at.clone()),
+                SqlValue::from(if meta.hidden { 1_i64 } else { 0_i64 }),
             ]),
         )?;
         Ok(())
@@ -2112,6 +2118,7 @@ mod tests {
             archived: false,
             default_source: None,
             manual: false,
+            hidden: false,
             created_at: "2026-12-24T01:00:00+00:00".to_string(),
             updated_at: "2026-12-24T01:00:00+00:00".to_string(),
         };

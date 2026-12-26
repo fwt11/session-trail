@@ -754,12 +754,30 @@ async function deleteThread(thread) {
   }
 }
 
-// 侧栏「已归档」分组：列出归档线程并支持取消归档（thread_actions 能力）
+// 侧栏底部统一「已归档与已移除」面板：项目归档 / 已移除项目 / 归档对话三个分区合一，不再并排多个近似折叠条
+let archivedThreadsCount = 0;
+
+function syncRecoveryPanelVisibility() {
+  const panel = document.getElementById("recovery-panel");
+  if (!panel) return;
+  const pCount = projectState.projects.filter((p) => p.archived).length;
+  const hCount = (projectState.hiddenProjects || []).length;
+  const tCount = state.workbench.thread_actions ? archivedThreadsCount : 0;
+  const total = pCount + hCount + tCount;
+  panel.hidden = total === 0;
+  document.getElementById("recovery-count").textContent = total ? String(total) : "";
+  document.getElementById("recovery-sec-projects").hidden = pCount === 0;
+  document.getElementById("recovery-sec-hidden").hidden = hCount === 0;
+  document.getElementById("recovery-sec-threads").hidden = tCount === 0 || !state.workbench.thread_actions;
+}
+
+// 已归档对话分区：列出归档线程并支持取消归档（thread_actions 能力）
 async function loadArchivedThreads() {
-  const panel = document.getElementById("thread-archive-panel");
+  const panel = document.getElementById("recovery-panel");
   if (!panel) return;
   if (!state.workbench.thread_actions) {
-    panel.hidden = true;
+    archivedThreadsCount = 0;
+    syncRecoveryPanelVisibility();
     return;
   }
   let result = { threads: [] };
@@ -769,13 +787,9 @@ async function loadArchivedThreads() {
     return;
   }
   const threads = result.threads || [];
-  panel.hidden = false;
-  document.getElementById("thread-archive-count").textContent =
-    threads.length ? String(threads.length) : "";
-  const empty = document.getElementById("thread-archive-empty");
+  archivedThreadsCount = threads.length;
   const list = document.getElementById("thread-archive-list");
   list.replaceChildren();
-  empty.hidden = threads.length !== 0;
   for (const thread of threads) {
     const row = element("div", "hidden-row");
     const main = element("button", "hidden-main");
@@ -805,6 +819,7 @@ async function loadArchivedThreads() {
     row.append(main, restore);
     list.append(row);
   }
+  syncRecoveryPanelVisibility();
 }
 
 async function hideSession(session) {
@@ -1909,6 +1924,7 @@ function makeThreadSidebarItem(thread) {
 const projectState = {
   enabled: false,
   projects: [],
+  hiddenProjects: [],
   inbox: { thread_count: 0, approvals_pending: 0, background_count: 0 },
   memoryEnabled: true,
   selectedRoot: null,
@@ -1940,19 +1956,52 @@ async function loadProjects() {
     return;
   }
   projectState.projects = result.projects || [];
+  projectState.hiddenProjects = result.hidden_projects || [];
   projectState.inbox = result.inbox || projectState.inbox;
   if (typeof result.memory_enabled === "boolean") projectState.memoryEnabled = result.memory_enabled;
   renderProjectArchivePanel();
+  renderProjectHiddenPanel();
   renderThreadList();
 }
 
+function renderProjectHiddenPanel() {
+  const list = document.getElementById("project-hidden-list");
+  if (!list) return;
+  const items = projectState.hiddenProjects || [];
+  list.replaceChildren();
+  for (const item of items) {
+    const row = element("div", "hidden-row");
+    const main = element("div", "hidden-main");
+    main.append(
+      element("span", "hidden-title", item.name),
+      element("span", "hidden-meta", item.root_path),
+    );
+    const restore = element("button", "text-button hidden-restore", t("project.restore_item"));
+    restore.type = "button";
+    restore.addEventListener("click", async () => {
+      restore.disabled = true;
+      try {
+        await api("/api/projects/delete", {
+          method: "POST",
+          body: JSON.stringify({ root_path: item.root_path, hidden: false }),
+        });
+        await Promise.all([loadProjects(), loadChatThreads()]);
+        showToast(t("project.restored_ok"));
+      } catch (error) {
+        restore.disabled = false;
+        showToast(error.payload?.message || t("project.save_failed"));
+      }
+    });
+    row.append(main, restore);
+    list.append(row);
+  }
+  syncRecoveryPanelVisibility();
+}
+
 function renderProjectArchivePanel() {
-  const panel = document.getElementById("project-archive-panel");
   const list = document.getElementById("project-archive-list");
-  if (!panel || !list) return;
+  if (!list) return;
   const archived = projectState.projects.filter((p) => p.archived);
-  panel.hidden = archived.length === 0;
-  document.getElementById("project-archive-count").textContent = archived.length ? String(archived.length) : "";
   list.replaceChildren();
   for (const project of archived) {
     const row = element("div", "hidden-row");
@@ -1970,6 +2019,7 @@ function renderProjectArchivePanel() {
     row.append(main, restore);
     list.append(row);
   }
+  syncRecoveryPanelVisibility();
 }
 
 function projectThreadsFor(root) {
@@ -2010,8 +2060,24 @@ function makeProjectSidebarItem(opts) {
   body.append(titleRow, pathLine, badges);
   item.append(element("span", "project-mark", opts.isInbox ? "▤" : "▣"), body);
   const open = () => openProject(opts.root).catch(() => {});
-  item.addEventListener("click", open);
+  if (opts.project) {
+    const side = element("span", "project-row-side");
+    const delBtn = element("button", "chip-toggle row-delete-btn project-row-del", t("project.delete_item"));
+    delBtn.type = "button";
+    delBtn.title = t("project.delete_project");
+    delBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteProjectByRoot(opts.project.root_path, opts.project.name).catch(() => {});
+    });
+    side.append(delBtn);
+    item.append(side);
+  }
+  item.addEventListener("click", (event) => {
+    if (event.target.closest("button")) return;
+    open();
+  });
   item.addEventListener("keydown", (event) => {
+    if (event.target !== item) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       open();
@@ -2081,6 +2147,10 @@ function attachProjectContextMenu(item, project) {
     {
       label: t("project.archive"),
       run: () => archiveProjectByRoot(project.root_path).catch(() => {}),
+    },
+    {
+      label: t("project.delete_project"),
+      run: () => deleteProjectByRoot(project.root_path, project.name).catch(() => {}),
     },
   ];
   item.addEventListener("contextmenu", (event) => {
@@ -2377,6 +2447,27 @@ async function updateProjectMeta(root, patch, options = {}) {
   return true;
 }
 
+async function deleteProjectByRoot(root, name) {
+  if (!root || root === "none") return;
+  const label = name || projectDisplayName(root) || root;
+  if (!(await confirmDialog(t("project.delete_project_confirm", { name: label })))) return;
+  try {
+    await api("/api/projects/delete", {
+      method: "POST",
+      body: JSON.stringify({ root_path: root, hidden: true }),
+    });
+  } catch (error) {
+    showToast(error.payload?.message || t("project.save_failed"));
+    return;
+  }
+  await Promise.all([loadProjects(), loadChatThreads()]);
+  if (projectState.selectedRoot === root && chatState.mode === "project") {
+    const next = projectState.projects.find((p) => !p.archived && p.root_path !== root);
+    await openProject(next ? next.root_path : "none");
+  }
+  showToast(t("project.deleted_toast"));
+}
+
 async function archiveProjectByRoot(root) {
   const ok = await updateProjectMeta(root, { archived: true }, { rerender: false });
   if (!ok) return;
@@ -2503,7 +2594,12 @@ async function renderProjectWorkspace() {
       updateProjectMeta(root, { default_source: select.value || null }, { rerender: false }).catch(() => {});
     });
     agentLabel.append(select);
-    actions.append(pinBtn, renameBtn, archiveBtn, agentLabel);
+    const delBtn = element("button", "chip-toggle row-delete-btn", t("project.delete_project"));
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => {
+      deleteProjectByRoot(root, project?.name || root).catch(() => {});
+    });
+    actions.append(pinBtn, renameBtn, archiveBtn, delBtn, agentLabel);
   }
   hero.append(actions);
   if (!isInbox && project) {
@@ -5805,10 +5901,10 @@ function bindControls() {
       if (hiddenPanel.open) loadHiddenSessions().catch(() => {});
     });
   }
-  const threadArchivePanel = document.getElementById("thread-archive-panel");
-  if (threadArchivePanel) {
-    threadArchivePanel.addEventListener("toggle", () => {
-      if (threadArchivePanel.open) loadArchivedThreads().catch(() => {});
+  const recoveryPanel = document.getElementById("recovery-panel");
+  if (recoveryPanel) {
+    recoveryPanel.addEventListener("toggle", () => {
+      if (recoveryPanel.open) loadArchivedThreads().catch(() => {});
     });
   }
   document.getElementById("segment-toggle").addEventListener("change", (event) => {

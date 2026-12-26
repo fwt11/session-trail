@@ -72,12 +72,12 @@ pub(crate) fn known_project_root(state: &SharedState, raw_root: &str) -> Option<
     {
         return Some(norm);
     }
-    let (list, _) = projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref()).ok()?;
+    let (list, _, _) = projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref()).ok()?;
     list.into_iter().find(|p| p.root_path == norm).map(|_| norm)
 }
 
 fn summary_for(state: &SharedState, root: &str) -> Option<ProjectSummary> {
-    let (list, _) =
+    let (list, _, _) =
         projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref()).ok()?;
     list.into_iter().find(|p| p.root_path == root)
 }
@@ -88,9 +88,10 @@ fn valid_default_source(value: &str) -> bool {
 
 pub async fn list_projects(State(state): State<SharedState>) -> Response {
     match projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref()) {
-        Ok((list, inbox)) => json_response(serde_json::json!({
+        Ok((list, inbox, hidden_projects)) => json_response(serde_json::json!({
             "projects": list,
             "inbox": inbox,
+            "hidden_projects": hidden_projects,
             "memory_enabled": state.runtime.memory_enabled,
         })),
         Err(error) => error_response(
@@ -160,6 +161,7 @@ pub async fn add_project(
         archived: existing.as_ref().map(|m| m.archived).unwrap_or(false),
         default_source: default_source.or_else(|| existing.as_ref().and_then(|m| m.default_source.clone())),
         manual: true,
+        hidden: false,
         created_at: existing
             .as_ref()
             .map(|m| m.created_at.clone())
@@ -243,6 +245,7 @@ pub async fn update_project(
         archived,
         default_source,
         manual,
+        hidden: existing.as_ref().map(|m| m.hidden).unwrap_or(false),
         created_at: existing
             .as_ref()
             .map(|m| m.created_at.clone())
@@ -254,6 +257,65 @@ pub async fn update_project(
     }
     match summary_for(&state, &root) {
         Some(project) => json_response(serde_json::json!({ "project": project })),
+        None => not_found(),
+    }
+}
+
+/// POST /api/projects/delete { root_path, hidden?=true }
+/// 只把项目从项目列表移除（墓碑 hidden=true），其下对话与原生会话自然归入收件箱；
+/// 绝不删除磁盘目录、代码或任何对话/会话文件。hidden=false 或手动「添加项目」可恢复。
+pub async fn delete_project(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(payload) = body.as_object() else {
+        return invalid();
+    };
+    let Some(raw_root) = payload.get("root_path").and_then(Value::as_str).map(str::trim) else {
+        return invalid();
+    };
+    if raw_root.is_empty() || raw_root.len() > 1000 {
+        return invalid();
+    }
+    let norm = normalize_path(raw_root);
+    if projects::is_non_project_root(&norm, &projects::home_normalized()) {
+        return not_found();
+    }
+    let existing = match state.runtime.store.get_project_meta(&norm) {
+        Ok(meta) => meta,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "read failed"),
+    };
+    if existing.is_none() && known_project_root(&state, &norm).is_none() {
+        return not_found();
+    }
+    let hidden = match payload.get("hidden") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return invalid(),
+    };
+    let now = now_iso();
+    let meta = ProjectMeta {
+        root_path: norm.clone(),
+        name: existing.as_ref().and_then(|m| m.name.clone()),
+        pinned: if hidden { false } else { existing.as_ref().map(|m| m.pinned).unwrap_or(false) },
+        archived: if hidden { false } else { existing.as_ref().map(|m| m.archived).unwrap_or(false) },
+        default_source: existing.as_ref().and_then(|m| m.default_source.clone()),
+        manual: existing.as_ref().map(|m| m.manual).unwrap_or(false),
+        hidden,
+        created_at: existing
+            .as_ref()
+            .map(|m| m.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+    if state.runtime.store.upsert_project_meta(&meta).is_err() {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "save failed");
+    }
+    if hidden {
+        return json_response(serde_json::json!({ "ok": true, "root_path": norm, "hidden": true }));
+    }
+    match summary_for(&state, &norm) {
+        Some(project) => json_response(serde_json::json!({ "ok": true, "project": project, "hidden": false })),
         None => not_found(),
     }
 }
@@ -363,11 +425,13 @@ pub fn auto_init_memory_for_workdir(state: &SharedState, workdir: &str) {
         return;
     }
     let manual = manual_roots(state);
+    let hidden = projects::load_hidden_roots(&state.runtime.store).unwrap_or_default();
     let mut cache = HashMap::new();
-    if let Some(root) = projects::resolve_project_root(
+    if let Some(root) = projects::resolve_project_root_filtered(
         workdir,
         &projects::home_normalized(),
         &manual,
+        &hidden,
         &mut cache,
     ) {
         crate::project_memory::ensure_project_memory(Path::new(&root));
@@ -387,11 +451,12 @@ pub fn thread_ids_in_project_scope(state: &SharedState, scope: &str) -> Option<V
     };
     let workdirs = state.runtime.store.list_thread_workdir_map().ok()?;
     let manual = manual_roots(state);
+    let hidden = projects::load_hidden_roots(&state.runtime.store).unwrap_or_default();
     let home_norm = projects::home_normalized();
     let mut cache = HashMap::new();
     let mut ids = Vec::new();
     for (tid, wd) in workdirs {
-        let root = projects::resolve_project_root(&wd, &home_norm, &manual, &mut cache);
+        let root = projects::resolve_project_root_filtered(&wd, &home_norm, &manual, &hidden, &mut cache);
         if root == target {
             ids.push(tid);
         }
@@ -1015,6 +1080,7 @@ pub async fn add_worktree(
         name: existing_target_meta.as_ref().and_then(|m| m.name.clone()),
         pinned: false,
         archived: false,
+        hidden: false,
         default_source: existing_target_meta
             .as_ref()
             .and_then(|m| m.default_source.clone())

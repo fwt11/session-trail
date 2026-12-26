@@ -156,6 +156,7 @@ pub async fn chat_threads(
         .unwrap_or_default()
         .unwrap_or_default();
     let manual_roots = crate::projects::load_manual_roots(&state.runtime.store).unwrap_or_default();
+    let hidden_roots = crate::projects::load_hidden_roots(&state.runtime.store).unwrap_or_default();
     let home_norm = crate::projects::home_normalized();
     let mut git_cache = HashMap::new();
     // 审批可见性（阶段 1）：每线程挂起审批数，侧栏红点据此渲染
@@ -167,10 +168,11 @@ pub async fn chat_threads(
     let threads: Vec<Value> = threads
         .into_iter()
         .map(|t| {
-            let project_root = crate::projects::resolve_project_root(
+            let project_root = crate::projects::resolve_project_root_filtered(
                 &t.workdir,
                 &home_norm,
                 &manual_roots,
+                &hidden_roots,
                 &mut git_cache,
             );
             let id = t.id.clone();
@@ -279,11 +281,13 @@ pub async fn chat_thread(
             .unwrap_or_default()
     };
     let manual_roots = crate::projects::load_manual_roots(&state.runtime.store).unwrap_or_default();
+    let hidden_roots = crate::projects::load_hidden_roots(&state.runtime.store).unwrap_or_default();
     let mut git_cache = HashMap::new();
-    let project_root = crate::projects::resolve_project_root(
+    let project_root = crate::projects::resolve_project_root_filtered(
         &thread.workdir,
         &crate::projects::home_normalized(),
         &manual_roots,
+        &hidden_roots,
         &mut git_cache,
     );
     let mut thread_value = serde_json::to_value(thread).unwrap_or(Value::Null);
