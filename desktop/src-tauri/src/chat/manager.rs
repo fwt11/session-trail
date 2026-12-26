@@ -947,6 +947,7 @@ impl ChatManager {
 
     /// 启动空闲回收循环 + 内容停滞巡检 + 配置预取（必须在 tokio runtime 上下文内调用一次）。
     pub fn start_background(&self) {
+        self.cleanup_stale_tmp_dirs();
         {
             let manager = self.arc();
             tokio::spawn(async move {
@@ -1727,6 +1728,7 @@ impl ChatManager {
         self.needs_history_recovery.lock().unwrap().remove(thread_id);
         self.starting_threads.lock().unwrap().remove(thread_id);
         self.drop_post_turn_activity(thread_id);
+        self.cleanup_thread_tmp_dir(thread_id);
         self.steers.lock().unwrap().remove(thread_id);
         let deleted = self
             .store
@@ -2132,10 +2134,12 @@ impl ChatManager {
         }
         // 握手与 session/load 期间不挂真实回调（session/load 返回前会全量
         // 回放历史 update，污染新一轮）；完成后由 bind_client 挂上事件泵。
+        let mut thread_envs = acp_env(&thread.source);
+        self.apply_scoped_tmp_env(&mut thread_envs, &format!("thread:{}", thread.id));
         let (client, events) = AcpClient::start(
             &resolved_command,
             &thread.workdir,
-            &acp_env(&thread.source),
+            &thread_envs,
         )
         .await
         .map_err(|error| {
@@ -2791,7 +2795,7 @@ impl ChatManager {
             }
             Some("session_info_update") => {
                 if let Some(title) = update.get("title").and_then(Value::as_str) {
-                    if !title.is_empty() {
+                    if should_apply_session_info_title(title) {
                         let truncated: String = title.chars().take(TITLE_MAX_CHARS).collect();
                         let _ = self
                             .store
@@ -2968,6 +2972,89 @@ impl ChatManager {
             if let Some(entry) = activities.get_mut(thread_id) {
                 entry.message_id = Some(message_id);
                 entry.persisted_revision = entry.persisted_revision.saturating_add(1);
+            }
+        }
+    }
+
+    fn tmp_base_dir(&self) -> Option<PathBuf> {
+        if let Some(d) = &self.data_dir {
+            Some(d.join("tmp"))
+        } else {
+            dirs::home_dir().map(|h| h.join(".session-trail").join("tmp"))
+        }
+    }
+
+    fn scoped_tmp_dir_path(&self, scope_key: &str) -> Option<PathBuf> {
+        let base = self.tmp_base_dir()?;
+        // FNV-1a 64 位：确定性、无路径分隔符，把任意 scope（含 ../）安全映射到目录名
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in scope_key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Some(base.join(format!("t{hash:016x}")))
+    }
+
+    pub(crate) fn prepare_scoped_tmp_dir(&self, scope_key: &str) -> std::io::Result<PathBuf> {
+        let Some(dir) = self.scoped_tmp_dir_path(scope_key) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no tmp base dir"));
+        };
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(dir)
+    }
+
+    /// 注入专属 TMPDIR/TEMP/TMP：让走标准库的临时文件落到隔离目录（放 data_dir/tmp 而非 /tmp 根下，
+    /// 避免向上探测祖先 .git 时碰到 /tmp 根下的占位目录）。进程内后续重试失败时不阻断回合。
+    pub(crate) fn apply_scoped_tmp_env(&self, env: &mut HashMap<String, String>, scope_key: &str) {
+        match self.prepare_scoped_tmp_dir(scope_key) {
+            Ok(dir) => {
+                let text = dir.to_string_lossy().into_owned();
+                env.insert("TMPDIR".to_string(), text.clone());
+                env.insert("TEMP".to_string(), text.clone());
+                env.insert("TMP".to_string(), text);
+            }
+            Err(error) => {
+                let short: String = scope_key.chars().take(80).collect();
+                crate::logging::warn(&format!(
+                    "chat tmp env: prepare scoped tmp dir failed scope={short} err={error}"
+                ));
+            }
+        }
+    }
+
+    fn cleanup_thread_tmp_dir(&self, thread_id: &str) {
+        if let Some(dir) = self.scoped_tmp_dir_path(&format!("thread:{thread_id}")) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// 启动时清一次超过 24 小时未修改的遗留临时目录（不跟随软链，不清理正在使用的目录）。
+    fn cleanup_stale_tmp_dirs(&self) {
+        let Some(base) = self.tmp_base_dir() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs() > 24 * 3600)
+                .unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
     }
@@ -3204,6 +3291,11 @@ impl ChatManager {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .env("PATH", crate::chat::parsers::user_path_env());
+        let mut polish_tmp_envs = HashMap::new();
+        self.apply_scoped_tmp_env(&mut polish_tmp_envs, &format!("polish:{}", session.workdir));
+        if !polish_tmp_envs.is_empty() {
+            spawn.envs(&polish_tmp_envs);
+        }
         let workdir = expand_user(&session.workdir);
         if workdir.is_dir() {
             spawn.current_dir(&workdir);
@@ -3709,7 +3801,9 @@ impl ChatManager {
     async fn prefetch_sync(&self, source: &str, command: &[String]) {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let home_text = home.to_string_lossy().into_owned();
-        let started = AcpClient::start(command, &home_text, &acp_env(source)).await;
+        let mut prebuilt_envs = acp_env(source);
+        self.apply_scoped_tmp_env(&mut prebuilt_envs, &format!("prefetch:{source}"));
+        let started = AcpClient::start(command, &home_text, &prebuilt_envs).await;
         let client = match started {
             Ok((client, mut events)) => {
                 // 无活动回合：更新即弃、权限自动取消（对齐 Python 预建回调）。
@@ -4146,6 +4240,11 @@ async fn run_oneshot_turn(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .env("PATH", crate::chat::parsers::user_path_env());
+    let mut oneshot_tmp_envs = HashMap::new();
+    manager.apply_scoped_tmp_env(&mut oneshot_tmp_envs, &format!("thread:{}", thread.id));
+    if !oneshot_tmp_envs.is_empty() {
+        spawn.envs(&oneshot_tmp_envs);
+    }
     #[cfg(unix)]
     spawn.process_group(0); // 独立进程组便于整组终止（tokio Command 自带方法）
     let mut child = match spawn.spawn() {
@@ -4428,6 +4527,16 @@ fn tail_chars(text: &str, max: usize) -> String {
     text.chars().skip(count - max).collect()
 }
 
+fn should_apply_session_info_title(title: &str) -> bool {
+    let t = title.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    // 首轮 prompt 前拼了项目共享记忆说明（（系统说明：…）时，Codex 等 agent 会把整段说明当成
+    // 会话摘要回传 title，覆盖掉后端已按用户原话设置的干净标题。这类复述说明的标题不采用。
+    !t.starts_with("（系统说明：") && !t.starts_with("(系统说明:") && !t.starts_with("系统说明：")
+}
+
 fn detect_subagent_tool(title: &str, kind: &str, raw_input: Option<&Value>) -> bool {
     if raw_input
         .and_then(|r| r.get("subagent_type"))
@@ -4658,7 +4767,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         manager
     }
 
-    fn create_kimi_thread(manager: &Arc<ChatManager>, home: &Path) -> ChatThread {
+    pub(super) fn create_kimi_thread(manager: &Arc<ChatManager>, home: &Path) -> ChatThread {
         manager
             .create_thread(
                 "kimi-code",
@@ -6022,7 +6131,7 @@ mod quota_avoid_tests {
 #[cfg(test)]
 mod post_turn_tool_detail_tests {
     use super::*;
-    use super::e2e_tests::{E2E_MUTEX, make_manager};
+    use super::e2e_tests::{E2E_MUTEX, create_kimi_thread, make_manager, wait_turn};
 
     #[test]
     fn post_turn_record_stores_command_output_tail_and_tool_updated_at() {
@@ -6113,6 +6222,93 @@ mod post_turn_tool_detail_tests {
         let item = summaries.iter().find(|s| s["id"].as_str() == Some(tid)).expect("summaries 含该线程");
         assert_eq!(item["tools"].as_array().unwrap().len(), 1);
         assert!(item["quiet_secs"].as_u64().is_some());
+    }
+
+    #[tokio::test]
+    async fn acp_child_process_receives_thread_scoped_tmpdir_and_delete_cleans_it() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, os
+def send(p): sys.stdout.write(json.dumps(p)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"tmp-env-sess"}})
+    elif meth=="session/prompt":
+        val = os.environ.get("TMPDIR", "UNSET")
+        send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"TMPDIR_IS:"+val}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None: send({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager.test_acp_override.lock().unwrap().replace(vec![script.to_string_lossy().into_owned()]);
+
+        let thread = create_kimi_thread(&manager, home.path());
+        let expected_tmp = manager.scoped_tmp_dir_path(&format!("thread:{}", thread.id)).unwrap();
+        let task_id = manager.start_turn(&thread.id, "probe tmpdir", &[]).unwrap();
+        wait_turn(&manager, &task_id, 30).await;
+
+        let messages = manager.store.thread_messages(&thread.id, 20).unwrap();
+        let assistant_text = messages.iter().filter(|m| m.role == "assistant").map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            assistant_text.contains(&format!("TMPDIR_IS:{}", expected_tmp.display())),
+            "ACP 子进程应看到本线程专属 TMPDIR：期望 {expected_tmp:?}，实际回复：{assistant_text}"
+        );
+        assert!(expected_tmp.is_dir(), "回合后临时目录仍存在供后台任务使用");
+        assert!(manager.store.thread_messages(&thread.id, 20).unwrap().iter().any(|m| m.role == "assistant"));
+
+        manager.delete_thread(&thread.id).unwrap();
+        assert!(!expected_tmp.exists(), "删除对话后其临时目录应一并清理");
+    }
+
+    #[test]
+    fn per_thread_tmp_dir_is_isolated_under_data_dir_and_applied_to_env() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let expected_base = data.path().join("tmp");
+
+        let d1 = manager.prepare_scoped_tmp_dir("thread:th-1").expect("应能创建线程临时目录");
+        let d2 = manager.prepare_scoped_tmp_dir("thread:th-2").expect("第二线程临时目录");
+        assert_ne!(d1, d2, "不同 scope 必须用不同目录");
+        assert!(d1.starts_with(&expected_base), "临时目录必须在 data_dir/tmp 下（不在 /tmp 根下）：{d1:?}");
+        assert!(d1.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&d1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "agent 临时目录权限应为 0700");
+        }
+
+        let traversal = manager.prepare_scoped_tmp_dir("thread:../../evil").unwrap();
+        assert!(traversal.starts_with(&expected_base), "恶意 scope 不得路径穿越出 tmp 根");
+        assert!(traversal != expected_base);
+
+        let mut env = HashMap::from([("TMPDIR".to_string(), "/tmp".to_string()), ("KEEP".to_string(), "1".to_string())]);
+        manager.apply_scoped_tmp_env(&mut env, "thread:th-1");
+        assert_eq!(env.get("TMPDIR").map(String::as_str), d1.to_str());
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("1"), "其他环境变量不受影响");
+    }
+
+    #[test]
+    fn session_info_title_does_not_overwrite_user_title_with_system_note_prefix() {
+        assert!(!should_apply_session_info_title("（系统说明：以下是本机提供的本项目共享记忆路径与最近工作摘要……"));
+        assert!(!should_apply_session_info_title("  (系统说明: 以下是项目记忆"));
+        assert!(should_apply_session_info_title("我们的项目需要支持小米的mimo智能体"));
     }
 
     #[test]

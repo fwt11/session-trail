@@ -1976,6 +1976,18 @@ div.hidden-main { cursor: default; }
 .dialog-error { color: var(--danger, #b3261e); font-size: 12.5px; margin: 8px 0 0; white-space: pre-wrap; }
 
 .project-session-side { display: flex; align-items: center; gap: 8px; flex: none; }
+.project-tree-group { display: block; }
+.project-tree-toggle {
+  flex: 0 0 auto; align-self: flex-start; margin: -2px -4px 0 0; padding: 2px 4px;
+  border: none; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; line-height: 1.4;
+}
+.project-tree-toggle:hover { color: var(--ink); }
+.project-children { margin: 2px 0 4px 12px; padding-left: 8px; border-left: 1px dashed var(--line); display: grid; gap: 3px; }
+.project-children[hidden] { display: none; }
+.project-child-item { width: 100%; padding: 6px 8px; }
+.project-wt-mark { color: var(--forest); font-size: 12px; flex: 0 0 auto; margin-top: 1px; }
+.project-item.has-active-child { border-color: transparent; }
+.project-item.has-active-child .thread-title { font-weight: 700; }
 .project-row-side { margin-left: auto; align-self: flex-start; flex: 0 0 auto; }
 .project-row-side .project-row-del { padding: 2px 7px; font-size: 11px; min-height: 0; }
 .row-more-btn, .row-delete-btn { padding: 3px 8px; font-size: 12px; min-height: 0; }

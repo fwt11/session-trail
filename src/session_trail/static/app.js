@@ -1925,6 +1925,7 @@ const projectState = {
   enabled: false,
   projects: [],
   hiddenProjects: [],
+  treeCollapsed: {},
   inbox: { thread_count: 0, approvals_pending: 0, background_count: 0 },
   memoryEnabled: true,
   selectedRoot: null,
@@ -2028,10 +2029,46 @@ function projectThreadsFor(root) {
   );
 }
 
+function findWorktreeChild(root) {
+  for (const p of projectState.projects) {
+    for (const w of p.worktrees || []) {
+      if (w.root_path === root) return { parent: p, child: w };
+    }
+  }
+  return null;
+}
+
+function worktreeBranchLabel(w) {
+  return w?.branch || `${t("project.wt_detached")} · ${(w?.head || "").slice(0, 8)}`;
+}
+
+function workspaceProjectInfo(root) {
+  const top = projectState.projects.find((p) => p.root_path === root);
+  if (top) return top;
+  const found = findWorktreeChild(root);
+  if (found) {
+    const { parent, child } = found;
+    return {
+      root_path: root,
+      name: `${parent.name} / ${worktreeBranchLabel(child)}`,
+      alias: null,
+      git_branch: child.branch || null,
+      pinned: false,
+      archived: false,
+      default_source: null,
+      thread_count: child.thread_count,
+      session_count: child.session_count,
+      worktree_parent: parent.root_path,
+      is_worktree_child: true,
+    };
+  }
+  return null;
+}
+
 function projectDisplayName(root) {
   if (root === "none") return t("project.inbox");
-  const found = projectState.projects.find((p) => p.root_path === root);
-  if (found) return found.name;
+  const info = workspaceProjectInfo(root);
+  if (info) return info.name;
   const tail = String(root || "").replace(/\/+$/, "").split("/").pop();
   return tail || root || "";
 }
@@ -2087,22 +2124,96 @@ function makeProjectSidebarItem(opts) {
   return item;
 }
 
+function makeWorktreeChildItem(parent, wt) {
+  const row = element("div", "thread-item project-item project-child-item" + (projectState.selectedRoot === wt.root_path ? " is-active" : ""));
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.dataset.projectRoot = wt.root_path;
+  row.dataset.worktreeChild = "1";
+  const mark = element("span", "project-wt-mark", "⑂");
+  const body = element("span", "thread-body");
+  const label = worktreeBranchLabel(wt);
+  const titleRow = element("span", "project-title-row");
+  titleRow.append(element("span", "thread-title", label), element("span", "project-branch", t("project.worktree_badge")));
+  body.append(titleRow);
+  const badges = element("span", "project-badges");
+  if (wt.thread_count > 0) badges.append(element("span", "", t("project.thread_count", { n: wt.thread_count })));
+  if (wt.approvals_pending > 0) badges.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: wt.approvals_pending })));
+  if (wt.background_count > 0) badges.append(element("span", "project-badge-bg", t("chat.background_badge")));
+  if (badges.children.length) body.append(badges);
+  row.append(mark, body);
+
+  const side = element("span", "project-row-side");
+  const rmBtn = element("button", "chip-toggle row-delete-btn project-row-del", t("project.delete_item"));
+  rmBtn.type = "button";
+  rmBtn.title = t("project.remove_worktree");
+  rmBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    removeWorktreeFlow(parent.root_path, wt.root_path).catch(() => {});
+  });
+  side.append(rmBtn);
+  row.append(side);
+
+  const open = () => openProject(wt.root_path).catch(() => {});
+  row.addEventListener("click", (event) => {
+    if (event.target.closest("button")) return;
+    open();
+  });
+  row.addEventListener("keydown", (event) => {
+    if (event.target !== row) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      open();
+    }
+  });
+  row.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openThreadMenu(event.clientX, event.clientY, [
+      { label: t("chat.new"), run: () => startNewThreadInProject(wt.root_path) },
+      { label: t("project.open_in_fm"), run: () => openProjectDirInFileManager(wt.root_path).catch(() => {}) },
+      { label: t("project.remove_worktree"), run: () => removeWorktreeFlow(parent.root_path, wt.root_path).catch(() => {}) },
+    ]);
+  });
+  return row;
+}
+
+async function removeWorktreeFlow(parentRoot, wtPath) {
+  if (!(await confirmDialog(t("project.wt_remove_confirm", { path: wtPath })))) return;
+  try {
+    await api("/api/projects/worktree/remove", {
+      method: "POST",
+      body: JSON.stringify({ root_path: parentRoot, path: wtPath }),
+    });
+  } catch (error) {
+    showToast(error.payload?.message || t("project.wt_remove_failed"));
+    return;
+  }
+  await Promise.all([loadProjects(), loadChatThreads()]);
+  if (projectState.selectedRoot === wtPath) {
+    await openProject(parentRoot);
+  }
+  showToast(t("project.wt_removed"));
+}
+
 function renderProjectSidebarList() {
   const query = chatState.threadQuery.trim().toLowerCase();
   const active = projectState.projects.filter((p) => !p.archived);
-  const visible = query
-    ? active.filter((p) =>
-        p.name.toLowerCase().includes(query) ||
-        p.root_path.toLowerCase().includes(query) ||
-        projectThreadsFor(p.root_path).some((th) => (th.title || "").toLowerCase().includes(query)),
-      )
-    : active;
+  const projectMatches = (p) =>
+    p.name.toLowerCase().includes(query) ||
+    p.root_path.toLowerCase().includes(query) ||
+    projectThreadsFor(p.root_path).some((th) => (th.title || "").toLowerCase().includes(query));
+  const childMatches = (w) =>
+    worktreeBranchLabel(w).toLowerCase().includes(query) || w.root_path.toLowerCase().includes(query);
+  const visible = query ? active.filter((p) => projectMatches(p) || (p.worktrees || []).some(childMatches)) : active;
   const list = document.getElementById("thread-list");
   list.replaceChildren();
   const empty = document.getElementById("threads-empty");
   empty.hidden = visible.length !== 0 || query.length > 0;
   for (const project of visible) {
-    list.append(makeProjectSidebarItem({
+    const group = element("div", "project-tree-group");
+    const kidsAll = project.worktrees || [];
+    const item = makeProjectSidebarItem({
       root: project.root_path,
       name: project.name,
       gitBranch: project.git_branch,
@@ -2112,7 +2223,31 @@ function renderProjectSidebarList() {
       approvals: project.approvals_pending,
       bgCount: project.background_count,
       lastAt: project.last_activity_at,
-    }));
+    });
+    const kids = query && !projectMatches(project) ? kidsAll.filter(childMatches) : kidsAll;
+    if (kidsAll.length) {
+      const collapsed = Boolean(projectState.treeCollapsed[project.root_path]) && !query;
+      const toggle = element("button", "project-tree-toggle", collapsed ? "▸" : "▾");
+      toggle.type = "button";
+      toggle.title = project.name;
+      toggle.setAttribute("aria-label", collapsed ? "展开 worktree" : "收起 worktree");
+      toggle.addEventListener("click", (event) => {
+        event.stopPropagation();
+        projectState.treeCollapsed[project.root_path] = !projectState.treeCollapsed[project.root_path];
+        renderThreadList();
+      });
+      item.insertBefore(toggle, item.firstChild);
+      const hasActiveChild = kidsAll.some((w) => w.root_path === projectState.selectedRoot);
+      if (hasActiveChild) item.classList.add("has-active-child");
+      group.append(item);
+      const kidsHost = element("div", "project-children");
+      kidsHost.hidden = collapsed;
+      for (const w of kids) kidsHost.append(makeWorktreeChildItem(project, w));
+      group.append(kidsHost);
+    } else {
+      group.append(item);
+    }
+    list.append(group);
   }
   const inboxThreads = projectThreadsFor("none");
   const inboxMatch = !query ||
@@ -2145,6 +2280,10 @@ function attachProjectContextMenu(item, project) {
     },
     { label: t("project.rename"), run: () => openProjectNameDialog(project) },
     {
+      label: t("project.new_worktree"),
+      run: () => openNewWorktreeDialog(project.root_path).catch(() => {}),
+    },
+    {
       label: t("project.archive"),
       run: () => archiveProjectByRoot(project.root_path).catch(() => {}),
     },
@@ -2169,96 +2308,6 @@ async function openProjectDirInFileManager(root) {
   } catch (error) {
     showToast(error.payload?.error || error.payload?.message || t("project.open_in_fm"));
   }
-}
-
-async function loadProjectWorktreesInto(host, root) {
-  let data;
-  try {
-    data = await api(`/api/projects/worktree/list?root_path=${encodeURIComponent(root)}`);
-  } catch (error) {
-    host.hidden = true;
-    return;
-  }
-  if (!host.isConnected || chatState.mode !== "project" || projectState.tab !== "threads" || projectState.selectedRoot !== root) return;
-  if (!data.is_git) {
-    host.hidden = true;
-    host.replaceChildren();
-    return;
-  }
-  host.hidden = false;
-  host.replaceChildren();
-  const head = element("div", "worktree-head-row");
-  head.append(element("span", "project-section-hint", `${t("project.worktrees")} · ${t("project.worktrees_hint")}`));
-  const addBtn = element("button", "chip-toggle", t("project.new_worktree"));
-  addBtn.type = "button";
-  addBtn.addEventListener("click", () => openNewWorktreeDialog(root).catch(() => {}));
-  head.append(addBtn);
-  host.append(head);
-  const list = element("div", "worktree-list");
-  for (const wt of data.worktrees || []) {
-    const row = element("div", "worktree-row");
-    const main = element("div", "worktree-main");
-    const titleLine = element("div", "worktree-title-line");
-    const titleText = wt.branch || `${t("project.wt_detached")} · ${(wt.head || "").slice(0, 8)}`;
-    titleLine.append(element("span", "", titleText));
-    if (wt.is_main) titleLine.append(element("span", "project-branch", t("project.wt_main_tag")));
-    else titleLine.append(element("span", "project-branch", t("project.worktree_badge")));
-    if (wt.is_current) titleLine.append(element("span", "project-branch", t("project.wt_current_tag")));
-    main.append(titleLine, element("code", "worktree-path", wt.path));
-    main.querySelector(".worktree-path").title = wt.path;
-    row.append(main);
-    const actions = element("div", "worktree-row-actions");
-    if (!wt.is_current) {
-      const openBtn = element("button", "chip-toggle", t("project.wt_open_project"));
-      openBtn.type = "button";
-      openBtn.addEventListener("click", async () => {
-        try {
-          const res = await api("/api/projects/add", {
-            method: "POST",
-            body: JSON.stringify({ path: wt.path }),
-          });
-          await Promise.all([loadProjects(), loadChatThreads()]);
-          await openProject(res.project.root_path);
-        } catch (error) {
-          showToast(error.payload?.message || t("project.add_failed"));
-        }
-      });
-      actions.append(openBtn);
-    }
-    const fmBtn = element("button", "chip-toggle", t("project.open_in_fm"));
-    fmBtn.type = "button";
-    fmBtn.addEventListener("click", () => openProjectDirInFileManager(wt.path).catch(() => {}));
-    actions.append(fmBtn);
-    if (!wt.is_main) {
-      const rmBtn = element("button", "chip-toggle row-delete-btn", t("project.delete_item"));
-      rmBtn.type = "button";
-      rmBtn.addEventListener("click", async () => {
-        if (!(await confirmDialog(t("project.wt_remove_confirm", { path: wt.path })))) return;
-        rmBtn.disabled = true;
-        try {
-          await api("/api/projects/worktree/remove", {
-            method: "POST",
-            body: JSON.stringify({ root_path: root, path: wt.path }),
-          });
-          const mainWt = (data.worktrees || []).find((w) => w.is_main) || (data.worktrees || [])[0];
-          await Promise.all([loadProjects(), loadChatThreads()]);
-          showToast(t("project.wt_removed"));
-          if (wt.is_current || projectState.selectedRoot === wt.path) {
-            if (mainWt && mainWt.path) await openProject(mainWt.path);
-          } else if (host.isConnected) {
-            await loadProjectWorktreesInto(host, root);
-          }
-        } catch (error) {
-          showToast(error.payload?.message || t("project.wt_remove_failed"));
-          rmBtn.disabled = false;
-        }
-      });
-      actions.append(rmBtn);
-    }
-    row.append(actions);
-    list.append(row);
-  }
-  host.append(list);
 }
 
 async function openNewWorktreeDialog(root) {
@@ -2413,8 +2462,9 @@ async function openNewWorktreeDialog(root) {
       await Promise.all([loadProjects(), loadChatThreads()]);
       dialog.close();
       showToast(t("project.wt_created"));
-      if (createThreadCb.checked) startNewThreadInProject(result.project.root_path);
-      else await openProject(result.project.root_path);
+      const wtRoot = result.path || result.root_path || result.project?.root_path;
+      if (createThreadCb.checked) startNewThreadInProject(wtRoot);
+      else await openProject(wtRoot);
     } catch (error) {
       errEl.textContent = error.payload?.message || t("project.wt_failed");
       errEl.hidden = false;
@@ -2522,7 +2572,7 @@ async function renderProjectWorkspace() {
   const root = projectState.selectedRoot;
   if (!container || !root || chatState.mode !== "project") return;
   const isInbox = root === "none";
-  const project = isInbox ? null : projectState.projects.find((p) => p.root_path === root);
+  const project = isInbox ? null : workspaceProjectInfo(root);
   const name = isInbox ? t("project.inbox") : (project?.name || projectDisplayName(root));
   const frag = document.createDocumentFragment();
 
@@ -2556,13 +2606,18 @@ async function renderProjectWorkspace() {
   newBtn.type = "button";
   newBtn.addEventListener("click", () => startNewThreadInProject(isInbox ? null : root));
   actions.append(newBtn);
-  if (!isInbox && project?.git_branch) {
+  if (!isInbox && project?.git_branch && !project.is_worktree_child) {
     const wtBtn = element("button", "chip-toggle", t("project.new_worktree"));
     wtBtn.type = "button";
     wtBtn.addEventListener("click", () => openNewWorktreeDialog(root).catch(() => {}));
     actions.append(wtBtn);
   }
-  if (!isInbox) {
+  if (!isInbox && project?.is_worktree_child) {
+    const rmWt = element("button", "chip-toggle row-delete-btn", t("project.remove_worktree"));
+    rmWt.type = "button";
+    rmWt.addEventListener("click", () => removeWorktreeFlow(project.worktree_parent, root).catch(() => {}));
+    actions.append(rmWt);
+  } else if (!isInbox) {
     const pinBtn = element("button", "chip-toggle", project?.pinned ? t("project.unpin") : t("project.pin"));
     pinBtn.type = "button";
     pinBtn.addEventListener("click", () => updateProjectMeta(root, { pinned: !project?.pinned }).catch(() => {}));
@@ -2645,14 +2700,11 @@ async function renderProjectTabBody(host, root, isInbox) {
     const approvalsWrap = element("div", "project-section");
     approvalsWrap.id = "project-approvals-wrap";
     approvalsWrap.hidden = true;
-    const wtWrap = element("div", "project-section worktree-section");
-    wtWrap.hidden = true;
     const threadsWrap = element("div", "project-section");
     threadsWrap.id = "project-threads-wrap";
-    host.append(approvalsWrap, wtWrap, threadsWrap);
+    host.append(approvalsWrap, threadsWrap);
     renderProjectThreadsInto(threadsWrap, root);
     loadProjectApprovalsInto(approvalsWrap, root).catch(() => {});
-    loadProjectWorktreesInto(wtWrap, root).catch(() => {});
     return;
   }
   if (projectState.tab === "history") {

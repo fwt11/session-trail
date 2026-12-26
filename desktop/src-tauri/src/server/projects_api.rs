@@ -73,13 +73,61 @@ pub(crate) fn known_project_root(state: &SharedState, raw_root: &str) -> Option<
         return Some(norm);
     }
     let (list, _, _) = projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref()).ok()?;
-    list.into_iter().find(|p| p.root_path == norm).map(|_| norm)
+    for p in list {
+        if p.root_path == norm || p.worktrees.iter().any(|w| w.root_path == norm) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+fn worktree_child_exists(state: &SharedState, root: &str) -> bool {
+    let Ok((list, _, _)) =
+        projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref())
+    else {
+        return false;
+    };
+    list.iter().any(|p| p.worktrees.iter().any(|w| w.root_path == root))
 }
 
 fn summary_for(state: &SharedState, root: &str) -> Option<ProjectSummary> {
     let (list, _, _) =
         projects::list_projects(&state.runtime.store, state.runtime.chat.as_deref()).ok()?;
-    list.into_iter().find(|p| p.root_path == root)
+    for p in list {
+        if p.root_path == root {
+            return Some(p);
+        }
+        for c in &p.worktrees {
+            if c.root_path == root {
+                let meta = state.runtime.store.get_project_meta(root).ok().flatten();
+                let name = worktree_display_name_safe(&c.root_path, &c.branch);
+                return Some(ProjectSummary {
+                    root_path: c.root_path.clone(),
+                    name,
+                    alias: meta.as_ref().and_then(|m| m.name.clone()),
+                    git_branch: c.branch.clone(),
+                    pinned: meta.as_ref().map(|m| m.pinned).unwrap_or(false),
+                    archived: meta.as_ref().map(|m| m.archived).unwrap_or(false),
+                    manual: meta.as_ref().map(|m| m.manual).unwrap_or(false),
+                    default_source: meta.as_ref().and_then(|m| m.default_source.clone()),
+                    exists: c.exists,
+                    thread_count: c.thread_count,
+                    session_count: c.session_count,
+                    approvals_pending: c.approvals_pending,
+                    background_count: c.background_count,
+                    last_activity_at: c.last_activity_at.clone(),
+                    worktrees: Vec::new(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn worktree_display_name_safe(wt_root: &str, branch: &Option<String>) -> String {
+    projects::worktree_display_name(wt_root).unwrap_or_else(|| {
+        branch.clone().unwrap_or_else(|| wt_root.to_string())
+    })
 }
 
 fn valid_default_source(value: &str) -> bool {
@@ -201,7 +249,7 @@ pub async fn update_project(
         Ok(meta) => meta,
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "read failed"),
     };
-    if existing.is_none() && summary_for(&state, &root).is_none() {
+    if existing.is_none() && summary_for(&state, &root).is_none() && !worktree_child_exists(&state, &root) {
         return not_found();
     }
 
@@ -257,6 +305,9 @@ pub async fn update_project(
     }
     match summary_for(&state, &root) {
         Some(project) => json_response(serde_json::json!({ "project": project })),
+        None if worktree_child_exists(&state, &root) => {
+            json_response(serde_json::json!({ "ok": true, "root_path": root }))
+        }
         None => not_found(),
     }
 }
@@ -1100,9 +1151,15 @@ pub async fn add_worktree(
         Some(project) => json_response(serde_json::json!({
             "project": project,
             "path": target_norm,
+            "root_path": target_norm,
             "branch": branch,
         })),
-        None => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "worktree project missing"),
+        None => json_response(serde_json::json!({
+            "project": { "root_path": target_norm, "name": branch, "git_branch": branch },
+            "path": target_norm,
+            "root_path": target_norm,
+            "branch": branch,
+        })),
     }
 }
 

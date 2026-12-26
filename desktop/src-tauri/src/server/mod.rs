@@ -758,6 +758,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_worktrees_nested_as_children_not_top_level_cards() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("tree-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C").arg(&repo).args(args).env("GIT_TERMINAL_PROMPT", "0")
+                .output().expect("run git");
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git_run(&["init", "-b", "main"]);
+        git_run(&["config", "user.email", "t@example.com"]);
+        git_run(&["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git_run(&["add", "."]);
+        git_run(&["commit", "-m", "init"]);
+
+        let repo_norm = crate::models::normalize_path(&repo.to_string_lossy());
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        runtime.store.create_thread(&proj_test_thread("th-main", &repo_norm)).unwrap();
+        let client = HttpClient::new(runtime.clone()).await;
+        client.post("/api/projects/add", serde_json::json!({ "path": repo_norm })).await;
+
+        // 经 API 建 .worktree/mimo（会写 manual meta 并默认建 project summary）
+        let wt1 = repo.join(".worktree/mimo");
+        let (status, body) = client.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "branch": "mimo", "mode": "new", "path": wt1.to_string_lossy()
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["path"], crate::models::normalize_path(&wt1.to_string_lossy()));
+        assert!(body["project"].is_object() && !body["project"].is_null());
+
+        // 未经 /projects/add 的外部 worktree 也应作为子节点出现在树里
+        let wt2 = base.path().join("external-ui");
+        git_run(&["worktree", "add", "-b", "ui", &wt2.to_string_lossy()]);
+        let wt1_norm = crate::models::normalize_path(&wt1.to_string_lossy());
+        let wt2_norm = crate::models::normalize_path(&wt2.to_string_lossy());
+
+        runtime.store.create_thread(&proj_test_thread("th-wt1", &wt1_norm)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-wt1-sub", &wt1.join("src").to_string_lossy())).unwrap();
+
+        let (status, body) = client.get("/api/projects").await;
+        assert_eq!(status, 200);
+        let tops = body["projects"].as_array().unwrap();
+        assert!(tops.iter().any(|p| p["root_path"] == repo_norm), "主仓必须是顶层项目");
+        assert!(tops.iter().all(|p| p["root_path"] != wt1_norm && p["root_path"] != wt2_norm), "worktree 不得再平铺成顶层卡片：{tops:?}");
+
+        let parent = tops.iter().find(|p| p["root_path"] == repo_norm).unwrap();
+        let kids = parent["worktrees"].as_array().expect("主项目应带 worktrees 子节点数组");
+        let c1 = kids.iter().find(|w| w["root_path"] == wt1_norm).expect("mimo 子节点存在");
+        let c2 = kids.iter().find(|w| w["root_path"] == wt2_norm).expect("未注册的外部 ui worktree 也应列为子节点");
+        assert_eq!(c1["branch"], "mimo");
+        assert_eq!(c2["branch"], "ui");
+        assert_eq!(c1["thread_count"], 2, "worktree 子节点只统计自己的对话（含其子目录）");
+        assert_eq!(parent["thread_count"], 1, "主仓对话计数不得混入 worktree 内对话");
+
+        let (_, tlist) = client.get("/api/chat/threads").await;
+        for (tid, expected_root) in [("th-wt1", &wt1_norm), ("th-wt1-sub", &wt1_norm), ("th-main", &repo_norm)] {
+            let t = tlist["threads"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap();
+            assert_eq!(t["project_root"].as_str().unwrap(), expected_root.as_str());
+        }
+
+        // 未注册 worktree 子节点也应能过 known_project_root 白名单（记忆/打开目录等）
+        let (status, _) = client.get(&format!("/api/projects/memory?root_path={}", urlencoding_lite(&wt2_norm))).await;
+        assert_eq!(status, 200, "树内 worktree 子节点应通过项目根白名单");
+    }
+
+    #[tokio::test]
     async fn project_delete_tombstone_moves_threads_to_inbox_and_restores() {
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -1465,7 +1536,10 @@ for l in sys.stdin:
 
         let (status, plist) = c.get("/api/projects").await;
         assert_eq!(status, 200);
-        assert!(plist["projects"].as_array().unwrap().iter().any(|p| p["root_path"] == wt1_norm.as_str()));
+        let tops = plist["projects"].as_array().unwrap();
+        assert!(tops.iter().all(|p| p["root_path"] != wt1_norm.as_str()), "worktree 不再平铺为顶层项目");
+        let parent = tops.iter().find(|p| p["root_path"] == repo_norm.as_str()).expect("父仓在顶层");
+        assert!(parent["worktrees"].as_array().unwrap().iter().any(|w| w["root_path"] == wt1_norm.as_str()), "worktree 作为父仓子节点展示");
     }
 
     #[cfg(unix)]

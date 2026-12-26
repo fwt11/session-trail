@@ -37,6 +37,22 @@ pub struct ProjectSummary {
     pub approvals_pending: i64,
     pub background_count: i64,
     pub last_activity_at: String,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeChild>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeChild {
+    pub root_path: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub detached: bool,
+    pub exists: bool,
+    pub thread_count: i64,
+    pub session_count: i64,
+    pub approvals_pending: i64,
+    pub background_count: i64,
+    pub last_activity_at: String,
 }
 
 pub fn home_normalized() -> String {
@@ -56,13 +72,30 @@ pub fn is_non_project_root(norm: &str, home_norm: &str) -> bool {
         || Path::new(norm).parent().is_none()
 }
 
+/// 校验真实 git 标记：目录型 `.git` 必须有 HEAD 文件；文件型 `.git`（linked worktree）必须含 gitdir: 指针。
+/// 外部 Codex/bwrap 沙箱在 `/tmp` 建的空 `.git` 挂载目标占位目录（无 HEAD）不再被误判成 git 根。
+fn has_valid_dotgit(dotgit: &Path) -> bool {
+    if dotgit.is_dir() {
+        dotgit.join("HEAD").is_file()
+    } else if dotgit.is_file() {
+        std::fs::metadata(dotgit)
+            .ok()
+            .filter(|m| m.len() <= 4096)
+            .and_then(|_| std::fs::read(dotgit).ok())
+            .map(|b| String::from_utf8_lossy(&b).trim_start().starts_with("gitdir:"))
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
 pub fn find_git_root(workdir_norm: &str, home_norm: &str) -> Option<String> {
     for ancestor in Path::new(workdir_norm).ancestors() {
         let norm = normalize_path(&ancestor.to_string_lossy());
         if is_non_project_root(&norm, home_norm) {
             continue;
         }
-        if ancestor.join(".git").exists() {
+        if has_valid_dotgit(&ancestor.join(".git")) {
             return Some(norm);
         }
     }
@@ -136,17 +169,26 @@ pub fn resolve_project_root_filtered(
             }
         }
     }
+    let git_root = git_cache
+        .entry(norm.clone())
+        .or_insert_with(|| find_git_root(&norm, home_norm))
+        .clone();
     let resolved = if let Some(manual) = best_manual {
-        Some(manual)
-    } else {
-        let git_root = git_cache
-            .entry(norm.clone())
-            .or_insert_with(|| find_git_root(&norm, home_norm));
-        if let Some(found) = git_root {
-            Some(found.clone())
+        // manual 根目录内部若嵌套了独立 .git（如 .worktree/<slug> 的 .git 文件），
+        // 内嵌 worktree 边界优先，避免未单独注册的 worktree 对话被外层 manual 主仓吞掉。
+        if let Some(g) = &git_root {
+            if g != &manual && g.starts_with(&format!("{manual}/")) {
+                Some(g.clone())
+            } else {
+                Some(manual)
+            }
         } else {
-            Some(norm)
+            Some(manual)
         }
+    } else if let Some(g) = git_root {
+        Some(g)
+    } else {
+        Some(norm)
     };
     match resolved {
         Some(root) if hidden_roots.iter().any(|h| h == &root) => None,
@@ -327,8 +369,99 @@ pub fn list_projects(
             approvals_pending: acc.map(|a| a.approvals_pending).unwrap_or(0),
             background_count: acc.map(|a| a.background_count).unwrap_or(0),
             last_activity_at: acc.map(|a| a.last_activity_at.clone()).unwrap_or_default(),
+            worktrees: Vec::new(),
         });
     }
+
+    // 树形归组：linked worktree 挂到所属主仓的 worktrees 子节点下，不再平铺成顶层卡片。
+    // 对话/会话归属（acc_by_root / project_root）仍按 worktree 自身路径精确计算。
+    let mut family_children: HashMap<String, Vec<WorktreeEntry>> = HashMap::new();
+    let mut linked_to_main: HashMap<String, String> = HashMap::new();
+    let mut seen_mains: HashSet<String> = HashSet::new();
+    for p in &projects {
+        if linked_to_main.contains_key(&p.root_path) || !is_git_workdir(&p.root_path) {
+            continue;
+        }
+        let Ok(wts) = list_git_worktrees(&p.root_path) else {
+            continue;
+        };
+        if wts.len() < 2 {
+            continue;
+        }
+        let main_path = normalize_path(&wts[0].path);
+        if !seen_mains.insert(main_path.clone()) {
+            continue;
+        }
+        for w in wts.iter().skip(1) {
+            linked_to_main.insert(normalize_path(&w.path), main_path.clone());
+        }
+        family_children.insert(main_path, wts.into_iter().skip(1).collect());
+    }
+
+    let mut kids_by_main: HashMap<String, Vec<WorktreeChild>> = HashMap::new();
+    let mut archived_wt_summaries: Vec<ProjectSummary> = Vec::new();
+    for (main_path, wts) in &family_children {
+        for w in wts {
+            let wt_path = normalize_path(&w.path);
+            let meta = meta_by_root.get(&wt_path);
+            if meta.map(|m| m.hidden).unwrap_or(false) {
+                continue;
+            }
+            if meta.map(|m| m.archived).unwrap_or(false) {
+                let acc = acc_by_root.get(&wt_path);
+                let alias = meta
+                    .and_then(|m| m.name.clone())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let name = alias.clone().unwrap_or_else(|| {
+                    worktree_display_name(&wt_path)
+                        .unwrap_or_else(|| w.branch.clone().unwrap_or_else(|| wt_path.clone()))
+                });
+                archived_wt_summaries.push(ProjectSummary {
+                    root_path: wt_path.clone(),
+                    name,
+                    alias,
+                    git_branch: w.branch.clone(),
+                    pinned: meta.map(|m| m.pinned).unwrap_or(false),
+                    archived: true,
+                    manual: meta.map(|m| m.manual).unwrap_or(false),
+                    default_source: meta.and_then(|m| m.default_source.clone()),
+                    exists: Path::new(&wt_path).is_dir(),
+                    thread_count: acc.map(|a| a.thread_count).unwrap_or(0),
+                    session_count: acc.map(|a| a.session_count).unwrap_or(0),
+                    approvals_pending: acc.map(|a| a.approvals_pending).unwrap_or(0),
+                    background_count: acc.map(|a| a.background_count).unwrap_or(0),
+                    last_activity_at: acc.map(|a| a.last_activity_at.clone()).unwrap_or_default(),
+                    worktrees: Vec::new(),
+                });
+                continue;
+            }
+            let acc = acc_by_root.get(&wt_path);
+            kids_by_main.entry(main_path.clone()).or_default().push(WorktreeChild {
+                root_path: wt_path.clone(),
+                branch: w.branch.clone(),
+                head: w.head.clone(),
+                detached: w.detached,
+                exists: Path::new(&wt_path).is_dir(),
+                thread_count: acc.map(|a| a.thread_count).unwrap_or(0),
+                session_count: acc.map(|a| a.session_count).unwrap_or(0),
+                approvals_pending: acc.map(|a| a.approvals_pending).unwrap_or(0),
+                background_count: acc.map(|a| a.background_count).unwrap_or(0),
+                last_activity_at: acc.map(|a| a.last_activity_at.clone()).unwrap_or_default(),
+            });
+        }
+    }
+
+    let top_roots: HashSet<String> = projects.iter().map(|p| p.root_path.clone()).collect();
+    projects.retain(|p| match linked_to_main.get(&p.root_path) {
+        Some(main) if top_roots.contains(main) => false,
+        _ => true,
+    });
+    for p in &mut projects {
+        p.worktrees = kids_by_main.remove(&p.root_path).unwrap_or_default();
+    }
+    projects.extend(archived_wt_summaries);
+
     projects.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
@@ -395,7 +528,7 @@ fn run_git_lines(root: &str, args: &[&str]) -> Result<String, String> {
 }
 
 pub fn is_git_workdir(root: &str) -> bool {
-    Path::new(root).join(".git").exists()
+    has_valid_dotgit(&Path::new(root).join(".git"))
 }
 
 pub fn list_git_worktrees(root: &str) -> Result<Vec<WorktreeEntry>, String> {
@@ -683,6 +816,65 @@ mod tests {
     }
 
     #[test]
+    fn find_git_root_skips_empty_dotgit_placeholder_without_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("fake-home");
+        make_dir(&home);
+        let outer = make_git_repo(&dir.path().join("outer-repo"));
+        let nested = dir.path().join("outer-repo/nonrepo");
+        std::fs::create_dir_all(nested.join(".git")).unwrap(); // 空 .git 占位目录，无 HEAD（模拟沙箱挂载目标）
+        std::fs::create_dir_all(nested.join("sub")).unwrap();
+        let home_norm = normalize_path(&home.to_string_lossy());
+        let sub_str = normalize_path(&nested.join("sub").to_string_lossy());
+        assert_eq!(
+            find_git_root(&sub_str, &home_norm).as_deref(),
+            Some(outer.as_str()),
+            "无 HEAD 的空 .git 占位目录不得被认作 git 根，应继续向上找到合法父仓"
+        );
+
+        let file_fake = dir.path().join("file-fake");
+        make_dir(&file_fake);
+        std::fs::write(file_fake.join(".git"), b"not a gitdir pointer\n").unwrap();
+        assert_eq!(
+            find_git_root(&normalize_path(&file_fake.to_string_lossy()), &home_norm).as_deref(),
+            None,
+            "非 gitdir: 指针的 .git 文件不应被当仓库根（父目录链上均无仓库）"
+        );
+
+        let real_wt = dir.path().join("real-wt");
+        make_dir(&real_wt);
+        std::fs::write(real_wt.join(".git"), b"gitdir: /tmp/some-real-gitdir\n").unwrap();
+        assert_eq!(
+            find_git_root(&normalize_path(&real_wt.to_string_lossy()), &home_norm).as_deref(),
+            Some(normalize_path(&real_wt.to_string_lossy()).as_str()),
+            "合法 gitdir: 文件指针应被识别为 worktree 根"
+        );
+    }
+
+    #[test]
+    fn nested_worktree_root_beats_outer_manual_root_even_when_unregistered() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_dir = dir.path().join("home");
+        let home_norm = make_git_repo(&home_dir);
+        let main_repo = dir.path().join("mainrepo");
+        let main_norm = make_git_repo(&main_repo);
+        let wt = main_repo.join(".worktree/wt-x");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/.git/worktrees/wt-x\n", main_repo.display())).unwrap();
+        let wt_norm = normalize_path(&wt.to_string_lossy());
+        let manual_roots = vec![main_norm.clone()];
+        let mut cache = HashMap::new();
+        let got = resolve_project_root_filtered(
+            &wt.join("src").to_string_lossy(),
+            &home_norm,
+            &manual_roots,
+            &[],
+            &mut cache,
+        );
+        assert_eq!(got.as_deref(), Some(wt_norm.as_str()), "未单独注册的嵌套 worktree 对话不得被外层 manual 主仓吞掉");
+    }
+
+    #[test]
     fn project_root_git_subdir_home_manual_and_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
@@ -717,27 +909,30 @@ mod tests {
         assert_eq!(resolve_project_root("", &home_norm, &[], &mut cache), None);
         assert_eq!(resolve_project_root(".", &home_norm, &[], &mut cache), None);
 
-        // 手动根：最长匹配优先；边界必须是 /
-        let manual_roots = vec![normalize_path("/tmp/m-a"), normalize_path("/tmp/m-a/sub")];
+        // 手动根：最长匹配优先；边界必须是 /（用本次测试专属临时目录，不写死 /tmp 固定路径）
+        let ma = base.join("m-a");
+        let ma_sub = ma.join("sub");
+        let ma2 = base.join("m-a2");
+        let manual_roots = vec![normalize_path(&ma.to_string_lossy()), normalize_path(&ma_sub.to_string_lossy())];
         assert_eq!(
-            resolve_project_root("/tmp/m-a/sub/deep", &home_norm, &manual_roots, &mut cache).as_deref(),
-            Some(normalize_path("/tmp/m-a/sub").as_str())
+            resolve_project_root(&ma_sub.join("deep").to_string_lossy(), &home_norm, &manual_roots, &mut cache).as_deref(),
+            Some(normalize_path(&ma_sub.to_string_lossy()).as_str())
         );
         assert_eq!(
-            resolve_project_root("/tmp/m-a/other", &home_norm, &manual_roots, &mut cache).as_deref(),
-            Some(normalize_path("/tmp/m-a").as_str())
+            resolve_project_root(&ma.join("other").to_string_lossy(), &home_norm, &manual_roots, &mut cache).as_deref(),
+            Some(normalize_path(&ma.to_string_lossy()).as_str())
         );
         assert_eq!(
-            resolve_project_root("/tmp/m-a2", &home_norm, &manual_roots, &mut cache).as_deref(),
-            Some(normalize_path("/tmp/m-a2").as_str()),
-            "/tmp/m-a2 不能被 /tmp/m-a 吞并"
+            resolve_project_root(&ma2.to_string_lossy(), &home_norm, &manual_roots, &mut cache).as_deref(),
+            Some(normalize_path(&ma2.to_string_lossy()).as_str()),
+            "兄弟目录前缀不能被 manual 根吞并"
         );
 
         // 已删除目录的历史 workdir 仍归组到原路径，返回 None 仅限收件箱边界
-        let gone = normalize_path("/tmp/st-gone-nonexistent-xyz/sub");
+        let gone = normalize_path(&base.join("gone-nonexistent/sub").to_string_lossy());
         assert_eq!(
             resolve_project_root(&gone, &home_norm, &[], &mut cache),
-            Some(normalize_path("/tmp/st-gone-nonexistent-xyz/sub"))
+            Some(gone.clone())
         );
     }
 
