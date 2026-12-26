@@ -583,25 +583,85 @@ impl PostTurnActivity {
                 let tool_kind = update.get("kind").and_then(Value::as_str).map(String::from);
                 let status = update.get("status").and_then(Value::as_str).map(String::from);
                 // 未收束工具清单：kimi 的 detached 任务不会给终态，
-                // 「Starting background: …」这类标题是唯一能告诉用户「还在跑什么」的线索
+                // 「Starting background: …」这类标题是唯一能告诉用户「还在跑什么」的线索。
+                // 同时缓存命令与最新输出尾部供「点图标看详情」弹窗使用（空更新不覆盖旧值）。
                 if !call_id.is_empty() {
+                    let command = update
+                        .get("rawInput")
+                        .and_then(|raw| raw.get("command"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let mut out_texts: Vec<String> = Vec::new();
+                    if let Some(items) = update.get("content").and_then(Value::as_array) {
+                        for item in items {
+                            let text = item
+                                .get("content")
+                                .and_then(|inner| inner.get("text"))
+                                .and_then(Value::as_str)
+                                .or_else(|| item.get("text").and_then(Value::as_str));
+                            if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+                                out_texts.push(t.to_string());
+                            }
+                        }
+                    }
+                    let raw_out = update
+                        .get("rawOutput")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let output_tail = if !out_texts.is_empty() {
+                        Some(tail_chars(&out_texts.join("\n"), 2000))
+                    } else {
+                        raw_out.map(|s| tail_chars(s, 2000))
+                    };
+                    let detail_val = approval_detail(update);
+                    let has_detail = detail_val
+                        .get("texts")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                        || detail_val
+                            .get("raw_input")
+                            .map(|v| !v.is_null() && v.as_object().map(|o| !o.is_empty()).unwrap_or(true))
+                            .unwrap_or(false);
+                    let detail_json = if has_detail { Some(detail_val) } else { None };
+                    let now_iso = crate::store::utc_now();
                     if let Some(existing) = self
                         .tools
                         .iter_mut()
                         .find(|item| item.get("id").and_then(Value::as_str) == Some(call_id.as_str()))
                     {
-                        if let Some(title) = title.as_ref() {
+                        if let Some(title) = title.as_ref().filter(|s| !s.is_empty()) {
                             existing["title"] = json!(title);
+                        }
+                        if let Some(kind) = tool_kind.as_ref().filter(|s| !s.is_empty()) {
+                            existing["kind"] = json!(kind);
                         }
                         if let Some(status) = status.as_ref() {
                             existing["status"] = json!(status);
                         }
+                        if let Some(command) = command.as_ref() {
+                            existing["command"] = json!(command);
+                        }
+                        if let Some(output) = output_tail.as_ref() {
+                            existing["output"] = json!(output);
+                        }
+                        if let Some(detail) = detail_json.as_ref() {
+                            existing["detail"] = detail.clone();
+                        }
+                        existing["updated_at"] = json!(now_iso);
                     } else {
                         self.tools.push(json!({
                             "id": call_id,
                             "title": title.clone().unwrap_or_default(),
                             "kind": tool_kind.clone().unwrap_or_default(),
                             "status": status.clone().unwrap_or_else(|| "pending".to_string()),
+                            "command": command.unwrap_or_default(),
+                            "output": output_tail.unwrap_or_default(),
+                            "detail": detail_json.unwrap_or(Value::Null),
+                            "updated_at": now_iso,
                         }));
                     }
                 }
@@ -631,6 +691,17 @@ impl PostTurnActivity {
             }
             _ => {}
         }
+    }
+
+    fn unfinished_tools(&self) -> Vec<Value> {
+        self.tools
+            .iter()
+            .filter(|item| {
+                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                !matches!(status, "completed" | "failed" | "cancelled")
+            })
+            .cloned()
+            .collect()
     }
 
     /// 给界面看的一行摘要（最近一次说的话）
@@ -2787,7 +2858,8 @@ impl ChatManager {
                     "id": thread_id,
                     "active": true,
                     "updated_at": activity.last_update_at,
-                    "tools": activity.tools,
+                    "tools": activity.unfinished_tools(),
+                    "quiet_secs": activity.last_update.elapsed().as_secs(),
                     "preview": activity.preview(),
                 })
             })
@@ -2812,7 +2884,8 @@ impl ChatManager {
             "id": thread_id,
             "active": true,
             "updated_at": activity.last_update_at,
-            "tools": activity.tools,
+            "tools": activity.unfinished_tools(),
+            "quiet_secs": activity.last_update.elapsed().as_secs(),
             "preview": activity.preview(),
         }))
     }
@@ -4201,6 +4274,14 @@ fn acp_env(source: &str) -> HashMap<String, String> {
 /// 「命令」「工作目录」「Requesting approval to ...」，结构化入参在 rawInput。
 /// 我们此前只取 toolCall.title（= "Bash"），审批时用户看不到要跑什么命令，
 /// 审批就失去依据——这里把细节提取出来随审批行落库并展示。
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    text.chars().skip(count - max).collect()
+}
+
 pub fn approval_detail(tool_call: &Value) -> Value {
     let mut texts: Vec<String> = Vec::new();
     if let Some(items) = tool_call.get("content").and_then(Value::as_array) {
@@ -5735,5 +5816,103 @@ mod quota_avoid_tests {
         assert!(reply.contains("第二跳请继续"), "第三任正常收到用户原话：{reply}");
         assert!(reply.contains("此前由 minimax-code 处理"), "第三任接手说明显示上一任 agent：{reply}");
         assert!(reply.contains("context-map.md") && reply.contains("thread-history.md"), "第三任仍拿到最新上下文附件：{reply}");
+    }
+}
+
+
+#[cfg(test)]
+mod post_turn_tool_detail_tests {
+    use super::*;
+    use super::e2e_tests::{E2E_MUTEX, make_manager};
+
+    #[test]
+    fn post_turn_record_stores_command_output_tail_and_tool_updated_at() {
+        let mut act = PostTurnActivity::new();
+        let long_out = format!("HEAD_PART_{}", "x".repeat(2600));
+        act.record(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Running: cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test --offline context_map" },
+            "content": [{ "type": "content", "content": { "type": "text", "text": long_out } }]
+        }));
+        assert_eq!(act.tools.len(), 1);
+        let t0 = &act.tools[0];
+        assert_eq!(t0["command"].as_str().unwrap_or(""), "cargo test --offline context_map");
+        assert_eq!(t0["command"].as_str().unwrap_or("").is_empty(), false);
+        assert_eq!(t0["status"].as_str().unwrap_or(""), "in_progress");
+        let out = t0["output"].as_str().unwrap_or("");
+        assert!(out.len() <= 2100 && out.len() >= 1950, "output 应保留尾部约 2000 字：len={}", out.len());
+        assert!(!out.contains("HEAD_PART_"), "超长 output 应保留尾部而非头部");
+        assert!(t0["updated_at"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+
+        // 后续仅状态更新（无 command / 空 content）不清掉已有命令与输出
+        act.record(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "in_progress",
+            "content": []
+        }));
+        assert_eq!(act.tools[0]["command"].as_str().unwrap_or(""), "cargo test --offline context_map");
+        assert!(act.tools[0]["output"].as_str().unwrap_or("").len() >= 1950);
+
+        // 收到非空的新输出则更新为最新尾部
+        act.record(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "in_progress",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "NEW_TAIL_RESULT_OK" } }]
+        }));
+        assert_eq!(act.tools[0]["output"].as_str().unwrap_or(""), "NEW_TAIL_RESULT_OK");
+        assert_eq!(
+            act.tools[0]["command"].as_str().unwrap_or(""),
+            "cargo test --offline context_map",
+            "无 rawInput 的 tool_call_update content 是输出而非命令，不得覆盖原 command"
+        );
+    }
+
+    #[test]
+    fn post_turn_summaries_filter_terminal_tools_and_expose_quiet_secs() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let tid = "thread-bg-test";
+
+        // 两个回合外工具：一个 running，一个随后 completed
+        manager.record_post_turn_update(tid, &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "bg-run",
+            "title": "Running: python3 worker.py",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "python3 worker.py" }
+        }));
+        manager.record_post_turn_update(tid, &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "bg-done",
+            "title": "Running: sleep 1",
+            "kind": "execute",
+            "status": "in_progress"
+        }));
+        manager.record_post_turn_update(tid, &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bg-done",
+            "status": "completed"
+        }));
+
+        let status = manager.post_turn_status(tid).expect("回合外状态存在");
+        let tools = status["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "已完成工具不应再列为未收束工具：{tools:?}");
+        assert_eq!(tools[0]["id"].as_str().unwrap_or(""), "bg-run");
+        assert_eq!(tools[0]["command"].as_str().unwrap_or(""), "python3 worker.py");
+        assert!(status["quiet_secs"].as_u64().is_some(), "应暴露 quiet_secs 供前端判断静默时长：{status}");
+
+        let summaries = manager.post_turn_summaries();
+        let item = summaries.iter().find(|s| s["id"].as_str() == Some(tid)).expect("summaries 含该线程");
+        assert_eq!(item["tools"].as_array().unwrap().len(), 1);
+        assert!(item["quiet_secs"].as_u64().is_some());
     }
 }

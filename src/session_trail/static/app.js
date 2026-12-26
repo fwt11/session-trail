@@ -3327,46 +3327,232 @@ function applyActivityBadges() {
   }
 }
 
-// 输入框上方的横幅：当前查看的线程仍在后台跑时出现
+// 输入框上方的紧凑后台运行条：左侧旋转动画标志 + 每个未收束后台工具一个动态图标
+let bgDetailState = null; // { threadId, toolId, lastTool, settled }
+
+function cleanBgToolTitle(raw) {
+  const cleaned = String(raw || "").replace(/^(Running|Starting background|Executing)\s*:\s*/i, "").trim();
+  return cleaned || String(raw || "").trim() || t("chat.step_tool");
+}
+
+function bgToolGlyph(tool) {
+  const kind = String(tool?.kind || "");
+  const title = String(tool?.title || "");
+  if (kind === "execute" || /^(Running|Starting background|Executing)\s*:/i.test(title)) return ">_";
+  const letter = kind.trim().charAt(0);
+  return letter ? letter.toUpperCase() : "T";
+}
+
+function syncBgTaskIcons(host, tools) {
+  const byId = new Map();
+  for (const btn of Array.from(host.children)) {
+    const id = btn.dataset.toolId;
+    if (tools.some((tool) => String(tool.id) === id)) byId.set(id, btn);
+    else btn.remove();
+  }
+  const ordered = [];
+  for (const tool of tools) {
+    const id = String(tool.id);
+    let btn = byId.get(id);
+    if (!btn) {
+      btn = element("button", "bg-task-icon");
+      btn.type = "button";
+      btn.dataset.toolId = id;
+      btn.append(element("span", "bg-task-glyph", bgToolGlyph(tool)));
+      btn.addEventListener("click", () => {
+        if (btn._toolSnapshot) openTaskDetailDialog(btn._toolSnapshot);
+      });
+    }
+    btn._toolSnapshot = tool;
+    const glyph = bgToolGlyph(tool);
+    const glyphEl = btn.firstElementChild;
+    if (glyphEl && glyphEl.textContent !== glyph) glyphEl.textContent = glyph;
+    const label = cleanBgToolTitle(tool.title || tool.kind || "");
+    const tip = t("chat.bg_open_detail", { label: label.slice(0, 90) });
+    if (btn.title !== tip) btn.title = tip;
+    if (btn.getAttribute("aria-label") !== tip) btn.setAttribute("aria-label", tip);
+    ordered.push(btn);
+  }
+  let cursor = host.firstElementChild;
+  for (const btn of ordered) {
+    if (btn === cursor) cursor = cursor.nextElementSibling;
+    else host.insertBefore(btn, cursor);
+  }
+}
+
+function ensureTaskDetailDialog() {
+  let dialog = document.getElementById("task-detail-dialog");
+  if (dialog) return dialog;
+  dialog = document.createElement("dialog");
+  dialog.id = "task-detail-dialog";
+  dialog.className = "session-dialog task-detail-dialog";
+  dialog.setAttribute("aria-labelledby", "task-detail-heading");
+
+  const top = element("div", "dialog-topline");
+  const heading = element("h3", "", t("chat.task_detail_title"));
+  heading.id = "task-detail-heading";
+  top.append(heading);
+  const closeBtn = element("button", "text-button", t("dialog.close"));
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => dialog.close());
+  top.append(closeBtn);
+
+  const statusLine = element("div", "task-detail-statusline");
+  const badge = element("span", "task-detail-badge", "");
+  badge.id = "task-detail-status";
+  const toolTitle = element("span", "task-detail-tool-title", "");
+  toolTitle.id = "task-detail-tool-title";
+  statusLine.append(badge, toolTitle);
+
+  const cmdSec = element("div", "task-detail-section");
+  const cmdPre = element("pre", "task-detail-pre", "");
+  cmdPre.id = "task-detail-command";
+  cmdSec.append(element("div", "task-detail-label", t("chat.task_detail_command")), cmdPre);
+
+  const outSec = element("div", "task-detail-section");
+  const outPre = element("pre", "task-detail-pre task-detail-output", "");
+  outPre.id = "task-detail-output";
+  outSec.append(element("div", "task-detail-label", t("chat.task_detail_output")), outPre);
+
+  const footer = element("div", "task-detail-footer");
+  const metaSpan = element("span", "task-detail-meta", "");
+  metaSpan.id = "task-detail-meta";
+  const viewBtn = element("button", "button button-accent", t("chat.task_detail_view_thread"));
+  viewBtn.id = "task-detail-view-thread";
+  viewBtn.type = "button";
+  viewBtn.addEventListener("click", () => {
+    const threadId = bgDetailState?.threadId || chatState.activeThreadId;
+    dialog.close();
+    if (threadId) selectThread(threadId).catch(() => {});
+  });
+  footer.append(metaSpan, viewBtn);
+
+  dialog.append(top, statusLine, cmdSec, outSec, footer);
+  dialog.addEventListener("close", () => { bgDetailState = null; });
+  document.body.append(dialog);
+  return dialog;
+}
+
+function bgToolStatusBadge(tool, settled) {
+  const status = String(tool?.status || "");
+  if (status === "completed") return { text: t("chat.task_status_completed"), done: true };
+  if (status === "failed") return { text: t("chat.task_status_failed"), done: true };
+  if (status === "cancelled") return { text: t("chat.task_status_cancelled"), done: true };
+  if (settled) return { text: t("chat.task_status_settled"), done: true };
+  return { text: t("chat.task_status_running"), done: false };
+}
+
+function renderTaskDetailDialog() {
+  const dialog = document.getElementById("task-detail-dialog");
+  if (!dialog || !dialog.open || !bgDetailState) return;
+  if (chatState.activeThreadId !== bgDetailState.threadId) {
+    dialog.close();
+    return;
+  }
+  const activity = chatState.activity[bgDetailState.threadId];
+  const liveTools = (activity && Array.isArray(activity.tools)) ? activity.tools : [];
+  const found = liveTools.find((tool) => String(tool?.id) === bgDetailState.toolId);
+  if (found) {
+    bgDetailState.lastTool = found;
+    bgDetailState.settled = false;
+  } else {
+    bgDetailState.settled = true;
+  }
+  const tool = bgDetailState.lastTool || {};
+  const badge = bgToolStatusBadge(tool, bgDetailState.settled);
+  const badgeEl = document.getElementById("task-detail-status");
+  badgeEl.textContent = badge.text;
+  badgeEl.classList.toggle("is-done", badge.done);
+  document.getElementById("task-detail-tool-title").textContent = cleanBgToolTitle(tool.title || tool.kind || "");
+
+  const detail = tool.detail && typeof tool.detail === "object" ? tool.detail : {};
+  let cmdText = "";
+  if (tool.command) {
+    cmdText = tool.command;
+  } else if (detail.raw_input && typeof detail.raw_input === "object" && Object.keys(detail.raw_input).length) {
+    cmdText = JSON.stringify(detail.raw_input, null, 2);
+  } else if (tool.title) {
+    cmdText = cleanBgToolTitle(tool.title);
+  }
+  const cmdEl = document.getElementById("task-detail-command");
+  cmdEl.textContent = cmdText || t("chat.task_detail_no_data");
+
+  const outText = tool.output || activity?.preview || t("chat.task_detail_no_data");
+  const outEl = document.getElementById("task-detail-output");
+  const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 40;
+  if (outEl.textContent !== outText) {
+    outEl.textContent = outText;
+    if (atBottom) outEl.scrollTop = outEl.scrollHeight;
+  }
+
+  const updated = tool.updated_at || activity?.updated_at;
+  let meta = t("chat.task_detail_meta_updated", { time: updated ? formatFullTime(updated) : t("common.unknown") });
+  const quietSecs = Number(activity?.quiet_secs || 0);
+  if (quietSecs >= 60 && !bgDetailState.settled) {
+    meta += ` · ${t("chat.bg_quiet_minutes", { n: Math.max(1, Math.floor(quietSecs / 60)) })}`;
+  }
+  document.getElementById("task-detail-meta").textContent = meta;
+}
+
+function openTaskDetailDialog(tool) {
+  const threadId = chatState.activeThreadId;
+  if (!threadId || !tool || tool.id == null) return;
+  const dialog = ensureTaskDetailDialog();
+  bgDetailState = { threadId, toolId: String(tool.id), lastTool: tool, settled: false };
+  if (!dialog.open) dialog.showModal();
+  renderTaskDetailDialog();
+}
+
 function renderBackgroundNotice() {
   const box = document.getElementById("chat-background");
   if (!box) return;
   const activity = chatState.activity[chatState.activeThreadId];
   if (!activity || !activity.active) {
     box.hidden = true;
-    box.replaceChildren();
+    renderTaskDetailDialog();
     return;
   }
-  box.replaceChildren();
-  const head = element("div", "chat-background-line");
-  head.append(
-    element("span", "chat-background-dot"),
-    element("span", "chat-background-title", t("chat.background_title")),
-  );
-  box.append(head);
-  if (activity.preview) {
-    box.append(element("div", "chat-background-preview", activity.preview));
-  }
-  const tools = (activity.tools || [])
-    .map((tool) => tool && tool.title)
-    .filter(Boolean);
-  if (tools.length) {
-    box.append(
-      element("div", "chat-background-tools", t("chat.background_tools", { tools: tools.join(" · ") })),
+  let iconsHost = box.querySelector(".bg-task-icons");
+  if (!iconsHost) {
+    const main = element("div", "bg-status-main");
+    main.append(
+      element("span", "bg-status-spinner"),
+      element("span", "bg-status-label", ""),
+      element("span", "bg-status-meta", ""),
     );
+    main.children[1].id = "bg-status-label";
+    main.children[2].id = "bg-status-meta";
+    iconsHost = element("div", "bg-task-icons");
+    const preview = element("span", "bg-inline-preview", "");
+    preview.id = "bg-inline-preview";
+    preview.hidden = true;
+    const refresh = element("button", "button chat-background-refresh", t("chat.background_refresh"));
+    refresh.id = "bg-refresh-progress";
+    refresh.type = "button";
+    refresh.onclick = () => {
+      if (chatState.activeThreadId) selectThread(chatState.activeThreadId).catch(() => {});
+    };
+    box.replaceChildren(main, iconsHost, preview, refresh);
   }
-  const meta = element("div", "chat-background-meta");
-  meta.append(
-    element("span", "", t("chat.background_updated", { time: formatTime(activity.updated_at) })),
-  );
-  const refresh = element("button", "button chat-background-refresh", t("chat.background_refresh"));
-  refresh.type = "button";
-  refresh.addEventListener("click", () => {
-    if (chatState.activeThreadId) selectThread(chatState.activeThreadId).catch(() => {});
-  });
-  meta.append(refresh);
-  box.append(meta);
+  const tools = (Array.isArray(activity.tools) ? activity.tools : []).filter((tool) => tool && tool.id != null);
+  const quietSecs = Number(activity.quiet_secs || 0);
+  const isQuiet = quietSecs >= 60;
+  box.classList.toggle("is-quiet", isQuiet);
+  document.getElementById("bg-status-label").textContent = tools.length ? t("chat.bg_running_label") : t("chat.bg_active_label");
+  document.getElementById("bg-status-meta").textContent = isQuiet
+    ? t("chat.bg_quiet_minutes", { n: Math.max(1, Math.floor(quietSecs / 60)) })
+    : (activity.updated_at ? t("chat.background_updated", { time: formatTime(activity.updated_at) }) : "");
+  syncBgTaskIcons(iconsHost, tools);
+  const previewEl = document.getElementById("bg-inline-preview");
+  if (!tools.length && activity.preview) {
+    previewEl.hidden = false;
+    if (previewEl.textContent !== activity.preview) previewEl.textContent = activity.preview;
+    previewEl.title = activity.preview;
+  } else {
+    previewEl.hidden = true;
+  }
   box.hidden = false;
+  renderTaskDetailDialog();
 }
 
 function startActivityPolling() {
