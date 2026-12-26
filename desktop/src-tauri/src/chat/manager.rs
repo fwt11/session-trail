@@ -1134,7 +1134,7 @@ impl ChatManager {
             eprintln!("PROBE_EMPTY_CANDIDATES PATH_var={:?}", std::env::var("PATH"));
             eprintln!("PROBE_EMPTY_CANDIDATES PATH_os={:?}", std::env::var_os("PATH"));
             eprintln!("PROBE_EMPTY_CANDIDATES dirs={:?}", crate::chat::parsers::user_path_dirs());
-            eprintln!("PROBE_EMPTY_CANDIDATES preferred={} resolved={:?} all={:?}", preferred, b.resolve_executable(), chat_backends().into_iter().map(|(k, be)| (k, be.executable, be.resolve_executable())).collect::<Vec<_>>());
+            eprintln!("PROBE_EMPTY_CANDIDATES preferred={} resolved={:?} all={:?}", preferred, self.backend(preferred).ok().and_then(|x| x.resolve_executable()), chat_backends().into_iter().map(|(k, be)| (k, be.executable, be.resolve_executable())).collect::<Vec<_>>());
             return Err(ChatError("executable not found".to_string()));
         }
         if let Some(data_dir) = &self.data_dir {
