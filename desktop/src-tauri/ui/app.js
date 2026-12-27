@@ -2019,13 +2019,23 @@ function messageSteer(item) {
 
 // 消息流排序键：真实时间序。
 // user 行按发送时刻；assistant 行按完成时刻（收束时 created_at 已被改写成
-// 完成时刻）；回合进行中的 assistant checkpoint 行（duration_ms 尚未写入）
-// 排最后——它此刻正由直播气泡接管，排前面会与直播气泡错位。
+// 完成时刻）；**当前回合**的 assistant checkpoint 行（duration_ms 尚未写入
+// 且该线程有活跃 stream）排最后——它此刻正由直播气泡接管，排前面会与直播
+// 气泡错位。
+// 中断/重试脱钩的未收束残行（reset_persist_row 后 duration_ms 永远为空）
+// 必须按时间排回原位，否则它们会永远沉到新消息下面——21:29 的旧回复排在
+// 22:40 的新回复之后，用户看到的是时间倒置。
 // 旧实现按落库 id 排：助手回合行在回合开始就插入，于是回合进行中发的插话
 // 会排在该回合回复之后（视觉时间倒置，用户看不出插话进了哪一轮）。
+function isLiveCheckpoint(item) {
+  return item.role === "assistant"
+    && item.duration_ms == null
+    && Boolean(chatState.streams[item.thread_id]);
+}
+
 function compareMessageTime(a, b) {
-  const aLive = a.role === "assistant" && a.duration_ms == null;
-  const bLive = b.role === "assistant" && b.duration_ms == null;
+  const aLive = isLiveCheckpoint(a);
+  const bLive = isLiveCheckpoint(b);
   if (aLive !== bLive) return aLive ? 1 : -1;
   const ta = a.created_at || "";
   const tb = b.created_at || "";
