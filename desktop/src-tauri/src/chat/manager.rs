@@ -2848,7 +2848,8 @@ impl ChatManager {
             self.enqueue_fallback_steer(&item);
             return;
         };
-        let blocks: Vec<Value> = content_blocks(&item.text, &item.attachments)
+        // codebuddy 的 steer 通道只收文本块 → 图片不内联（仍是路径引用）
+        let blocks: Vec<Value> = content_blocks(&item.text, &item.attachments, false)
             .into_iter()
             .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .collect();
@@ -2935,7 +2936,7 @@ impl ChatManager {
             self.enqueue_fallback_steer(&item);
             return;
         };
-        let blocks = content_blocks(&item.text, &item.attachments);
+        let blocks = content_blocks(&item.text, &item.attachments, client.supports_image_prompt());
         let resp = client
             .request(
                 "session/prompt",
@@ -4416,6 +4417,8 @@ async fn run_acp_turn(
             && !already_has_history_seed
             && manager.has_prior_conversation(&thread_id, true));
 
+    // agent 声明支持 image 提示块时，图片直接内联给它（否则只给一个路径）
+    let inline_images = client.supports_image_prompt();
     // 原生会话真失效而新开空白会话时，把本线程已有对话注入 thread-history.md
     let send_blocks = if need_recovery {
         let messages = manager
@@ -4445,12 +4448,12 @@ async fn run_acp_turn(
                         "mime": "text/markdown",
                     }));
                 }
-                content_blocks(&recovered_prompt, &atts)
+                content_blocks(&recovered_prompt, &atts, inline_images)
             }
-            None => content_blocks(&prompt, &attachments),
+            None => content_blocks(&prompt, &attachments, inline_images),
         }
     } else {
-        content_blocks(&prompt, &attachments)
+        content_blocks(&prompt, &attachments, inline_images)
     };
 
     let stop_reason = match client.prompt_blocks(&send_blocks).await {
@@ -5006,7 +5009,7 @@ pub fn approval_detail(tool_call: &Value) -> Value {
 
 /// _content_blocks：文本在前、附件 resource_link 在后（前缀缓存友好）；
 /// 附件路径再以纯文本块给一份（最小 ACP 实现会静默丢弃非文本块）。
-pub fn content_blocks(prompt: &str, attachments: &[Value]) -> Vec<Value> {
+pub fn content_blocks(prompt: &str, attachments: &[Value], inline_images: bool) -> Vec<Value> {
     let mut blocks = vec![json!({"type": "text", "text": prompt})];
     if !attachments.is_empty() {
         let lines: Vec<String> = attachments
@@ -5023,6 +5026,22 @@ pub fn content_blocks(prompt: &str, attachments: &[Value]) -> Vec<Value> {
         let Some(path) = att.get("path").and_then(Value::as_str) else {
             continue;
         };
+        // 图片内联：agent 声明支持 image 提示块（promptCapabilities.image）时，
+        // 直接把图片本体给它，不再发 resource_link —— 否则 agent 侧会同时显示
+        // 「[附件文件] 路径」与「Referenced resource: …」两份重复表示，
+        // 而 agent 只是拿到一个路径、还得自己去打开文件。
+        if inline_images {
+            if let Some(mime) = attachment_image_mime(att) {
+                if let Some(data) = read_inline_image(path) {
+                    blocks.push(json!({
+                        "type": "image",
+                        "mimeType": mime,
+                        "data": data,
+                    }));
+                    continue;
+                }
+            }
+        }
         let canonical =
             Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path));
         let uri = if cfg!(windows) {
@@ -5040,13 +5059,159 @@ pub fn content_blocks(prompt: &str, attachments: &[Value]) -> Vec<Value> {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-        blocks.push(json!({
+        let mut link = json!({
             "type": "resource_link",
             "uri": uri,
             "name": name,
-        }));
+        });
+        // mimeType 是 ACP 的可选字段：补上它，agent 才知道这是张图
+        if let Some(mime) = attachment_image_mime(att) {
+            link["mimeType"] = Value::from(mime);
+        }
+        blocks.push(link);
     }
     blocks
+}
+
+/// 附件是不是图片、是什么 mime（附件自带的 mime 优先，其次按扩展名猜）
+fn attachment_image_mime(att: &Value) -> Option<String> {
+    let mime = att.get("mime").and_then(Value::as_str).unwrap_or("");
+    if mime.starts_with("image/") {
+        return Some(mime.to_string());
+    }
+    let path = att.get("path").and_then(Value::as_str)?;
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())?
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        _ => return None,
+    };
+    Some(mime.to_string())
+}
+
+/// 读图片本体 → base64（ACP image 块用）。
+/// 超过上限就不内联（回退成路径引用），免得把几 MB 的 base64 塞进 session/prompt。
+fn read_inline_image(path: &str) -> Option<String> {
+    use base64::Engine as _;
+    const INLINE_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let file = Path::new(path);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > INLINE_IMAGE_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(file).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[cfg(test)]
+mod content_blocks_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// 1x1 PNG（合法字节，能被浏览器解码）
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn write_png(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("shot.png");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(PNG_B64).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn image_attachment(path: &std::path::Path) -> Value {
+        json!({
+            "kind": "path",
+            "name": "shot.png",
+            "path": path.to_string_lossy(),
+            "mime": "image/png",
+        })
+    }
+
+    fn has_type(blocks: &[Value], kind: &str) -> bool {
+        blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some(kind))
+    }
+
+    #[test]
+    fn image_is_inlined_when_agent_supports_image_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_png(dir.path());
+        let blocks = content_blocks("看图", &[image_attachment(&path)], true);
+        let image = blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+            .expect("应发出 image 块");
+        assert_eq!(image["mimeType"], Value::from("image/png"));
+        assert!(!image["data"].as_str().unwrap_or("").is_empty(), "image 块要带图片本体");
+        // 不再发 resource_link：否则 agent 侧会同时显示「路径」与「Referenced resource」
+        // 两份重复表示，而 agent 其实只需要图片本体。
+        assert!(
+            !has_type(&blocks, "resource_link"),
+            "图片内联后不该再有 resource_link：{blocks:?}"
+        );
+        // 路径行保留：agent 可能还要按路径去操作那个文件
+        let texts: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("[附件文件]") && t.contains(path.to_string_lossy().as_ref())),
+            "附件路径行必须仍在：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn image_falls_back_to_resource_link_without_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_png(dir.path());
+        let blocks = content_blocks("看图", &[image_attachment(&path)], false);
+        assert!(!has_type(&blocks, "image"), "不支持图片的 agent 不该收到 image 块");
+        let link = blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("resource_link"))
+            .expect("应退回 resource_link");
+        assert_eq!(link["mimeType"], Value::from("image/png"));
+    }
+
+    #[test]
+    fn non_image_attachment_is_never_inlined() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "hello").unwrap();
+        let att = json!({
+            "kind": "path",
+            "name": "notes.md",
+            "path": path.to_string_lossy(),
+            "mime": "text/markdown",
+        });
+        let blocks = content_blocks("读一下", &[att], true);
+        assert!(!has_type(&blocks, "image"), "非图片不能内联");
+        assert!(has_type(&blocks, "resource_link"), "非图片仍走 resource_link");
+    }
+
+    #[test]
+    fn missing_image_file_falls_back_to_resource_link() {
+        let att = json!({
+            "kind": "path",
+            "name": "gone.png",
+            "path": "/tmp/does-not-exist-inline-image.png",
+            "mime": "image/png",
+        });
+        let blocks = content_blocks("看图", &[att], true);
+        assert!(!has_type(&blocks, "image"), "读不到的文件不能内联");
+        assert!(has_type(&blocks, "resource_link"));
+    }
 }
 
 #[cfg(test)]
@@ -5692,6 +5857,189 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    /// 覆写 fake agent：initialize 时声明是否支持 image 提示块，session/prompt 时
+    /// 把收到的完整块数组原样回显（用来验证块真的上了 wire，而不是只在内存里算过）。
+    pub(super) fn overwrite_fake_agent_echo_blocks(home: &Path, image_capable: bool) {
+        let script = home.join("bin").join("kimi");
+        let caps = if image_capable {
+            // 注意：这是 Python 源码，true 要写 True（写成 true 会让脚本在 initialize 就崩）
+            ",\"promptCapabilities\":{\"image\":True}"
+        } else {
+            ""
+        };
+        let body = r#"#!/usr/bin/env python3
+import json, sys, threading
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+def loop():
+    for line in sys.stdin:
+        line=line.strip()
+        if not line: continue
+        msg=json.loads(line); rid=msg.get("id"); m=msg.get("method")
+        if m=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1__CAPS__}})
+        elif m=="session/load": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":msg["params"]["sessionId"]}})
+        elif m=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"fake-acp-echo-blocks"}})
+        elif m=="session/prompt":
+            blocks=msg.get("params",{}).get("prompt",[])
+            send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"BLOCKS:"+json.dumps(blocks, ensure_ascii=False)}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        elif m=="ping": send({"jsonrpc":"2.0","id":rid,"result":{}})
+t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
+"#
+        .replace("__CAPS__", caps);
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// 解析假 agent 回显的块数组（括号配平，避免尾部噪声）
+    fn parse_echoed_blocks(text: &str) -> Vec<Value> {
+        let start = text
+            .find("BLOCKS:")
+            .expect("假 agent 应回显块")
+            + "BLOCKS:".len();
+        let rest = &text[start..];
+        let begin = rest.find('[').expect("回显应为 JSON 数组");
+        let mut depth = 0i32;
+        let mut end = None;
+        for (idx, ch) in rest[begin..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(begin + idx + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("回显数组应闭合");
+        serde_json::from_str(&rest[begin..end]).expect("回显块应是合法 JSON")
+    }
+
+    /// 线级回归：图片附件要以 image 块（图片本体）发到 wire 上。
+    /// 旧行为只发 resource_link —— agent 侧会同时显示「[附件文件] 路径」与
+    /// 「Referenced resource: …」两份重复表示，而 agent 其实只拿到一个路径，
+    /// 得自己再去打开文件。
+    #[tokio::test]
+    async fn image_attachment_reaches_agent_as_image_block() {
+        use base64::Engine as _;
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        overwrite_fake_agent_echo_blocks(home.path(), true);
+
+        let thread = create_kimi_thread(&manager, home.path());
+        let png = home.path().join("shot.png");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .unwrap();
+        std::fs::write(&png, &bytes).unwrap();
+        let att = json!({
+            "kind": "path",
+            "name": "shot.png",
+            "path": png.to_string_lossy(),
+            "mime": "image/png",
+        });
+        let task = manager.start_turn(&thread.id, "看看这张图", &[att]).unwrap();
+        wait_turn(&manager, &task, 30).await;
+
+        let messages = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let reply = messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .last()
+            .expect("应有 agent 回复");
+        let blocks = parse_echoed_blocks(&reply.text);
+
+        // 图片本体真的上了 wire
+        let image = blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+            .expect("应发出 image 块");
+        assert_eq!(image["mimeType"], Value::from("image/png"));
+        assert_eq!(
+            image["data"].as_str().unwrap_or(""),
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "image 块应带图片本体"
+        );
+        // 这张图不再有 resource_link 重复表示
+        assert!(
+            !blocks.iter().any(|b| {
+                b.get("type").and_then(Value::as_str) == Some("resource_link")
+                    && b.get("name").and_then(Value::as_str) == Some("shot.png")
+            }),
+            "图片内联后不该再有同名 resource_link：{blocks:?}"
+        );
+        // 路径行保留：agent 可能还要按路径去操作那个文件
+        let texts: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("[附件文件]") && t.contains(&png.to_string_lossy().to_string())),
+            "附件路径行必须仍在：{texts:?}"
+        );
+    }
+
+    /// 反向线级回归：agent 没声明支持 image 提示块时，图片仍走 resource_link
+    /// （并补上 mimeType）——不能凭空给不支持的 agent 发 image 块。
+    #[tokio::test]
+    async fn image_attachment_falls_back_to_resource_link_without_capability() {
+        use base64::Engine as _;
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        overwrite_fake_agent_echo_blocks(home.path(), false);
+
+        let thread = create_kimi_thread(&manager, home.path());
+        let png = home.path().join("shot.png");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .unwrap();
+        std::fs::write(&png, &bytes).unwrap();
+        let att = json!({
+            "kind": "path",
+            "name": "shot.png",
+            "path": png.to_string_lossy(),
+            "mime": "image/png",
+        });
+        let task = manager.start_turn(&thread.id, "看看这张图", &[att]).unwrap();
+        wait_turn(&manager, &task, 30).await;
+
+        let messages = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let reply = messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .last()
+            .expect("应有 agent 回复");
+        let blocks = parse_echoed_blocks(&reply.text);
+
+        assert!(
+            !blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("image")),
+            "不支持 image 的 agent 不该收到 image 块：{blocks:?}"
+        );
+        let link = blocks
+            .iter()
+            .find(|b| {
+                b.get("type").and_then(Value::as_str) == Some("resource_link")
+                    && b.get("name").and_then(Value::as_str) == Some("shot.png")
+            })
+            .expect("应退回 resource_link");
+        assert_eq!(link["mimeType"], Value::from("image/png"));
     }
 
     /// 回归 2026-12-22 22:09：换 Agent 后前端会先拉一次配置项，那次探测就会

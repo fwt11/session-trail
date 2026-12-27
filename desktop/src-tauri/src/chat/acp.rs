@@ -1112,6 +1112,20 @@ impl AcpClient {
         self.0.capabilities.lock().unwrap().clone()
     }
 
+    /// agent 是否声明支持 image 提示块（ACP promptCapabilities.image）。
+    /// 声明了就说明它能吃图片本体 —— 图片附件可以直接内联给它，
+    /// 而不是只给一个路径让它自己去打开文件。
+    pub fn supports_image_prompt(&self) -> bool {
+        self.0
+            .capabilities
+            .lock()
+            .unwrap()
+            .prompt_capabilities
+            .get("image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     #[allow(dead_code)] // 能力探测：统计 agent 上报 state_update 的频率
     pub fn state_tick(&self) -> u64 {
         self.0.state_tick.load(Ordering::SeqCst)
