@@ -4197,6 +4197,7 @@ async function selectThread(threadId) {
   const stream = chatState.streams[threadId];
   if (stream) {
     if (stream.blocks && stream.blocks.length) {
+      removeUnfinishedCheckpoint(container);
       const bubble = makeAssistantBlocksNode(stream.blocks, {
         streaming: true,
         agent: thread.source,
@@ -4263,6 +4264,9 @@ function renderThreadMessageList(container, thread, result) {
         ts: item.ts || "",
         durationMs: item.duration_ms,
       });
+      // 回合进行中的 5s checkpoint 行（duration_ms 尚未写入）可能与直播气泡
+      // 展示同一份内容，打标记让直播气泡接管时移除，避免整段回复重复显示。
+      if (item.duration_ms == null) node.dataset.unfinishedCheckpoint = "1";
     } else {
       node = makeMessageNode(item.role, markdownToHtml(item.text), {
         agent: thread.source,
@@ -5225,6 +5229,12 @@ function liveStreamBubble(container) {
   return container.querySelector('.chat-msg.is-streaming[data-live-stream="1"]');
 }
 
+// 直播气泡接管同一回合的展示时，移除历史里尚未收束的 checkpoint 行，
+// 防止 selectThread 重拉历史后「落库行 + 直播气泡」两份完全相同的消息并存。
+function removeUnfinishedCheckpoint(container) {
+  container.querySelectorAll('.chat-msg[data-unfinished-checkpoint="1"]').forEach((node) => node.remove());
+}
+
 // 流式事件按线程路由：累计进该线程的 stream.blocks 缓冲，只有"正在查看这个线程"
 // 才写 DOM。切到别的线程时其他线程的回合照跑，切回来由 selectThread 用缓冲恢复。
 function handleChatEvent(threadId, event) {
@@ -5249,6 +5259,7 @@ function handleChatEvent(threadId, event) {
       showToast(systemNoteText(event));
       return;
     }
+    removeUnfinishedCheckpoint(container);
     const bubble = liveStreamBubble(container);
     if (bubble) {
       const blocksHost = bubble.querySelector(".chat-msg-blocks");
@@ -5274,6 +5285,7 @@ function handleChatEvent(threadId, event) {
     }
     appendStreamBlock(stream.blocks, event);
     if (!displayed) return;
+    removeUnfinishedCheckpoint(container);
     let bubble = liveStreamBubble(container);
     if (!bubble) {
       const thread = chatState.threads.find((item) => item.id === threadId);
