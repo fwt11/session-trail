@@ -500,6 +500,20 @@ pub(crate) fn is_meaningful_post_turn_update(update: &Value) -> bool {
     }
 }
 
+/// 静默时要不要打断用户：只有 agent 进程真的退了才是故障。
+///
+/// 「进程活着但长时间没内容」= 这轮还在跑（长命令、后台任务），不是故障。
+/// 2026-12-27 用户反馈：这种提示看着像坏了，反而干扰——界面上让 Running 的圈
+/// 一直转就够了，用户自己知道对话没结束、会等（参考客户端即如此）。
+fn stall_fault_text(quiet_secs: u64, alive: bool) -> Option<String> {
+    if alive {
+        return None;
+    }
+    Some(format!(
+        "agent 进程已退出，但这一回合还没收束（{quiet_secs} 秒无响应）"
+    ))
+}
+
 /// 协议态去重签名：同一状态只向对话流推送一次事实说明。
 /// 后台工作列表参与签名——规范要求「列表变了 agent 就重发状态」，
 /// 那是同一次状态变化的新快照，必须当成新事实再陈述一次。
@@ -1125,8 +1139,11 @@ impl ChatManager {
     /// 会话状态巡检（每 STALL_SWEEP_INTERVAL 秒）：
     /// 1) agent 上报 state_update 时，直接按协议态（Running / RequiresAction /
     ///    Idle + background）陈述事实，不再用计时器猜「后台任务还是挂起」；
-    /// 2) agent 未上报状态时，120s 仅给出客观观测（静默时长、未收束工具、进程存活），
-    ///    明确标注状态未知，绝不臆测原因。控制活动（usage_update 等）不算内容进展。
+    /// 2) agent 未上报状态时，静默超过 120s **只记日志，不打断用户**——
+    ///    回合没结束就说明这轮还在跑，界面上转着的圈已经说清楚了（2026-12-27
+    ///    用户反馈：「无流式内容」那种提示看着像坏了，反而干扰；参考客户端就是让
+    ///    Running 的圈一直转）。只有 agent 进程真的退了才提示——那是故障，不是「在等」。
+    ///    控制活动（usage_update 等）不算内容进展。
     fn sweep_stream_stalls(&self) {
         // 回合外活动的落库与收束（每 15s 一次）
         self.flush_post_turn_activities();
@@ -1176,22 +1193,23 @@ impl ChatManager {
                     format!("未完成工具 {} 项：{}", tool_names.len(), tool_names.join("、"))
                 };
                 let alive = client.alive();
-                let text = format!(
-                    "已 {quiet_secs} 秒无流式内容；{tools_text}；agent 进程{}；该 agent 未上报会话状态，当前状态未知",
-                    if alive { "存活" } else { "已退出" }
-                );
                 crate::logging::warn(&format!(
-                    "chat stream observation: thread={thread_id} {text}"
+                    "chat stream observation: thread={thread_id} quiet={quiet_secs}s \
+                     {tools_text} agent_alive={alive} state_reported=false"
                 ));
-                turn.emit(json!({
-                    "type": "system",
-                    "code": "stream_stall",
-                    "n": quiet_secs,
-                    "text": text,
-                    "unfinished_tools": tool_names,
-                    "process_alive": alive,
-                    "state_reported": false,
-                }));
+                // 回合还在跑就不打断：圈转着就够了，用户知道这轮没结束、会等。
+                // 「进程活着但安静」不是故障；只有进程真退了才提示，那是真故障。
+                if let Some(text) = stall_fault_text(quiet_secs, alive) {
+                    turn.emit(json!({
+                        "type": "system",
+                        "code": "stream_stall",
+                        "n": quiet_secs,
+                        "text": text,
+                        "unfinished_tools": tool_names,
+                        "process_alive": false,
+                        "state_reported": false,
+                    }));
+                }
             } else if quiet_secs >= CONTENT_STALL_WARN_SECS && entry.level < 1 {
                 entry.level = 1;
                 crate::logging::warn(&format!(
@@ -7898,23 +7916,44 @@ for line in sys.stdin:
         manager.sweep_stream_stalls();
         let turn = manager.active_turn_for(&thread.id).expect("回合仍在跑");
         let (events, _) = turn.snapshot_from(0);
-        let stall = events
-            .iter()
-            .find(|event| event["code"] == "stream_stall")
-            .expect("未上报状态时应给出客观观测");
-        let text = stall["text"].as_str().unwrap();
-        assert!(text.contains("无流式内容"), "应陈述静默事实: {text}");
-        assert!(text.contains("未完成工具 1 项：长时构建"), "应列出未完成工具: {text}");
-        assert!(text.contains("agent 进程存活"), "应陈述进程存活: {text}");
-        assert!(text.contains("当前状态未知"), "应明确状态未知: {text}");
-        assert!(!text.contains("可能"), "不得猜测后台任务或挂起: {text}");
-        assert_eq!(stall["process_alive"], true);
-        assert_eq!(stall["state_reported"], false);
-        assert_eq!(stall["unfinished_tools"], json!(["长时构建"]));
+        // agent 进程还活着、回合还在跑 → 绝不能弹「无流式内容…」那种像故障的提示。
+        // 2026-12-27 用户反馈：整轮会话没停时，让 Running 的圈一直转就够了。
+        assert!(
+            events.iter().all(|event| event["code"] != "stream_stall"),
+            "回合还在跑时不应弹静默提示: {:?}",
+            events
+                .iter()
+                .filter(|event| event["code"] == "stream_stall")
+                .collect::<Vec<_>>()
+        );
+        // 客观观测仍要留痕（排障口径）：只是不打扰用户
+        let level = manager
+            .stall_state
+            .lock()
+            .unwrap()
+            .get(&thread.id)
+            .map(|watch| watch.level);
+        assert_eq!(level, Some(2), "静默观测仍应记录（只记日志，不打断用户）");
 
         let client = manager.acp_clients.lock().unwrap().get(&thread.id).unwrap().0.clone();
         client.close().await;
         wait_turn(&manager, &task_id, 30).await;
+    }
+
+    #[test]
+    fn stall_fault_only_when_the_agent_process_is_gone() {
+        // 进程活着但安静 = 这轮还在跑，不打断用户；进程退了才是故障。
+        assert!(
+            stall_fault_text(125, true).is_none(),
+            "agent 还活着时不该有提示"
+        );
+        let text = stall_fault_text(125, false).expect("进程退出应给出故障提示");
+        assert!(text.contains("进程已退出"), "应说清是进程没了: {text}");
+        assert!(text.contains("125"), "应带上静默时长: {text}");
+        assert!(
+            !text.contains("状态未知") && !text.contains("无流式内容"),
+            "不要用「状态未知」这种像故障的措辞: {text}"
+        );
     }
 
     #[tokio::test]

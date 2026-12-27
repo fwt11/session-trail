@@ -1037,6 +1037,22 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   color: var(--muted);
   font-size: calc(12px * var(--font-scale));
 }
+/* 回合进行中的常驻状态条：转动的圈 + 运行中 + 已运行时长 */
+.run-status-spinner {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 2px solid var(--line);
+  border-top-color: var(--forest);
+  animation: spin 1.1s linear infinite;
+}
+.chat-typing-label { color: var(--ink); }
+.chat-typing-elapsed {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--font-scale));
+}
 .chat-typing-dots { display: inline-flex; align-items: center; }
 .chat-typing-dots i {
   width: 5px;

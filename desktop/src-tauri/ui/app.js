@@ -5624,9 +5624,10 @@ async function selectThread(threadId) {
         showMeta: prevSpeaker !== thread.source,
       });
       container.append(bubble);
-    } else {
-      showTypingIndicator();
     }
+    // 回合还在跑：状态条常驻（圈一直转 + 已运行时长），
+    // 切回线程时也要有——用户靠它判断「这轮没结束，会等」。
+    showTypingIndicator();
   }
   syncComposerState();
   updateComposerPlaceholder();
@@ -6550,18 +6551,84 @@ function appendStreamingBubble() {
   return bubble;
 }
 
+// ---- 回合进行中的常驻状态条 ----
+// agent 安静时（长跑命令 / 后台任务）以前会弹一条「已 N 秒无流式内容……当前状态未知」，
+// 那条提示看着像坏了，反而干扰：2026-12-27 用户明确要求——整轮会话没停时，
+// 就让 Running 左边的圈一直转，用户自己知道对话没结束、会等（参考客户端的做法）。
+// 所以这里改成常驻状态条：转动的圈 + 「运行中」+ 已运行时长，回合结束才撤。
+const runStatus = { startedAt: new Map(), timer: null };
+
+function formatRunDuration(secs) {
+  const total = Math.max(0, Math.floor(secs));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const rest = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(rest)}`
+    : `${minutes}:${pad(rest)}`;
+}
+
 function showTypingIndicator() {
   const container = document.getElementById("chat-messages");
-  removeTypingIndicator();
-  const node = element("div", "chat-typing");
-  const dots = element("span", "chat-typing-dots");
-  dots.append(element("i"), element("i"), element("i"));
-  node.append(dots, element("span", "", t("chat.thinking")));
-  container.append(node);
+  if (!container) return;
+  const threadId = chatState.activeThreadId;
+  if (threadId && !runStatus.startedAt.has(threadId)) {
+    runStatus.startedAt.set(threadId, Date.now());
+  }
+  let node = container.querySelector(".chat-typing");
+  if (!node) {
+    node = element("div", "chat-typing");
+    node.append(
+      element("span", "run-status-spinner"),
+      element("span", "chat-typing-label", t("chat.running")),
+      element("span", "chat-typing-elapsed", ""),
+    );
+    container.append(node);
+  }
+  updateRunStatusElapsed();
+  startRunStatusTimer();
   if (chatNearBottom()) container.scrollTop = container.scrollHeight;
 }
 
+function updateRunStatusElapsed() {
+  const el = document.querySelector(".chat-typing-elapsed");
+  if (!el) return;
+  const threadId = chatState.activeThreadId;
+  const startedAt = runStatus.startedAt.get(threadId) || Date.now();
+  el.textContent = formatRunDuration((Date.now() - startedAt) / 1000);
+}
+
+function startRunStatusTimer() {
+  if (runStatus.timer) return;
+  runStatus.timer = setInterval(() => {
+    if (!document.querySelector(".chat-typing")) {
+      stopRunStatusTimer();
+      return;
+    }
+    updateRunStatusElapsed();
+  }, 1000);
+}
+
+function stopRunStatusTimer() {
+  if (runStatus.timer) {
+    clearInterval(runStatus.timer);
+    runStatus.timer = null;
+  }
+}
+
+// 直播气泡创建在状态条之后，要把它挪到最后：状态条永远在最下面。
+function keepTypingIndicatorLast() {
+  const container = document.getElementById("chat-messages");
+  if (!container) return;
+  const node = container.querySelector(".chat-typing");
+  if (node && container.lastElementChild !== node) container.append(node);
+}
+
 function removeTypingIndicator() {
+  stopRunStatusTimer();
+  const threadId = chatState.activeThreadId;
+  if (threadId) runStatus.startedAt.delete(threadId);
   const old = document.querySelector(".chat-typing");
   if (old) old.remove();
 }
@@ -6961,7 +7028,10 @@ function handleChatEvent(threadId, event) {
   if (!Array.isArray(stream.blocks)) stream.blocks = [];
   const displayed = chatState.activeThreadId === threadId;
   const container = document.getElementById("chat-messages");
-  if (displayed) removeTypingIndicator();
+  // 回合没结束就保留「运行中」状态条：agent 安静时那圈要继续转，
+  // 用户看到圈就知道这轮还在跑（不再弹「无流式内容」那种像故障的提示）。
+  // 回合收束类事件不挂：那时状态条要撤掉。
+  if (displayed && event.type !== "done" && event.type !== "error") showTypingIndicator();
   if (event.type === "title" && event.text) {
     if (displayed) document.getElementById("chat-title").textContent = event.text;
     loadChatThreads().catch(() => {});
@@ -6981,6 +7051,7 @@ function handleChatEvent(threadId, event) {
     } else {
       const note = element("div", "chat-system-note", systemNoteText(event));
       container.append(note);
+      if (displayed) keepTypingIndicatorLast();
     }
     if (chatNearBottom()) container.scrollTop = container.scrollHeight;
     return;
@@ -7008,6 +7079,7 @@ function handleChatEvent(threadId, event) {
         agent: thread ? thread.source : null,
       });
       container.append(bubble);
+      if (displayed) keepTypingIndicatorLast();
     } else {
       const blocksHost = bubble.querySelector(".chat-msg-blocks");
       renderBlocksInto(blocksHost, stream.blocks, { streaming: true });
@@ -7321,6 +7393,8 @@ async function consumeTaskStream(threadId) {
     delete chatState.streams[threadId];
     syncComposerState();
     stopApprovalPolling(threadId);
+    // 回合收束：这个线程的运行时长记录一并清掉（不看它的时候也会清，别留陈旧起点）
+    runStatus.startedAt.delete(threadId);
     // 该线程正在看：清打字指示并重拉持久化历史；没在看就等下次打开时从 store 读
     if (chatState.activeThreadId === threadId) {
       removeTypingIndicator();
