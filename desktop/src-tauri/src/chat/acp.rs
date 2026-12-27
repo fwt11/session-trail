@@ -275,6 +275,50 @@ pub struct AcpUsage {
     pub size: Option<u64>,
 }
 
+/// Agent 广播的斜杠命令（ACP available_commands_update）。
+///
+/// 只保留 agent **自己广告过**的命令：没广播就没有，绝不凭猜测补一份"通用命令表"。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct AcpCommand {
+    /// 命令名（不含前导斜杠）
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// 解析 available_commands_update：字段名各家 agent 不统一
+/// （`availableCommands` / `available_commands`），只保留 name 非空的项，
+/// 条数封顶防 agent 乱塞。空数组 = 该 agent 没广播任何命令（诚实缺省）。
+pub fn parse_available_commands(update: &Value) -> Vec<AcpCommand> {
+    const MAX_COMMANDS: usize = 200;
+    let source = update
+        .get("availableCommands")
+        .or_else(|| update.get("available_commands"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    source
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(String::from);
+            Some(AcpCommand {
+                name: name.to_string(),
+                description,
+            })
+        })
+        .take(MAX_COMMANDS)
+        .collect()
+}
+
 /// 解析 usage_update：各家 agent 字段名不统一，按已知形态容错取数。
 /// 已知形态：`{"usage":{"totalTokens":N}}`、`{"used":N,"size":M}`、
 /// `{"usage":{"input_tokens":N,"output_tokens":M}}`。
@@ -842,6 +886,7 @@ impl AcpClient {
     pub fn config_options(&self) -> Vec<Value> {
         self.0.config_options.lock().unwrap().clone()
     }
+
 
     pub fn session_id(&self) -> Option<String> {
         self.0.session_id.lock().unwrap().clone()
@@ -1516,5 +1561,42 @@ mod tests {
         assert!(parse_usage(&serde_json::json!({"sessionUpdate": "usage_update"})).is_none());
         assert!(parse_usage(&serde_json::json!({"usage": {}})).is_none());
         assert!(parse_usage(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn parse_available_commands_reads_only_agent_advertised_entries() {
+        // kimi 实测形态：availableCommands（camelCase）
+        let commands = parse_available_commands(&serde_json::json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                {"name": "compact", "description": "Compact the conversation context"},
+                {"name": "status"},
+                {"name": "   "},
+                {"description": "没有 name 的条目"}
+            ]
+        }));
+        assert_eq!(commands.len(), 2, "只保留 name 非空的条目");
+        assert_eq!(commands[0].name, "compact");
+        assert_eq!(
+            commands[0].description.as_deref(),
+            Some("Compact the conversation context")
+        );
+        assert_eq!(commands[1].name, "status");
+        assert_eq!(commands[1].description, None, "没给描述就缺省，不编");
+
+        // snake_case 字段名兼容
+        let commands = parse_available_commands(&serde_json::json!({
+            "available_commands": [{"name": "tasks", "description": "List background tasks"}]
+        }));
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "tasks");
+
+        // 没广播 / 形态不对 → 空（诚实缺省，绝不臆造命令）
+        assert!(parse_available_commands(&serde_json::json!({
+            "sessionUpdate": "available_commands_update"
+        }))
+        .is_empty());
+        assert!(parse_available_commands(&serde_json::json!({})).is_empty());
+        assert!(parse_available_commands(&serde_json::json!({"availableCommands": "不是数组"})).is_empty());
     }
 }

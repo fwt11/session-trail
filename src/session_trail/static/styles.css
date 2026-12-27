@@ -643,6 +643,30 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   border-color: var(--forest); color: var(--forest); font-weight: 600;
 }
 
+/* 输入区建议：斜杠命令 / @文件提及（P1-2） */
+.chat-suggest { position: relative; }
+.chat-suggest-list {
+  position: absolute; bottom: calc(100% + 6px); left: 0; right: 0;
+  max-height: min(260px, 40vh); overflow-y: auto;
+  padding: 6px; display: grid; gap: 2px;
+  background: var(--white); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 34px rgba(23, 38, 33, .16);
+  z-index: 30;
+}
+.chat-suggest-item {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 7px 10px; border: none; border-radius: 7px;
+  background: none; color: var(--ink); font-size: calc(12.5px * var(--font-scale)); font-weight: 600;
+  text-align: left; cursor: pointer;
+}
+.chat-suggest-item:hover, .chat-suggest-item.is-active { background: var(--paper-deep); }
+.chat-suggest-label { white-space: nowrap; }
+.chat-suggest-desc {
+  font-size: calc(11px * var(--font-scale)); font-weight: 400; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chat-suggest-note { margin: 0; padding: 6px 2px 0; font-size: calc(11.5px * var(--font-scale)); color: var(--muted); }
+
 .chat-msg-actions {
   display: flex; gap: 4px; margin-top: 3px; align-self: flex-start;
   opacity: 0; pointer-events: none;

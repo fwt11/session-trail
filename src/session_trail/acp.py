@@ -34,6 +34,33 @@ class AcpError(Exception):
     """对用户可读的 ACP 失败原因。"""
 
 
+MAX_AVAILABLE_COMMANDS = 200
+
+
+def parse_available_commands(update: dict) -> list[dict]:
+    """解析 available_commands_update：只保留 agent 自己广告过的条目。
+
+    字段名各家 agent 不统一（availableCommands / available_commands），
+    只保留 name 非空的项，条数封顶防 agent 乱塞。
+    空列表 = 该 agent 没广播任何命令（诚实缺省，不猜不补）。
+    """
+    source = update.get("availableCommands")
+    if source is None:
+        source = update.get("available_commands")
+    if not isinstance(source, list):
+        return []
+    commands: list[dict] = []
+    for item in source[:MAX_AVAILABLE_COMMANDS]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        description = str(item.get("description") or "").strip()
+        commands.append({"name": name, "description": description or None})
+    return commands
+
+
 class _PendingRequest:
     def __init__(self) -> None:
         self.event = threading.Event()

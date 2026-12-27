@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .acp import AcpClient, AcpError
+from .acp import AcpClient, AcpError, parse_available_commands
 from .adapters.base import BaseAdapter
 from .adapters.chat_parsers import CHAT_BACKENDS, ChatBackend
 from .models import ChatThread
@@ -292,6 +292,8 @@ class ChatManager:
         # 界面却显示「完成」——用户不知道 agent 还在干活，很可能直接关掉软件。
         self._post_turn: dict[str, dict] = {}
         self._post_turn_updates: dict[str, int] = {}
+        # 每个线程 agent 广播的斜杠命令（只存它自己广告过的条目）
+        self._available_commands: dict[str, list[dict]] = {}
         self._prefetching: set[str] = set()
         self._acp_lock = threading.Lock()
         self._lock = threading.Lock()
@@ -1532,8 +1534,20 @@ class ChatManager:
                     return turn
         return None
 
+    def _record_available_commands(self, thread_id: str, update: dict) -> None:
+        """记录 agent 广播的斜杠命令（纯元数据，不算内容进展）。"""
+        if update.get("sessionUpdate") != "available_commands_update":
+            return
+        self._available_commands[thread_id] = parse_available_commands(update)
+
+    def thread_available_commands(self, thread_id: str) -> list[dict]:
+        """线程可用的斜杠命令；agent 没广播过就是空列表（诚实缺省，不猜不补）。"""
+        return list(self._available_commands.get(thread_id) or [])
+
     def _handle_acp_update(self, thread_id: str, update: dict) -> None:
         self._touch_acp(thread_id)
+        # 命令广播与回合无关：即使此刻没有活动回合也要记（agent 在 session/new 后即广播）
+        self._record_available_commands(thread_id, update)
         turn = self._active_turn_for(thread_id)
         if turn is None:
             # 无活动回合 ≠ agent 没在干活：2026-12-23 现场 kimi 的 detached 后台

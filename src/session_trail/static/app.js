@@ -6671,6 +6671,8 @@ function bindControls() {
     }
   });
   document.getElementById("chat-input").addEventListener("input", saveComposerDraft);
+  bindSuggest();
+
   // 附件：+ 按钮走服务端文件浏览器（零拷贝路径引用）；文件输入/粘贴走内容上传。
   document.getElementById("chat-attach").addEventListener("click", () => {
     openFsDialog("file", (entry) => addPathAttachment(entry.path, entry.name));
@@ -6945,6 +6947,257 @@ async function openSettings() {
   renderFontSettings();
 }
 
+// ---- 输入区建议：斜杠命令 + @文件/目录提及（P1-2）----
+// 斜杠命令只来自 agent 自己广播的 available_commands_update（后端 /api/chat/commands）；
+// agent 没广播过 → 不显示菜单，只给一行说明（诚实缺省，绝不编一份通用命令表）。
+// @提及基于本机文件树（/api/fs/list），插入相对工作目录的路径文本。
+// 两者都只是文本：随 prompt 原文下发，不新增附件语义、不改后端 prompt 组装。
+const suggestState = {
+  open: false,
+  kind: null,        // "command" | "mention"
+  items: [],
+  index: 0,
+  tokenStart: -1,
+  tokenEnd: -1,
+  commands: null,    // 当前线程的斜杠命令缓存
+  commandsThread: null,
+  timer: null,
+};
+
+function suggestHost() {
+  return document.getElementById("chat-suggest");
+}
+
+function closeSuggest() {
+  const host = suggestHost();
+  if (host) {
+    host.hidden = true;
+    const list = document.getElementById("chat-suggest-list");
+    if (list) list.replaceChildren();
+    const note = document.getElementById("chat-suggest-note");
+    if (note) { note.hidden = true; note.textContent = ""; }
+  }
+  suggestState.open = false;
+  suggestState.items = [];
+  suggestState.kind = null;
+}
+
+// 光标前的空白分隔词：只有整词以 "/" 或 "@" 开头才算触发
+function suggestTokenBeforeCaret(input) {
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret);
+  const match = before.match(/[^\s]*$/);
+  const token = match ? match[0] : "";
+  return { token, start: caret - token.length, end: caret };
+}
+
+function setSuggestItems(kind, items, tokenStart, tokenEnd, note) {
+  suggestState.kind = kind;
+  suggestState.items = items;
+  suggestState.index = 0;
+  suggestState.tokenStart = tokenStart;
+  suggestState.tokenEnd = tokenEnd;
+  const host = suggestHost();
+  if (!host) return;
+  const list = document.getElementById("chat-suggest-list");
+  const noteEl = document.getElementById("chat-suggest-note");
+  if (list) {
+    list.replaceChildren();
+    items.forEach((item, index) => {
+      const row = element("button", "chat-suggest-item");
+      row.type = "button";
+      row.setAttribute("role", "option");
+      row.dataset.index = String(index);
+      row.append(element("span", "chat-suggest-label", item.label));
+      if (item.description) row.append(element("span", "chat-suggest-desc", item.description));
+      row.addEventListener("mousedown", (event) => {
+        // mousedown 先于 blur：点选不丢焦点
+        event.preventDefault();
+        applySuggest(item);
+      });
+      list.append(row);
+    });
+  }
+  if (noteEl) {
+    if (note) { noteEl.textContent = note; noteEl.hidden = false; }
+    else { noteEl.textContent = ""; noteEl.hidden = true; }
+  }
+  host.hidden = false;
+  suggestState.open = true;
+  paintSuggestSelection();
+}
+
+function paintSuggestSelection() {
+  const list = document.getElementById("chat-suggest-list");
+  if (!list) return;
+  [...list.children].forEach((row, index) => {
+    row.classList.toggle("is-active", index === suggestState.index);
+    if (index === suggestState.index) row.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function moveSuggest(delta) {
+  if (!suggestState.items.length) return;
+  const count = suggestState.items.length;
+  suggestState.index = (suggestState.index + delta + count) % count;
+  paintSuggestSelection();
+}
+
+function applySuggest(item) {
+  const input = document.getElementById("chat-input");
+  if (!input) return;
+  const value = input.value;
+  const start = Math.max(0, Math.min(suggestState.tokenStart, value.length));
+  const end = Math.max(start, Math.min(suggestState.tokenEnd, value.length));
+  const before = value.slice(0, start);
+  const after = value.slice(end);
+  input.value = before + item.value + after;
+  const caret = before.length + item.value.length;
+  input.setSelectionRange(caret, caret);
+  input.focus();
+  closeSuggest();
+  saveComposerDraft();
+}
+
+// 当前线程的斜杠命令（agent 广播的才有；按线程缓存，切换线程失效）
+async function suggestCommands(threadId) {
+  if (suggestState.commandsThread === threadId && suggestState.commands) {
+    return suggestState.commands;
+  }
+  let commands = [];
+  try {
+    const result = await api(`/api/chat/commands?thread_id=${encodeURIComponent(threadId)}`);
+    commands = Array.isArray(result.commands) ? result.commands : [];
+  } catch (error) {
+    commands = [];
+  }
+  suggestState.commands = commands;
+  suggestState.commandsThread = threadId;
+  return commands;
+}
+
+// 相对工作目录的路径（@提及用；跨盘/越界时回退绝对路径）
+function suggestRelativePath(base, path) {
+  const root = String(base || "").replace(/\/+$/, "");
+  if (!root) return path;
+  if (path === root) return "";
+  if (path.startsWith(root + "/")) return path.slice(root.length + 1);
+  return path;
+}
+
+function suggestBaseDir() {
+  const thread = chatState.activeThread;
+  if (thread && thread.workdir) return thread.workdir;
+  const input = document.getElementById("chat-workdir");
+  return input ? input.value.trim() : "";
+}
+
+async function refreshSuggest() {
+  const input = document.getElementById("chat-input");
+  if (!input) return;
+  const { token, start, end } = suggestTokenBeforeCaret(input);
+  if (!token.startsWith("/") && !token.startsWith("@")) {
+    closeSuggest();
+    return;
+  }
+  if (token.startsWith("/")) {
+    const threadId = chatState.activeThreadId;
+    if (!threadId) { closeSuggest(); return; }
+    const commands = await suggestCommands(threadId);
+    if (!commands.length) {
+      setSuggestItems("command", [], start, end, t("chat.slash_unsupported"));
+      return;
+    }
+    const needle = token.slice(1).toLowerCase();
+    const items = commands
+      .filter((command) => command && command.name)
+      .filter((command) => !needle || command.name.toLowerCase().startsWith(needle))
+      .slice(0, 40)
+      .map((command) => ({
+        kind: "command",
+        label: "/" + command.name,
+        description: command.description || "",
+        value: "/" + command.name + " ",
+      }));
+    setSuggestItems("command", items, start, end, items.length ? null : t("chat.slash_no_match"));
+    return;
+  }
+  // @ 提及：路径含 "/" 时按该子目录再列一层
+  const fragment = token.slice(1);
+  const slash = fragment.lastIndexOf("/");
+  const dirPart = slash >= 0 ? fragment.slice(0, slash) : "";
+  const namePart = slash >= 0 ? fragment.slice(slash + 1) : fragment;
+  const base = suggestBaseDir();
+  const dir = dirPart ? `${base.replace(/\/+$/, "")}/${dirPart}` : base;
+  let entries = [];
+  try {
+    const query = `?path=${encodeURIComponent(dir)}&files=1`;
+    const result = await api(`/api/fs/list${query}`);
+    entries = Array.isArray(result.entries) ? result.entries : [];
+  } catch (error) {
+    entries = [];
+  }
+  const needle = namePart.toLowerCase();
+  const items = entries
+    .filter((entry) => entry && entry.name)
+    .filter((entry) => !needle || entry.name.toLowerCase().startsWith(needle))
+    .slice(0, 40)
+    .map((entry) => {
+      const rel = suggestRelativePath(base, entry.path);
+      return {
+        kind: "mention",
+        label: "@" + rel,
+        description: entry.is_dir ? t("chat.mention_dir") : "",
+        value: "@" + rel + (entry.is_dir ? "/" : " "),
+      };
+    });
+  setSuggestItems("mention", items, start, end, items.length ? null : t("chat.mention_empty"));
+}
+
+// 输入时触发（防抖 150ms，避免每敲一个字都打一次接口）
+function scheduleSuggest() {
+  if (suggestState.timer) clearTimeout(suggestState.timer);
+  suggestState.timer = setTimeout(() => {
+    suggestState.timer = null;
+    refreshSuggest().catch(() => closeSuggest());
+  }, 150);
+}
+
+function bindSuggest() {
+  const input = document.getElementById("chat-input");
+  if (!input) return;
+  input.addEventListener("input", () => {
+    saveComposerDraft();
+    scheduleSuggest();
+  });
+  input.addEventListener("click", () => { scheduleSuggest(); });
+  input.addEventListener("blur", () => {
+    // 失焦稍后再关：mousedown 选选用例要先跑完
+    setTimeout(() => closeSuggest(), 120);
+  });
+  input.addEventListener("keydown", (event) => {
+    if (!suggestState.open) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveSuggest(1);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveSuggest(-1);
+      return;
+    }
+    if ((event.key === "Enter" || event.key === "Tab") && suggestState.items.length) {
+      event.preventDefault();
+      applySuggest(suggestState.items[suggestState.index]);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSuggest();
+    }
+  });
+}
 
 // ---- 字体四路分离 + 字号档位（P1-4）----
 // UI / 正文 / 代码 / 等宽 各自独立，全局字号五档。

@@ -947,6 +947,8 @@ pub struct ChatManager {
     post_turn_updates: Mutex<HashMap<String, u64>>,
     /// 每个线程最近一次 agent 上报的上下文用量（P0-2；只存 agent 明确给出的数字）
     usage: Mutex<HashMap<String, crate::chat::acp::AcpUsage>>,
+    /// 每个线程 agent 广播的斜杠命令（P1-2；只存 agent 自己广告过的条目）
+    available_commands: Mutex<HashMap<String, Vec<crate::chat::acp::AcpCommand>>>,
 }
 
 impl ChatManager {
@@ -993,6 +995,7 @@ impl ChatManager {
             post_turn: Mutex::new(HashMap::new()),
             post_turn_updates: Mutex::new(HashMap::new()),
             usage: Mutex::new(HashMap::new()),
+            available_commands: Mutex::new(HashMap::new()),
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
         manager.load_config_cache();
@@ -1811,6 +1814,34 @@ impl ChatManager {
             Ok(client) => client.config_options(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// 记录 agent 广播的斜杠命令（ACP available_commands_update）。
+    ///
+    /// 只存 agent **自己广告过**的条目；解析不出就是空数组（前端据此隐藏菜单）。
+    /// 这是纯元数据通知，不算内容进展、不重置停滞观察计时。
+    pub(crate) fn record_available_commands(&self, thread_id: &str, update: &Value) {
+        if update.get("sessionUpdate").and_then(Value::as_str) != Some("available_commands_update") {
+            return;
+        }
+        let commands = crate::chat::acp::parse_available_commands(update);
+        self.available_commands
+            .lock()
+            .unwrap()
+            .insert(thread_id.to_string(), commands);
+    }
+
+    /// 线程的斜杠命令（agent 通过 ACP available_commands_update 广播的）。
+    ///
+    /// 诚实缺省：该 agent 从未广播过命令 → 空数组。
+    /// 绝不凭猜测补一份"通用命令表"——用户看到的每条命令都必须是 agent 自己说的。
+    pub fn thread_available_commands(&self, thread_id: &str) -> Vec<crate::chat::acp::AcpCommand> {
+        self.available_commands
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     // ---- 换 Agent / 回滚删除 / 设置 ----
@@ -2894,6 +2925,8 @@ impl ChatManager {
         self.touch_acp(thread_id);
         // 上下文用量：agent 明确上报才记（没有就缺省，界面据此隐藏容量条）
         self.record_usage(thread_id, update);
+        // 斜杠命令：agent 广播才记（没有就缺省，界面据此隐藏菜单）
+        self.record_available_commands(thread_id, update);
         if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk") {
             self.handle_steer_user_chunk(thread_id, update);
         }
@@ -7126,5 +7159,46 @@ mod usage_tests {
             }),
         );
         assert!(manager.usage_for("t3").is_none());
+    }
+}
+
+#[cfg(test)]
+mod available_commands_tests {
+    use super::*;
+
+    /// 斜杠命令只认 agent 自己广播过的条目，且按线程隔离。
+    #[test]
+    fn agent_advertised_commands_are_recorded_per_thread() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&data.path().join("index.sqlite")).unwrap());
+        let manager = ChatManager::new(store, None, false, false);
+
+        // agent 没广播 → 空（不臆造一份"通用命令表"）
+        assert!(manager.thread_available_commands("t1").is_empty());
+
+        manager.record_available_commands(
+            "t1",
+            &json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {"name": "compact", "description": "Compact the conversation context"},
+                    {"name": "usage"}
+                ]
+            }),
+        );
+        let commands = manager.thread_available_commands("t1");
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].name, "compact");
+        assert_eq!(commands[1].description, None);
+
+        // 线程之间互不串味
+        assert!(manager.thread_available_commands("t2").is_empty());
+
+        // 非命令广播不写入
+        manager.record_available_commands(
+            "t1",
+            &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}),
+        );
+        assert_eq!(manager.thread_available_commands("t1").len(), 2);
     }
 }

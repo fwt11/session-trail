@@ -439,6 +439,14 @@ class LocalServer:
         options = self.chat.thread_config(thread_id) if self.chat is not None else []
         return {"configOptions": options}
 
+    def _chat_commands(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        """线程可用的斜杠命令：只返回 agent 自己广播过的；没有就是空列表。"""
+        thread_id = self._one(query, "thread_id")
+        if not thread_id or len(thread_id) > 128:
+            raise ValueError("invalid thread reference")
+        commands = self.chat.thread_available_commands(thread_id) if self.chat is not None else []
+        return {"commands": commands}
+
     def _chat_config_defaults(self, query: dict[str, list[str]]) -> dict[str, Any]:
         source = self._one(query, "source")
         if not source or len(source) > 100:
@@ -753,6 +761,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._json(200, self.app._chat_thread(parse_qs(urlsplit(self.path).query)))
             elif path == "/api/chat/config":
                 self._json(200, self.app._chat_config(parse_qs(urlsplit(self.path).query)))
+            elif path == "/api/chat/commands":
+                self._json(200, self.app._chat_commands(parse_qs(urlsplit(self.path).query)))
             elif path == "/api/chat/config-defaults":
                 self._json(200, self.app._chat_config_defaults(parse_qs(urlsplit(self.path).query)))
             elif path == "/api/chat/config-refresh":

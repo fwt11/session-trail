@@ -575,6 +575,27 @@ pub async fn chat_config(
     json_response(serde_json::json!({ "configOptions": options }))
 }
 
+/// GET /api/chat/commands?thread_id=：该线程可用的斜杠命令。
+///
+/// 只返回 agent **自己**通过 ACP available_commands_update 广播过的命令；
+/// 没广播过就是空数组（前端据此隐藏菜单，诚实降级——不猜、不补通用命令表）。
+pub async fn chat_commands(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = super::api::parse_query(raw.as_deref());
+    let Some(thread_id) = one(&query, "thread_id").ok().flatten() else {
+        return invalid_request();
+    };
+    let commands = state
+        .runtime
+        .chat
+        .as_ref()
+        .map(|chat| chat.thread_available_commands(&thread_id))
+        .unwrap_or_default();
+    json_response(serde_json::json!({ "commands": commands }))
+}
+
 async fn asyncmove(state: SharedState, thread_id: &str) -> Vec<Value> {
     let Some(chat) = state.runtime.chat.as_ref() else {
         return Vec::new();

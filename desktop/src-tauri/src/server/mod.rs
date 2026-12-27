@@ -147,6 +147,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/chat/cancel", post(chat_api::chat_cancel))
         .route("/api/chat/stream", get(chat_api::chat_stream))
         .route("/api/chat/config", get(chat_api::chat_config))
+        .route("/api/chat/commands", get(chat_api::chat_commands))
         .route("/api/chat/config-defaults", get(chat_api::chat_config_defaults))
         .route("/api/chat/config-refresh", get(chat_api::chat_config_refresh))
         .route("/api/chat/approvals", get(chat_api::chat_approvals))
@@ -2744,5 +2745,59 @@ for line in sys.stdin:
         assert_eq!(bytes.as_ref(), expected.as_slice(), "favicon 内容须与静态资产一致");
         assert!(expected.starts_with(b"\x89PNG"), "favicon 必须是合法 PNG");
     }
+
+    /// P1-2：斜杠命令端点只返回 agent 自己广播过的条目；没广播过就是空数组。
+    #[tokio::test]
+    async fn chat_commands_endpoint_returns_only_agent_advertised_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(
+            Runtime::start(home.path(), data.path(), false, false, true).expect("start runtime"),
+        );
+        let workdir = work.path().to_string_lossy().to_string();
+        runtime.store.create_thread(&proj_test_thread("th-cmd", &workdir)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-quiet", &workdir)).unwrap();
+        {
+            let chat = runtime.chat.as_ref().expect("chat manager");
+            chat.record_available_commands(
+                "th-cmd",
+                &serde_json::json!({
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "compact", "description": "Compact the conversation context"},
+                        {"name": "usage"}
+                    ]
+                }),
+            );
+        }
+
+        let client = HttpClient::new(runtime).await;
+        let (status, body) = client.get("/api/chat/commands?thread_id=th-cmd").await;
+        assert_eq!(status, 200, "{body}");
+        let commands = body["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["name"], "compact");
+        assert_eq!(commands[0]["description"], "Compact the conversation context");
+        assert_eq!(commands[1]["name"], "usage");
+        assert!(
+            commands[1]["description"].is_null(),
+            "没描述就缺省字段，不编内容：{commands:?}"
+        );
+
+        // agent 没广播过的线程：空数组（不是 null，也不臆造命令）
+        let (status, body) = client.get("/api/chat/commands?thread_id=th-quiet").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["commands"].as_array().unwrap().len(),
+            0,
+            "agent 未广播命令时必须是空数组：{body}"
+        );
+
+        // 缺 thread_id → 400
+        let (status, _) = client.get("/api/chat/commands").await;
+        assert_eq!(status, 400);
+    }
+
 }
 
