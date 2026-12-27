@@ -1,5 +1,0 @@
-include LICENSE
-include README.md
-include README.en.md
-recursive-include src/session_trail/static *
-recursive-include src/session_trail/tray *.png *.template

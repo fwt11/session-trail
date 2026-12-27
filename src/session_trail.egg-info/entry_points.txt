@@ -1,2 +1,0 @@
-[console_scripts]
-session-trail = session_trail.cli:main
