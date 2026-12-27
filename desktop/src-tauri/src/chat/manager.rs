@@ -5220,14 +5220,14 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             .await
             .expect("send_steer");
 
-        // 插话行落库即带标记：投递方式 queue_turn；状态取决于是否立刻被发出
-        // （线程空闲时直接作为新回合发出 → dispatched；忙碌时留在队列 → queued）
+        // 插话行落库即带标记：投递方式 queue_turn；状态取决于线程是否空闲
+        // （空闲时直接作为新回合发出 → dispatched；忙碌时留在队列 → queued）。
+        // 两者都合法，故只断言集合——派发是否发生取决于环境里 agent 可用性。
         let rows = manager.store.thread_messages(&thread.id, 100).unwrap();
         let row = rows
             .iter()
             .find(|m| m.role == "user" && m.text == "插话内容")
             .expect("插话应已落库");
-        let message_id = row.id;
         assert_eq!(row.steer_kind.as_deref(), Some("queue_turn"));
         assert!(
             matches!(row.steer_state.as_deref(), Some("queued") | Some("dispatched")),
@@ -5236,11 +5236,20 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         );
         assert!(row.steer_consumed_at.is_none(), "尚未送达，不应有送达时刻");
 
-        // 模拟 agent 消费回执：状态落 consumed + 送达时刻（队列项同时从内存移除）
+        // 模拟 agent 消费回执：另起一条消息行直接落成 sending（不经过 send_steer 的
+        // 派发路径，免得派发成功与否影响断言），再走 mark_steer_consumed。
+        let message_id = manager
+            .store
+            .append_chat_message(&thread.id, "user", "消费探针", "t", None, "", None)
+            .unwrap();
+        manager
+            .store
+            .set_message_steer(message_id, Some("native_prompt"), "sending", None)
+            .unwrap();
         let item = SteerItem {
             id: "steer-consume-probe".to_string(),
             thread_id: thread.id.clone(),
-            text: "插话内容".to_string(),
+            text: "消费探针".to_string(),
             attachments: Vec::new(),
             state: "sending".to_string(),
             kind: "native_prompt".to_string(),
@@ -5256,7 +5265,18 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             row.steer_consumed_at.is_some(),
             "消费后必须落送达时刻，否则前端无从显示「已送达」"
         );
-        assert!(manager.steers_for(&thread.id).is_empty(), "消费后队列应清空");
+        assert_eq!(
+            row.steer_kind.as_deref(),
+            Some("native_prompt"),
+            "消费不得改写投递方式"
+        );
+        assert!(
+            !manager
+                .steers_for(&thread.id)
+                .iter()
+                .any(|item| item.id == "steer-consume-probe"),
+            "消费后该插话应从队列移除"
+        );
     }
 
     /// 回退路径：agent 不接受插话时退回本地排队，落库状态必须跟着回退（不谎称已发出）。
@@ -5285,17 +5305,12 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             emoji: None,
         };
         manager.store.create_thread(&thread).unwrap();
-        manager
-            .send_steer(&thread.id, "回退插话", &[])
-            .await
-            .expect("send_steer");
-        let rows = manager.store.thread_messages(&thread.id, 100).unwrap();
-        let message_id = rows
-            .iter()
-            .find(|m| m.role == "user" && m.text == "回退插话")
-            .expect("插话应已落库")
-            .id;
-        // 模拟「已切到 native 投递方式」
+        // 直接造一条「已切到 native 投递方式」的插话行（不经过 send_steer 的派发路径，
+        // 免得派发成功与否影响断言）
+        let message_id = manager
+            .store
+            .append_chat_message(&thread.id, "user", "回退插话", "t", None, "", None)
+            .unwrap();
         manager
             .store
             .set_message_steer(message_id, Some("native_steer"), "sending", None)
@@ -5315,8 +5330,14 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
         let rows = manager.store.thread_messages(&thread.id, 100).unwrap();
         let row = rows.iter().find(|m| m.id == message_id).expect("插话行");
-        assert_eq!(row.steer_kind.as_deref(), Some("queue_turn"));
-        assert_eq!(row.steer_state.as_deref(), Some("queued"));
+        assert_eq!(row.steer_kind.as_deref(), Some("queue_turn"), "回退后投递方式应回到 queue_turn");
+        // 回退先写 queued；若此时线程空闲，队列随即被发出并改写为 dispatched——两者都合法。
+        // 未回退的话状态会停在 sending，故此断言仍能判别缺陷。
+        assert!(
+            matches!(row.steer_state.as_deref(), Some("queued") | Some("dispatched")),
+            "回退后状态应为 queued/dispatched，实际 {:?}",
+            row.steer_state
+        );
     }
 
     #[tokio::test]
