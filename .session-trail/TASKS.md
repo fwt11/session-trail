@@ -176,3 +176,5 @@
   - **P2-3 `session/close` / `session/resume`（v2 把 `load` 改名 `resume`）语义对齐**：关闭父会话前按 background 列表警告将要停掉的后台工作；现在我们是直接杀进程，不发 `session/close`，agent 侧不会走「取消后代 + `$/cancel_request`」的正规收束。
   - **P2-4 修 background 子项解析**：`{"type":"subagent","sessionId":...}` 现在落成 kind=other + 空 id + 空标签（`chat/acp.rs:205-250`），文案里是空名字；还要认 v2 的 `{"type":...}` 扁平形状与 v1 的 `{"ToolCall":{...}}` 包装两种方言。
   - **P2-5 关闭前静默期**：规范建议「快照清空后等一小段宽限期再释放资源」（后台任务结束后可能接起新前台工作），我们现在是 idle + 空列表即刻收束（`chat/manager.rs:3199`），需给宽限期。
+
+- [x] **左侧面板紧凑化：隐藏对话数与介绍文字 + 时间戳悬停显示（2026-12-27，纯前端改动，未打包/未提交）**：侧栏去掉「N 个对话」计数与两处介绍文字（`project.scope_hint` 删除、`project.inbox_hint` 移出侧栏），时间戳改整行悬停 tooltip「最后活跃 …」（新增 `project.last_active` 中英键），功能徽标（待审批/后台运行中）保留；验证 `node --check` + i18n 610/610 + 隔离 `cargo test` 192/1（既有基线）+ 真实 Chrome 13/13 断言与旧二进制反向对照全过，截图核对。
