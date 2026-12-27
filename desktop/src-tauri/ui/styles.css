@@ -2042,6 +2042,8 @@ div.hidden-main { cursor: default; }
   border-radius: 6px; background: var(--paper-deep); color: var(--forest); font-size: calc(12px * var(--font-scale));
 }
 .project-item.is-active .project-mark { background: var(--forest); color: var(--accent-ink); }
+button.project-mark { border: none; padding: 0; cursor: pointer; font: inherit; }
+.project-item:not(.is-active) button.project-mark:hover { background: var(--hover-line); }
 .project-item.is-inbox .project-mark { background: transparent; border: 1px dashed var(--line); color: var(--muted); }
 .project-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 
@@ -2206,12 +2208,7 @@ div.hidden-main { cursor: default; }
 
 .project-session-side { display: flex; align-items: center; gap: 8px; flex: none; }
 .project-tree-group { display: block; }
-.project-tree-toggle {
-  flex: 0 0 auto; align-self: flex-start; margin: -2px -4px 0 0; padding: 2px 4px; --icon-size: 12px;
-  border: none; background: transparent; color: var(--muted); font-size: calc(11px * var(--font-scale)); cursor: pointer; line-height: 1.4;
-}
-.project-tree-toggle:hover { color: var(--ink); }
-.project-children { margin: 2px 0 4px 12px; padding-left: 8px; border-left: 1px dashed var(--line); display: grid; gap: 3px; }
+.project-children { margin: 2px 0 4px 24px; padding-left: 10px; border-left: 1px dashed var(--line); display: grid; gap: 3px; }
 .project-children[hidden] { display: none; }
 .project-child-item { width: 100%; padding: 6px 8px; }
 .project-wt-mark { color: var(--forest); font-size: calc(12px * var(--font-scale)); flex: 0 0 auto; margin-top: 1px; --icon-size: 14px; }
