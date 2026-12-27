@@ -1,5 +1,8 @@
 # Agent 足迹 Implementation Plan
 
+> **存档说明（2026-12-27）**：本文是 Python 版实现期的实施计划，Python 版已彻底退场。
+> 当前交付目标只有 Rust + Tauri v2 桌面版，源码在 `desktop/src-tauri/`。
+
 
 **Goal:** 构建一个自动发现多种编码 Agent 本地会话、以跨工具时间线展示元数据并能按能力恢复原会话的本地网页工具。
 

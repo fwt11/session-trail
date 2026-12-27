@@ -1,5 +1,7 @@
 # Orbital 项目研究：优点与 Agent 交接机制
 
+> **存档说明（2026-12-27）**：本文是产品方向研究，与具体实现形态无关，保留供后续参考。
+
 - 研究对象：https://github.com/zqiren/Orbital（本地克隆：`/home/fwt/workspace/learn/Orbital`）
 - 研究日期：2026-11-28
 - 研究方法：README + 代码全量走读（重点 `agent_os/agent/`、`agent_os/daemon_v2/`、`agent_os/queue/`），所有结论均有文件路径与代码佐证
