@@ -4923,6 +4923,35 @@ function bgSubagentLabel(tool) {
   return stype || desc || cleanBgToolTitle(tool?.title);
 }
 
+// 协议上报的后台工作项（权威事实）：把 agent 的 background 列表项映射成
+// 与「未收束工具」同构的对象，图标/详情一套逻辑通吃。
+// agent 上报了列表就以它为准（规范：快照即事实）；没上报才退回推断。
+// id 加 "d:" 前缀，与推断项的 toolCallId 空间隔离，避免同 id 互相覆盖。
+function declaredBgTool(item) {
+  const kind = String(item?.kind || "");
+  const rawId = String(item?.id ?? "");
+  const label = String(item?.label ?? "") || rawId;
+  const base = {
+    id: `d:${rawId}`,
+    raw_id: rawId,
+    title: label,
+    status: "in_progress",
+    declared: true,
+  };
+  if (kind === "subagent") return { ...base, kind: "subagent", is_subagent: true, subagent_type: "" };
+  if (kind === "terminal") return { ...base, kind: "execute" };
+  return { ...base, kind: "tool" };
+}
+
+// 返回 null 表示 agent 从未上报工作列表（= 不能当成「没有」）
+function declaredBgTools(activity) {
+  const declared = activity?.declared;
+  if (!Array.isArray(declared)) return null;
+  return declared
+    .map(declaredBgTool)
+    .filter((tool) => tool.raw_id !== "" || tool.title !== "");
+}
+
 // 后台任务图标：已知类型用统一图标集，未知类型用通用工具图标
 function bgToolIcon(tool) {
   if (isBgSubagent(tool)) return "bot";
@@ -5059,7 +5088,9 @@ function renderTaskDetailDialog() {
     return;
   }
   const activity = chatState.activity[bgDetailState.threadId];
-  const liveTools = (activity && Array.isArray(activity.tools)) ? activity.tools : [];
+  const inferredTools = (activity && Array.isArray(activity.tools)) ? activity.tools : [];
+  // 协议上报的后台工作项也要能被找到：否则会被误判成「已结束」
+  const liveTools = [...inferredTools, ...(declaredBgTools(activity) || [])];
   const found = liveTools.find((tool) => String(tool?.id) === bgDetailState.toolId);
   if (found) {
     bgDetailState.lastTool = found;
@@ -5178,14 +5209,29 @@ function renderBackgroundNotice() {
     };
     box.replaceChildren(main, iconsHost, preview, refresh);
   }
-  const tools = (Array.isArray(activity.tools) ? activity.tools : []).filter((tool) => tool && tool.id != null);
+  const declaredTools = declaredBgTools(activity);
+  const inferredTools = (Array.isArray(activity.tools) ? activity.tools : []).filter((tool) => tool && tool.id != null);
+  // 协议上报了列表就是权威事实；没上报才用「未收束工具」推断
+  const tools = declaredTools !== null ? declaredTools : inferredTools;
   const quietSecs = Number(activity.quiet_secs || 0);
   const isQuiet = quietSecs >= 60;
   box.classList.toggle("is-quiet", isQuiet);
-  document.getElementById("bg-status-label").textContent = tools.length ? t("chat.bg_running_label") : t("chat.bg_active_label");
-  document.getElementById("bg-status-meta").textContent = isQuiet
+  const labelEl = document.getElementById("bg-status-label");
+  if (declaredTools !== null) {
+    labelEl.textContent = tools.length
+      ? t("chat.bg_declared_label", { n: String(tools.length) })
+      : t("chat.bg_declared_empty");
+  } else {
+    labelEl.textContent = tools.length ? t("chat.bg_running_label") : t("chat.bg_active_label");
+  }
+  let meta = isQuiet
     ? t("chat.bg_quiet_minutes", { n: Math.max(1, Math.floor(quietSecs / 60)) })
     : (activity.updated_at ? t("chat.background_updated", { time: formatTime(activity.updated_at) }) : "");
+  if (declaredTools === null && tools.length) {
+    const hint = t("chat.bg_not_declared");
+    meta = meta ? `${meta} · ${hint}` : hint;
+  }
+  document.getElementById("bg-status-meta").textContent = meta;
   syncBgTaskIcons(iconsHost, tools);
   const previewEl = document.getElementById("bg-inline-preview");
   if (!tools.length && activity.preview) {

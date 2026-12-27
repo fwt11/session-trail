@@ -68,7 +68,6 @@ struct StallWatch {
     tick: u64,
     quiet_since: Instant,
     level: u8,
-    reported_state: Option<String>,
 }
 /// 长会话治理：单线程消息超过该数量后打 compaction 触发点标记
 pub const HISTORY_COMPACTION_THRESHOLD: usize = 200;
@@ -501,27 +500,42 @@ pub(crate) fn is_meaningful_post_turn_update(update: &Value) -> bool {
     }
 }
 
-/// 协议态去重签名：同一状态只向对话流推送一次事实说明
+/// 协议态去重签名：同一状态只向对话流推送一次事实说明。
+/// 后台工作列表参与签名——规范要求「列表变了 agent 就重发状态」，
+/// 那是同一次状态变化的新快照，必须当成新事实再陈述一次。
 fn state_signature(state: &AcpSessionState) -> String {
+    let background = match state.background.as_ref() {
+        Some(items) => items
+            .iter()
+            .map(|item| format!("{}:{}", item.kind, item.id))
+            .collect::<Vec<_>>()
+            .join(","),
+        // 未上报 ≠ 没有：两种情况必须落在不同的签名上
+        None => "?".to_string(),
+    };
     match state.phase {
-        AcpPhase::Running => "running".to_string(),
-        AcpPhase::RequiresAction => "requires_action".to_string(),
+        AcpPhase::Running => format!("running:{background}"),
+        AcpPhase::RequiresAction => format!("requires_action:{background}"),
         AcpPhase::Unreported => "unreported".to_string(),
-        AcpPhase::Idle => {
-            let reason = state.stop_reason.as_deref().unwrap_or("");
-            match state.background.as_ref() {
-                Some(items) => format!(
-                    "idle:{}:{reason}",
-                    items
-                        .iter()
-                        .map(|item| format!("{}:{}", item.kind, item.id))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-                None => format!("idle:unreported_bg:{reason}"),
-            }
-        }
+        AcpPhase::Idle => format!(
+            "idle:{}:{background}",
+            state.stop_reason.as_deref().unwrap_or("")
+        ),
     }
+}
+
+/// 后台工作项的可读名字（agent 给了 title 就用 title，否则用 id）
+fn background_names(state: &AcpSessionState) -> Vec<String> {
+    state
+        .background
+        .as_ref()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.label.clone().unwrap_or_else(|| item.id.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 把 agent 明确上报的状态转成可核实的事实文案（不推测原因）
@@ -531,21 +545,39 @@ fn factual_state_text(state: &AcpSessionState) -> Option<String> {
         .as_deref()
         .map(|r| format!("（{r}）"))
         .unwrap_or_default();
+    let names = background_names(state);
     match state.phase {
-        AcpPhase::Running | AcpPhase::Unreported => None,
-        AcpPhase::RequiresAction => Some("agent 正在等待审批或输入".to_string()),
-        AcpPhase::Idle => match state.background.as_ref() {
-            Some(items) if !items.is_empty() => {
-                let names: Vec<String> = items
-                    .iter()
-                    .map(|item| item.label.clone().unwrap_or_else(|| item.id.clone()))
-                    .collect();
+        // 前台在跑时不打扰用户；但「后台还有活」是协议明确的事实，值得说一句
+        AcpPhase::Running => {
+            if names.is_empty() {
+                None
+            } else {
                 Some(format!(
-                    "agent 已报告回合结束{reason}，后台仍有 {} 项工作在运行：{}",
-                    items.len(),
+                    "agent 正在工作，后台有 {} 项工作在运行：{}",
+                    names.len(),
                     names.join("、")
                 ))
             }
+        }
+        AcpPhase::Unreported => None,
+        AcpPhase::RequiresAction => {
+            let base = "agent 正在等待审批或输入".to_string();
+            if names.is_empty() {
+                Some(base)
+            } else {
+                Some(format!(
+                    "{base}；后台仍有 {} 项工作在运行：{}",
+                    names.len(),
+                    names.join("、")
+                ))
+            }
+        }
+        AcpPhase::Idle => match state.background.as_ref() {
+            Some(items) if !items.is_empty() => Some(format!(
+                "agent 已报告回合结束{reason}，后台仍有 {} 项工作在运行：{}",
+                items.len(),
+                names.join("、")
+            )),
             Some(_) => Some(format!("agent 已报告回合结束{reason}，无后台工作")),
             None => Some(format!(
                 "agent 已报告回合结束{reason}（未报告后台工作列表）"
@@ -866,6 +898,28 @@ impl PostTurnActivity {
         }
     }
 
+    /// 记一条协议态事实（system 块）：回合外的事实也要落库，刷新后仍在
+    fn record_state_fact(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let already = self.blocks.iter().any(|block| {
+            block.get("type").and_then(Value::as_str) == Some("system")
+                && block.get("text").and_then(Value::as_str) == Some(text)
+        });
+        if already {
+            return;
+        }
+        self.blocks.push(json!({
+            "type": "system",
+            "code": "session_state",
+            "title": Value::Null,
+            "n": Value::Null,
+            "text": text,
+        }));
+    }
+
     fn unfinished_tools(&self) -> Vec<Value> {
         self.tools
             .iter()
@@ -949,6 +1003,9 @@ pub struct ChatManager {
     usage: Mutex<HashMap<String, crate::chat::acp::AcpUsage>>,
     /// 每个线程 agent 广播的斜杠命令（P1-2；只存 agent 自己广告过的条目）
     available_commands: Mutex<HashMap<String, Vec<crate::chat::acp::AcpCommand>>>,
+    /// 每个线程最近一次「已陈述的协议态」（签名 + 文案）
+    /// 签名含后台工作列表——列表变了就是新事实，必须再说一次。
+    reported_state_signatures: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl ChatManager {
@@ -996,6 +1053,7 @@ impl ChatManager {
             post_turn_updates: Mutex::new(HashMap::new()),
             usage: Mutex::new(HashMap::new()),
             available_commands: Mutex::new(HashMap::new()),
+            reported_state_signatures: Mutex::new(HashMap::new()),
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
         manager.load_config_cache();
@@ -1061,30 +1119,9 @@ impl ChatManager {
             live_threads.insert(thread_id.clone());
             let session = client.session_state();
             if session.state_reported {
-                let signature = state_signature(&session);
-                let entry = state.entry(thread_id.clone()).or_insert_with(|| StallWatch {
-                    tick: client.content_tick(),
-                    quiet_since: Instant::now(),
-                    level: 0,
-                    reported_state: None,
-                });
-                if entry.reported_state.as_deref() != Some(signature.as_str()) {
-                    entry.reported_state = Some(signature);
-                    entry.level = 0;
-                    if let Some(text) = factual_state_text(&session) {
-                        crate::logging::info(&format!(
-                            "chat acp reported state: thread={thread_id} {text}"
-                        ));
-                        turn.emit(json!({
-                            "type": "system",
-                            "code": "session_state",
-                            "text": text,
-                            "phase": session.phase,
-                            "background": session.background,
-                            "stop_reason": session.stop_reason,
-                        }));
-                    }
-                }
+                // 已上报协议态：不再用「120 秒没动静」猜谜。
+                // 事实本身由事件驱动路径陈述（收到 state_update 即刻说），
+                // 这里只负责「不要在已有事实时再叠一层猜测」。
                 continue;
             }
             let tick = client.content_tick();
@@ -1092,14 +1129,12 @@ impl ChatManager {
                 tick,
                 quiet_since: Instant::now(),
                 level: 0,
-                reported_state: None,
             });
             if entry.tick != tick {
                 *entry = StallWatch {
                     tick,
                     quiet_since: Instant::now(),
                     level: 0,
-                    reported_state: None,
                 };
                 continue;
             }
@@ -1938,6 +1973,7 @@ impl ChatManager {
         }
         self.needs_history_recovery.lock().unwrap().remove(thread_id);
         self.starting_threads.lock().unwrap().remove(thread_id);
+        self.reported_state_signatures.lock().unwrap().remove(thread_id);
         self.drop_post_turn_activity(thread_id);
         self.cleanup_thread_tmp_dir(thread_id);
         self.steers.lock().unwrap().remove(thread_id);
@@ -2478,6 +2514,8 @@ impl ChatManager {
 
     pub fn drop_acp_client(&self, thread_id: &str) {
         self.acp_clients.lock().unwrap().remove(thread_id);
+        // 连接没了，之前陈述过的协议态也就无从延续（下次建连要能重新陈述）
+        self.reported_state_signatures.lock().unwrap().remove(thread_id);
     }
 
     /// 关闭空闲超时的 ACP 子进程；绝不回收仍有进行中回合的线程
@@ -3077,6 +3115,11 @@ impl ChatManager {
         if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk") {
             self.handle_steer_user_chunk(thread_id, update);
         }
+        // 协议态事实：收到 state_update 立刻按协议态陈述（不等 15s 巡检——
+        // 巡检在 agent 终态与 prompt 响应之间几乎必然错过那个窗口）
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("state_update") {
+            self.report_protocol_state(thread_id);
+        }
         let Some(turn) = self.active_turn_for(thread_id) else {
             // 无活动回合 ≠ agent 没在干活。2026-12-23 现场（kimi）：长跑命令被放进
             // detached 后台任务，ACP 的 session/prompt 已经回了 end_turn，agent 之后
@@ -3135,6 +3178,77 @@ impl ChatManager {
             }
             _ => {}
         }
+    }
+
+    /// 协议态事实的**事件驱动**陈述：agent 每次上报 state_update 就立刻按协议态
+    /// 陈述事实。
+    ///
+    /// 为什么不能等巡检：agent 的终态 state_update 与 session/prompt 响应只差几毫秒，
+    /// 15s 一轮的巡检几乎必然错过那个窗口——2026-12-27 审计在生产日志里统计到
+    /// 「已陈述协议态」0 次命中（同期「回合外活动」47 次），协议事实等于死代码。
+    fn report_protocol_state(&self, thread_id: &str) {
+        let Some(client) = self.acp_client(thread_id) else {
+            return;
+        };
+        let state = client.session_state();
+        if !state.state_reported {
+            return;
+        }
+        let signature = state_signature(&state);
+        let Some(text) = factual_state_text(&state) else {
+            return;
+        };
+        {
+            let mut seen = self.reported_state_signatures.lock().unwrap();
+            let previous = seen.get(thread_id).cloned();
+            if let Some((prev_signature, prev_text)) = previous {
+                if prev_signature == signature {
+                    return; // 同一状态不重复陈述
+                }
+                if prev_text == text {
+                    // 状态细节变了但事实一样：只更新签名，不重复说一遍
+                    seen.insert(thread_id.to_string(), (signature, text));
+                    return;
+                }
+            }
+        }
+        let event = json!({
+            "type": "system",
+            "code": "session_state",
+            "text": text,
+            "phase": state.phase,
+            "background": state.background,
+            "stop_reason": state.stop_reason,
+        });
+        // 事实必须真的被用户看到，才算「已陈述」：回合内进对话流，回合外落回合外活动。
+        let stated = if let Some(turn) = self.active_turn_for(thread_id) {
+            turn.emit(event);
+            true
+        } else {
+            self.record_post_turn_state_fact(thread_id, &text)
+        };
+        if !stated {
+            return;
+        }
+        crate::logging::info(&format!(
+            "chat acp reported state: thread={thread_id} {text}"
+        ));
+        self.reported_state_signatures
+            .lock()
+            .unwrap()
+            .insert(thread_id.to_string(), (signature, text));
+    }
+
+    /// 回合结束后才到的协议态事实：记进回合外活动（随回合外内容一起落库，
+    /// 刷新后仍在）。没有回合外活动就无处可记——返回 false，签名不落，
+    /// 下一次状态变化还会再尝试一次。
+    fn record_post_turn_state_fact(&self, thread_id: &str, text: &str) -> bool {
+        let mut activities = self.post_turn.lock().unwrap();
+        let Some(activity) = activities.get_mut(thread_id) else {
+            return false;
+        };
+        activity.record_state_fact(text);
+        true
     }
 
     /// 接住回合外到达的 session/update（agent 在 prompt 返回后仍在继续工作）。
@@ -3437,18 +3551,49 @@ impl ChatManager {
             "background": state.background,
             "stop_reason": state.stop_reason,
             "unfinished_tools": state.unfinished_tools,
+            "last_state_at": state.last_state_at,
             "protocol_version": capabilities.protocol_version,
         }))
     }
 
+    /// 协议上报的后台工作列表（权威事实）：thread → (items, 上报时刻)。
+    /// 只有 agent 明确上报过列表才有值；未上报 = 没有这一项（不能当成空列表）。
+    fn declared_backgrounds(&self) -> Vec<(String, Vec<Value>, Option<String>)> {
+        let clients = self.acp_clients.lock().unwrap();
+        let mut declared = Vec::new();
+        for (thread_id, (client, _)) in clients.iter() {
+            let state = client.session_state();
+            let Some(items) = state.background.as_ref() else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            let items = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "kind": item.kind,
+                        "id": item.id,
+                        "label": item.label,
+                    })
+                })
+                .collect();
+            declared.push((thread_id.clone(), items, state.last_state_at.clone()));
+        }
+        declared
+    }
+
     /// 回合外活动对外快照（前端「后台仍在运行」提示的数据源）
     pub fn post_turn_summaries(&self) -> Vec<Value> {
-        let activities = self.post_turn.lock().unwrap();
-        let mut summaries: Vec<Value> = activities
-            .iter()
-            .filter(|(_, activity)| !activity.blocks.is_empty())
-            .map(|(thread_id, activity)| {
-                json!({
+        let mut summaries: Vec<Value> = Vec::new();
+        {
+            let activities = self.post_turn.lock().unwrap();
+            for (thread_id, activity) in activities.iter() {
+                if activity.blocks.is_empty() {
+                    continue;
+                }
+                summaries.push(json!({
                     "id": thread_id,
                     "active": true,
                     "updated_at": activity.last_update_at,
@@ -3457,13 +3602,33 @@ impl ChatManager {
                     "preview": activity.preview(),
                     "message_id": activity.message_id,
                     "persisted_revision": activity.persisted_revision,
-                })
-            })
-            .collect();
-        drop(activities);
+                }));
+            }
+        }
+        // 协议上报的后台工作：即使没有回合外活动也要挂出来（协议事实优先）
+        for (thread_id, declared, updated_at) in self.declared_backgrounds() {
+            if summaries
+                .iter()
+                .any(|item| item["id"].as_str() == Some(thread_id.as_str()))
+            {
+                continue;
+            }
+            summaries.push(json!({
+                "id": thread_id,
+                "active": true,
+                "updated_at": updated_at,
+                "tools": [],
+                "declared": declared,
+                "quiet_secs": 0,
+                "preview": "",
+            }));
+        }
         for item in &mut summaries {
             if let Some(id) = item["id"].as_str() {
                 if let Some(snapshot) = self.session_state_snapshot(id) {
+                    if item.get("declared").is_none() {
+                        item["declared"] = snapshot.get("background").cloned().unwrap_or(Value::Null);
+                    }
                     item["session_state"] = snapshot;
                 }
             }
@@ -3484,13 +3649,18 @@ impl ChatManager {
     }
 
     pub fn post_turn_status(&self, thread_id: &str) -> Option<Value> {
-        let mut summary = {
+        let activity = {
             let activities = self.post_turn.lock().unwrap();
-            let activity = activities.get(thread_id)?;
-            if activity.blocks.is_empty() {
-                return None;
-            }
-            json!({
+            activities.get(thread_id).cloned()
+        };
+        let snapshot = self.session_state_snapshot(thread_id);
+        let declared = snapshot
+            .as_ref()
+            .and_then(|state| state.get("background").cloned())
+            .unwrap_or(Value::Null);
+        let declared_items = declared.as_array().map(|items| items.len()).unwrap_or(0);
+        let mut summary = match activity {
+            Some(activity) if !activity.blocks.is_empty() => json!({
                 "id": thread_id,
                 "active": true,
                 "updated_at": activity.last_update_at,
@@ -3499,9 +3669,27 @@ impl ChatManager {
                 "preview": activity.preview(),
                 "message_id": activity.message_id,
                 "persisted_revision": activity.persisted_revision,
-            })
+            }),
+            _ => {
+                // 没有回合外活动，但 agent 明确报了后台工作：照样挂出来
+                if declared_items == 0 {
+                    return None;
+                }
+                json!({
+                    "id": thread_id,
+                    "active": true,
+                    "updated_at": snapshot
+                        .as_ref()
+                        .and_then(|state| state.get("last_state_at").cloned())
+                        .unwrap_or(Value::Null),
+                    "tools": [],
+                    "quiet_secs": 0,
+                    "preview": "",
+                })
+            }
         };
-        if let Some(snapshot) = self.session_state_snapshot(thread_id) {
+        summary["declared"] = declared;
+        if let Some(snapshot) = snapshot {
             summary["session_state"] = snapshot;
         }
         Some(summary)
@@ -6924,6 +7112,131 @@ for line in sys.stdin:
             "已上报协议态时不应再发无流式更新猜谜"
         );
         wait_turn(&manager, &task_id, 30).await;
+    }
+
+    #[tokio::test]
+    async fn protocol_state_fact_is_event_driven_not_sweep_driven() {
+        // agent 一上报 state_update 就必须立刻陈述协议态事实——
+        // 不能等 15s 巡检：agent 的终态上报与 prompt 响应只差几毫秒，
+        // 巡检几乎必然错过（2026-12-27 审计在生产日志里统计到 0 次命中）。
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method"); sid=(m.get("params") or {}).get("sessionId")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"state-sess"}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-bg","title":"后台构建"}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"state_update","state":{"Idle":{"stopReason":"end_turn","background":[{"type":"tool_call","toolCallId":"tc-bg","title":"后台构建"}]}}}}})
+        time.sleep(2)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager.start_turn(&thread.id, "长任务状态", &[]).unwrap();
+        // 等协议态被观察到（agent 已上报 idle + 后台工作列表）
+        for _ in 0..60 {
+            if manager
+                .session_state_snapshot(&thread.id)
+                .map(|s| s["phase"] == "idle")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // 关键：不调用 sweep_stream_stalls，事实也必须已经在回合事件里
+        let turn = manager.active_turn_for(&thread.id).expect("回合仍在跑");
+        let (events, _) = turn.snapshot_from(0);
+        let fact = events
+            .iter()
+            .find(|event| event["code"] == "session_state")
+            .expect("收到 state_update 就应立刻陈述协议态事实");
+        let text = fact["text"].as_str().unwrap();
+        assert!(text.contains("后台仍有 1 项工作"), "应列出后台工作: {text}");
+        assert!(text.contains("后台构建"), "应带上工作名字: {text}");
+        assert!(
+            events.iter().all(|event| event["code"] != "stream_stall"),
+            "已上报协议态时不应再发无流式更新猜谜"
+        );
+        wait_turn(&manager, &task_id, 30).await;
+    }
+
+    #[tokio::test]
+    async fn declared_background_is_exposed_even_without_post_turn_activity() {
+        // agent 明确上报「后台还有活」时，活动快照必须挂出协议事实——
+        // 即使没有任何回合外更新（启发式路径此时是空的）。
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method"); sid=(m.get("params") or {}).get("sessionId")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"state-sess"}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-bg","title":"后台构建"}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"state_update","state":{"Idle":{"stopReason":"end_turn","background":[{"type":"tool_call","toolCallId":"tc-bg","title":"后台构建"}]}}}}})
+        time.sleep(2)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager.start_turn(&thread.id, "长任务状态", &[]).unwrap();
+        wait_turn(&manager, &task_id, 30).await;
+        let summaries = manager.post_turn_summaries();
+        let item = summaries
+            .iter()
+            .find(|item| item["id"].as_str() == Some(thread.id.as_str()))
+            .expect("协议上报的后台工作要出现在活动快照里");
+        let declared = item["declared"].as_array().expect("declared 必须是数组");
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0]["kind"].as_str(), Some("tool_call"));
+        assert_eq!(declared[0]["id"].as_str(), Some("tc-bg"));
+        assert_eq!(declared[0]["label"].as_str(), Some("后台构建"));
+        // 单线程快照也要带上（线程首屏提示用）
+        let status = manager.post_turn_status(&thread.id).expect("单线程快照也要有");
+        assert!(status["declared"].is_array());
     }
 
     async fn client_reporting_state(home: &Path, state: Value) -> AcpClient {

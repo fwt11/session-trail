@@ -67,6 +67,8 @@ pub struct AcpSessionState {
     pub state_reported: bool,
     /// 客观事实：尚未收到终态的 tool_call（按 tool_call_update 终态实时移除）
     pub unfinished_tools: Vec<AcpBackgroundItem>,
+    /// 最近一次 state_update 的到达时刻（界面显示「状态更新于 …」用）
+    pub last_state_at: Option<String>,
 }
 
 /// initialize 握手拿到的 agent 能力快照（阶段 0 取证 / 后续能力驱动的依据）
@@ -203,32 +205,41 @@ fn parse_state_update(update: &Value) -> Option<(AcpPhase, Option<String>, Optio
     Some((phase, stop_reason, background))
 }
 
+/// 解析 background 列表项。兼容三种方言：
+/// - v2 扁平：`{"type":"tool_call","toolCallId":"tc1"}`、`{"type":"terminal","terminalId":"t1"}`、
+///   `{"type":"subagent","sessionId":"sess_child"}`（子会话用 sessionId 标识）
+/// - v1 包装：`{"ToolCall":{"toolCallId":"tc1","title":"…"}}`
+/// - 未知类型：`{"type":"whatever", …}`——照样算一项（规范：未知项不使列表失效）
 fn parse_background_items(value: &Value) -> Option<Vec<AcpBackgroundItem>> {
     let array = value.as_array()?;
     let mut items = Vec::new();
     for entry in array {
-        let (kind, body) = if let Some(obj) = entry.as_object() {
-            if obj.len() == 1 {
-                if let Some((key, body)) = obj.iter().next() {
-                    (key.as_str(), body)
-                } else {
-                    continue;
-                }
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let (kind, body) = if obj.len() == 1 {
+            let Some((key, body)) = obj.iter().next() else {
+                continue;
+            };
+            if key == "type" || key == "kind" {
+                // 扁平形状但只带类型字段：类型取它自己的值，body 仍是整项
+                (body.as_str().unwrap_or("other"), entry)
             } else {
-                (
-                    obj.get("kind")
-                        .or_else(|| obj.get("type"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("other"),
-                    entry,
-                )
+                (key.as_str(), body)
             }
         } else {
-            continue;
+            (
+                obj.get("kind")
+                    .or_else(|| obj.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("other"),
+                entry,
+            )
         };
         let id = body
             .get("toolCallId")
             .or_else(|| body.get("terminalId"))
+            .or_else(|| body.get("sessionId"))
             .or_else(|| body.get("id"))
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -242,6 +253,7 @@ fn parse_background_items(value: &Value) -> Option<Vec<AcpBackgroundItem>> {
             kind: match kind {
                 "ToolCall" | "tool_call" => "tool_call",
                 "Terminal" | "terminal" => "terminal",
+                "Subagent" | "subagent" => "subagent",
                 _ => "other",
             }
             .to_string(),
@@ -1316,8 +1328,10 @@ impl Inner {
                     let mut state = self.state.lock().unwrap();
                     state.phase = phase;
                     state.stop_reason = stop_reason;
+                    // 快照语义：本次没带 background 就算「未上报」，不是「没有后台工作」
                     state.background = background;
                     state.state_reported = true;
+                    state.last_state_at = Some(crate::store::utc_now());
                 }
                 // 状态更新是元数据而非内容，不递增 content_tick
             }
@@ -1471,6 +1485,49 @@ mod tests {
         assert_eq!(items[0].label.as_deref(), Some("长跑命令"));
         assert_eq!(items[1].kind, "terminal");
         assert_eq!(items[1].id, "term1");
+    }
+
+    #[test]
+    fn background_items_parse_v2_flat_shapes_including_subagent() {
+        // v2 规范的后台列表是扁平形状：{"type":"tool_call","toolCallId":…} 等，
+        // 子会话用 sessionId 标识（之前解析成空 id + 空标签，界面上是空名字）
+        let v2 = serde_json::json!({
+            "sessionUpdate": "state_update",
+            "state": {
+                "Idle": {
+                    "stopReason": "end_turn",
+                    "background": [
+                        {"type": "tool_call", "toolCallId": "tc1"},
+                        {"type": "terminal", "terminalId": "term1"},
+                        {"type": "subagent", "sessionId": "sess_child_1"},
+                        {"type": "weird_kind", "id": "x1"}
+                    ]
+                }
+            }
+        });
+        let (_, _, background) = parse_state_update(&v2).unwrap();
+        let items = background.unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!((items[0].kind.as_str(), items[0].id.as_str()), ("tool_call", "tc1"));
+        assert_eq!((items[1].kind.as_str(), items[1].id.as_str()), ("terminal", "term1"));
+        assert_eq!((items[2].kind.as_str(), items[2].id.as_str()), ("subagent", "sess_child_1"));
+        // 未知类型照样算一项（规范：未知项不使列表失效）
+        assert_eq!((items[3].kind.as_str(), items[3].id.as_str()), ("other", "x1"));
+    }
+
+    #[test]
+    fn background_absent_means_not_reported_not_empty() {
+        // 规范：省略或 null 的 background = 未上报，不是「没有后台工作」
+        let no_bg = serde_json::json!({
+            "sessionUpdate": "state_update",
+            "state": {"Idle": {"stopReason": "end_turn"}}
+        });
+        assert!(parse_state_update(&no_bg).unwrap().2.is_none());
+        let empty = serde_json::json!({
+            "sessionUpdate": "state_update",
+            "state": {"Idle": {"stopReason": "end_turn", "background": []}}
+        });
+        assert_eq!(parse_state_update(&empty).unwrap().2, Some(vec![]));
     }
 
     #[test]
