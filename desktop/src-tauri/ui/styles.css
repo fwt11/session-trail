@@ -837,6 +837,17 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 .md-body pre code { padding: 0; background: transparent; }
 .md-body a { color: var(--rust-dark); }
+/* 聊天正文里的文件路径：可点击直接打开（等宽 + 虚线下划线，和普通外链区分开） */
+.md-body a.md-path {
+  color: var(--rust-dark);
+  font-family: var(--font-code);
+  font-size: calc(12.5px * var(--font-scale));
+  text-decoration: none;
+  border-bottom: 1px dashed var(--hover-line);
+  cursor: pointer;
+  word-break: break-all;
+}
+.md-body a.md-path:hover { color: var(--rust); border-bottom-color: var(--rust); }
 .composer {
   display: grid;
   gap: 8px;

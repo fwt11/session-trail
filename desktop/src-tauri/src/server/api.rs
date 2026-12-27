@@ -1084,3 +1084,209 @@ pub async fn open_path(
             .into_response(),
     }
 }
+
+// ---- 聊天里点到的文件路径：解析 → 用系统默认程序打开 ----
+//
+// 聊天正文里的路径要能一键打开，但解析基准必须是服务端真值：相对路径按
+// 「该线程的工作目录」解析（线程记录在库里），不信前端传上来的基准目录。
+
+/// 路径类错误 → 稳定错误码（前端按 errcode.* 取本地化文案）
+const FILE_PATH_INVALID: &str = "file_path_invalid";
+const FILE_PATH_UNRESOLVED: &str = "file_path_unresolved";
+const FILE_NOT_FOUND: &str = "file_not_found";
+const FILE_OPEN_FAILED: &str = "file_open_failed";
+const FILE_OPEN_BLOCKED: &str = "file_open_blocked";
+
+/// 「打开」等于「执行」的文件类型：点聊天里的链接不该等于运行代码。
+/// （.desktop 会被桌面环境当应用条目执行；Windows 的 .exe/.bat 双击即运行；
+///   某些系统把 .sh 交给终端执行；macOS 的 .app 同理。）
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "desktop", "exe", "bat", "cmd", "com", "scr", "msi", "msc", "lnk", "app", "appimage", "sh",
+    "bash", "zsh", "fish", "ps1", "jar",
+];
+
+/// 扩展名是「可执行类型」⇒ 拒绝打开（目录不看扩展名）
+fn is_executable_target(path: &std::path::Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    EXECUTABLE_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn file_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let mut response = (
+        status,
+        Json(serde_json::json!({ "error": message, "code": code, "message": message })),
+    )
+        .into_response();
+    super::embed::apply_security_headers(response.headers_mut());
+    response
+}
+
+/// 聊天消息里的路径 → 绝对路径。
+/// - `~/x`（含 Windows 的 `~\x`）展开到家目录；绝对路径原样使用；
+/// - 相对路径按 base（线程工作目录）解析；没有 base 时如实报「无法解析」。
+fn resolve_open_target(
+    raw: &str,
+    base: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+        return Err(FILE_PATH_INVALID);
+    }
+    let expanded = if trimmed == "~" {
+        dirs::home_dir().ok_or(FILE_PATH_INVALID)?
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        dirs::home_dir().ok_or(FILE_PATH_INVALID)?.join(rest)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    if expanded.is_absolute() {
+        return Ok(expanded);
+    }
+    let base = base.ok_or(FILE_PATH_UNRESOLVED)?;
+    if base.as_os_str().is_empty() {
+        return Err(FILE_PATH_UNRESOLVED);
+    }
+    Ok(base.join(expanded))
+}
+
+/// POST /api/fs/open：打开聊天正文里点到的文件路径。
+/// 文件用系统默认程序打开，目录用文件管理器打开；路径不存在时如实报错。
+pub async fn open_file(
+    State(state): State<SharedState>,
+    body: axum::extract::Json<Value>,
+) -> Response {
+    let Some(raw) = body.get("path").and_then(Value::as_str) else {
+        return file_error(StatusCode::BAD_REQUEST, FILE_PATH_INVALID, "invalid path");
+    };
+    let thread_id = body
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 相对路径的基准：线程工作目录（服务端查库，不接受前端传来的基准）
+    let base = if thread_id.is_empty() {
+        None
+    } else {
+        state
+            .runtime
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.store.get_thread(&thread_id).ok().flatten())
+            .map(|thread| std::path::PathBuf::from(thread.workdir))
+    };
+    let target = match resolve_open_target(raw, base.as_deref()) {
+        Ok(path) => path,
+        Err(code) => return file_error(StatusCode::BAD_REQUEST, code, "invalid path"),
+    };
+    if !target.exists() {
+        return file_error(StatusCode::NOT_FOUND, FILE_NOT_FOUND, "file not found");
+    }
+    // 点聊天里的链接 = 打开文件，不等于执行代码：可执行类型一律拒绝
+    if is_executable_target(&target) {
+        return file_error(
+            StatusCode::FORBIDDEN,
+            FILE_OPEN_BLOCKED,
+            "executable file type is not opened from chat links",
+        );
+    }
+    // 展开软链接：打开的是最终目标，展示给用户的也是它
+    let resolved = target.canonicalize().unwrap_or_else(|_| target.clone());
+    let result = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(&resolved).spawn()
+    } else if cfg!(target_os = "windows") {
+        if resolved.is_dir() {
+            std::process::Command::new("explorer").arg(&resolved).spawn()
+        } else {
+            std::process::Command::new("cmd")
+                .args(["/c", "start", ""])
+                .arg(&resolved)
+                .spawn()
+        }
+    } else {
+        std::process::Command::new("xdg-open").arg(&resolved).spawn()
+    };
+    match result {
+        Ok(_) => json_response(serde_json::json!({
+            "status": "ok",
+            "path": resolved.to_string_lossy(),
+        })),
+        Err(error) => file_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            FILE_OPEN_FAILED,
+            &error.to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod open_file_tests {
+    use super::{resolve_open_target, FILE_PATH_INVALID, FILE_PATH_UNRESOLVED};
+    use std::path::Path;
+
+    #[test]
+    fn absolute_path_is_kept_as_is() {
+        let target = resolve_open_target("/tmp/a.md", None).unwrap();
+        assert_eq!(target, Path::new("/tmp/a.md"));
+    }
+
+    #[test]
+    fn relative_path_resolves_against_thread_workdir() {
+        let base = Path::new("/home/fwt/project");
+        let target = resolve_open_target("src/main.rs", Some(base)).unwrap();
+        assert_eq!(target, Path::new("/home/fwt/project/src/main.rs"));
+    }
+
+    #[test]
+    fn relative_path_without_base_is_reported_not_guessed() {
+        assert_eq!(
+            resolve_open_target("src/main.rs", None).unwrap_err(),
+            FILE_PATH_UNRESOLVED
+        );
+    }
+
+    #[test]
+    fn empty_base_is_treated_as_missing_base() {
+        assert_eq!(
+            resolve_open_target("a.md", Some(Path::new(""))).unwrap_err(),
+            FILE_PATH_UNRESOLVED
+        );
+    }
+
+    #[test]
+    fn home_relative_path_expands_to_home() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let target = resolve_open_target("~/notes/a.md", None).unwrap();
+        assert_eq!(target, home.join("notes/a.md"));
+    }
+
+    #[test]
+    fn executable_types_are_not_opened_from_chat_links() {
+        assert!(super::is_executable_target(std::path::Path::new("/tmp/evil.desktop")));
+        assert!(super::is_executable_target(std::path::Path::new("/tmp/run.EXE")));
+        assert!(super::is_executable_target(std::path::Path::new("/tmp/x.sh")));
+        assert!(!super::is_executable_target(std::path::Path::new("/tmp/notes.md")));
+        assert!(!super::is_executable_target(std::path::Path::new("/tmp/dir")));
+        assert!(!super::is_executable_target(std::path::Path::new("/tmp/noext")));
+    }
+
+    #[test]
+    fn blank_or_nul_path_is_invalid() {
+        assert_eq!(resolve_open_target("   ", None).unwrap_err(), FILE_PATH_INVALID);
+        assert_eq!(
+            resolve_open_target("/tmp/a\0b", None).unwrap_err(),
+            FILE_PATH_INVALID
+        );
+    }
+}

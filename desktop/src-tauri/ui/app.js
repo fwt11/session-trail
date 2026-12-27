@@ -183,6 +183,34 @@ function bindCodeActions() {
   });
 }
 
+// 聊天正文里的路径链接：点击 → 后端按线程工作目录解析 → 系统默认程序打开
+function bindPathLinks() {
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    const link = target && target.closest ? target.closest("a.md-path") : null;
+    if (!link) return;
+    event.preventDefault();
+    openPathReference(link.dataset.path || "", link);
+  });
+}
+
+async function openPathReference(path, link) {
+  const raw = String(path || "").trim();
+  if (!raw) return;
+  // 相对路径的基准由后端按线程工作目录解析（前端只给线程 id，不给基准目录）
+  const holder = link.closest("[data-thread-id]");
+  const threadId = (holder && holder.dataset.threadId) || chatState.activeThreadId || "";
+  try {
+    const result = await api("/api/fs/open", {
+      method: "POST",
+      body: JSON.stringify({ path: raw, thread_id: threadId }),
+    });
+    showToast(t("chat.path_opened", { path: result.path || raw }));
+  } catch (error) {
+    showToast(error.payload?.message ? tb(error.payload.message) : t("chat.path_open_failed"));
+  }
+}
+
 const SOURCE_LOGOS = Object.freeze(new Set([
   "codebuddy", "zcode", "minimax-code", "kimi-code", "opencode",
 ]));
@@ -1456,9 +1484,89 @@ function escapeHtml(text) {
     .replaceAll('"', "&quot;");
 }
 
+// ---- 聊天正文里的文件路径 → 可点击链接 ----
+// 识别规则保守（宁可漏判，也别把普通词/产品名误判成链接）：
+//   · 绝对路径（/…）、家目录（~/…）、Windows 盘符（C:\…、C:/…）
+//   · 显式相对（./…、../…）
+//   · 相对且带扩展名（src/main.rs、docs/report.md）
+//   · 裸文件名带行号（app.js:5111）
+// 不认：URL（含 ://）、双斜杠开头的协议相对地址、行内代码与围栏代码块、
+//      无扩展名的英文词（and/or）、纯产品名（Node.js）、带空格的路径（切词会切坏）。
+
+// 候选 token：不含空白与分隔符的一串字符
+const PATH_TOKEN_RE = /[^\s"'\x60<>|,;()[\]{}，。；：！？、）】》」』…]+/g;
+// 句尾标点不算路径的一部分
+const PATH_TAIL_PUNCT = ".,;:!?)]}'\"\x60，。；：！？）】》」』…";
+
+function trimPathTail(raw) {
+  let end = raw.length;
+  while (end > 0 && PATH_TAIL_PUNCT.includes(raw[end - 1])) end -= 1;
+  return { token: raw.slice(0, end), tail: raw.slice(end) };
+}
+
+// 候选词是不是「文件路径」；是则给出要打开的路径与展示文本。
+function classifyPathToken(token) {
+  if (!token) return null;
+  // 行号后缀（app.js:5111）单独拆开：链接只指向文件，行号照常显示在后面
+  let text = token;
+  let suffix = "";
+  const line = /^(.*):([0-9]+)$/.exec(token);
+  if (line) {
+    text = line[1];
+    suffix = ":" + line[2];
+  }
+  // URL 一律不认（含协议相对地址）
+  if (text.includes("://") || text.startsWith("//")) return null;
+  // Windows 盘符（C:\ 或 C:/）与家目录（~/ 或 ~\）
+  const drive = /^[A-Za-z]:[\\/]/.test(text);
+  const home = text === "~" || text.startsWith("~/") || text.startsWith("~\\");
+  if (drive || home) return { text, suffix };
+  // 绝对路径
+  if (text.startsWith("/")) {
+    if (text.length < 2) return null;
+    return { text, suffix };
+  }
+  // 显式相对（./ 或 ../）
+  if (/^\.{1,2}[\\/]/.test(text)) return { text, suffix };
+  // 相对路径：必须带扩展名（src/main.rs）；裸文件名还得带行号（app.js:5111）
+  const hasSlash = text.includes("/") || text.includes("\\");
+  const hasExt = /\.[A-Za-z][A-Za-z0-9]{1,9}$/.test(text);
+  if (hasSlash && hasExt) return { text, suffix };
+  if (!hasSlash && hasExt && suffix) return { text, suffix };
+  return null;
+}
+
+// 普通文本 → HTML：路径变链接，其余照旧转义（原文绝不直接进 innerHTML）。
+function escapeTextWithPaths(text) {
+  const source = String(text ?? "");
+  // 快路径：既没有斜杠也没有「文件名:行号」，不可能有路径
+  if (!/[\\/]/.test(source) && !/\.[A-Za-z][A-Za-z0-9]{1,9}:[0-9]+/.test(source)) {
+    return escapeHtml(source);
+  }
+  let out = "";
+  let cursor = 0;
+  PATH_TOKEN_RE.lastIndex = 0;
+  let match;
+  while ((match = PATH_TOKEN_RE.exec(source)) !== null) {
+    const raw = match[0];
+    const { token, tail } = trimPathTail(raw);
+    const info = classifyPathToken(token);
+    if (!info) continue;
+    out += escapeHtml(source.slice(cursor, match.index));
+    const label = info.text + info.suffix;
+    out += '<a class="md-path" href="#" data-path="' + escapeHtml(info.text) + '" title="' + escapeHtml(label) + '">' + escapeHtml(info.text) + '</a>';
+    if (info.suffix) out += escapeHtml(info.suffix);
+    if (tail) out += escapeHtml(tail);
+    cursor = match.index + raw.length;
+  }
+  out += escapeHtml(source.slice(cursor));
+  return out;
+}
+
 // ---- Markdown 渲染（P0-5）----
 // 安全约束（硬性）：文本在写出时逐段转义，原始文本绝不直接进 innerHTML；
-// 链接只放行 http/https/mailto，其余按纯文本处理。
+// 外链只放行 http/https/mailto，其余按纯文本处理；
+// 文件路径另走识别（见 escapeTextWithPaths），渲染成 data-path 链接，由后端解析后打开。
 // 块级能力：围栏代码块（带头部：语言 / 复制 / 折叠）、标题、有序无序列表（含嵌套）、
 // 表格（对齐）、引用、分隔线、段落；行内：行内代码、粗体、斜体、删除线、链接、图片。
 // 流式约束：落定块才重算、尾块增量更新（见 renderBlocksInto），本函数不改变该语义。
@@ -1493,7 +1601,8 @@ function markdownInline(text) {
   let index = 0;
   const flush = () => {
     if (plain) {
-      out += escapeHtml(plain);
+      // 普通文本里的文件路径渲染成可点击链接（其余照旧转义）
+      out += escapeTextWithPaths(plain);
       plain = "";
     }
   };
@@ -1537,14 +1646,14 @@ function markdownInline(text) {
       const bold = /^\*\*([^*]+)\*\*/.exec(rest) || /^__([^_]+)__/.exec(rest);
       if (bold) {
         flush();
-        out += `<strong>${escapeHtml(bold[1])}</strong>`;
+        out += `<strong>${escapeTextWithPaths(bold[1])}</strong>`;
         index += bold[0].length;
         continue;
       }
       const em = /^\*([^*\n]+)\*/.exec(rest) || /^_([^_\n]+)_/.exec(rest);
       if (em) {
         flush();
-        out += `<em>${escapeHtml(em[1])}</em>`;
+        out += `<em>${escapeTextWithPaths(em[1])}</em>`;
         index += em[0].length;
         continue;
       }
@@ -1553,7 +1662,7 @@ function markdownInline(text) {
       const del = /^~~([^~\n]+)~~/.exec(rest);
       if (del) {
         flush();
-        out += `<del>${escapeHtml(del[1])}</del>`;
+        out += `<del>${escapeTextWithPaths(del[1])}</del>`;
         index += del[0].length;
         continue;
       }
@@ -2311,6 +2420,7 @@ function setChatMode(mode) {
     document.getElementById("chat-title").textContent = t("chat.title");
     document.getElementById("chat-context").textContent = "";
     document.getElementById("chat-messages").replaceChildren();
+    document.getElementById("chat-messages").dataset.threadId = "";
     for (const item of document.querySelectorAll(".thread-item")) item.classList.remove("is-active");
     chatState.thoughtNode = null;
     chatState.stepsNode = null;
@@ -5350,6 +5460,7 @@ function renderThreadMessageList(container, thread, result) {
     }
   }
   container.replaceChildren(frag);
+  container.dataset.threadId = thread.id;
   container.dataset.messagesFingerprint = viewMessagesFingerprint(result, thread.id);
   return prevSpeaker;
 }
@@ -7917,6 +8028,7 @@ async function initialize() {
   if (urlKey) history.replaceState({}, "", window.location.pathname);
   hydrateIcons();
   bindCodeActions();
+  bindPathLinks();
   bindControls();
   // 设置页（阶段 2）
   document.getElementById("settings-button").addEventListener("click", openSettings);

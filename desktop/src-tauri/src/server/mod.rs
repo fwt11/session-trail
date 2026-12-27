@@ -192,6 +192,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/maintenance/vacuum", post(api::maintenance_vacuum))
         .route("/api/maintenance/backup", post(api::maintenance_backup))
         .route("/api/open-path", post(api::open_path))
+        .route("/api/fs/open", post(api::open_file))
         .route("/api/projects", get(projects_api::list_projects))
         .route("/api/projects/add", post(projects_api::add_project))
         .route("/api/projects/update", post(projects_api::update_project))
