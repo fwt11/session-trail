@@ -141,20 +141,51 @@ pub async fn chat_threads(
     State(state): State<SharedState>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    let query = super::api::parse_query(raw.as_deref());
     // ?hidden=true 只看隐藏线程（侧栏「已隐藏对话」恢复面板）
-    let hidden_only = super::api::parse_query(raw.as_deref())
+    let hidden_only = query
         .get("hidden")
         .and_then(|values| values.last())
         .map(|value| value == "true" || value == "1")
         .unwrap_or(false);
-    let threads = state
-        .runtime
-        .chat
-        .as_ref()
-        .map(|chat| chat.list_threads(hidden_only.then_some(true)))
-        .transpose()
-        .unwrap_or_default()
-        .unwrap_or_default();
+    // P1-3 分页参数：?project=<root|none>&limit=&offset=
+    // 不带 project / limit ⇒ 与改前完全一致（全量 + 现有富化），左栏与搜索路径零回归。
+    let project_filter = query
+        .get("project")
+        .and_then(|values| values.last())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let limit = query
+        .get("limit")
+        .and_then(|values| values.last())
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .map(|value| value.min(500));
+    let offset = query
+        .get("offset")
+        .and_then(|values| values.last())
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    // 取可见线程：无 project 过滤时走 manager 分页（DB 层 LIMIT/OFFSET）；
+    // 带 project 过滤时必须先取全量——project_root 是派生值，SQL 侧不可过滤。
+    let (threads, visible_total) = {
+        let Some(chat) = state.runtime.chat.as_ref() else {
+            return json_response(serde_json::json!({ "threads": [], "total": 0, "has_more": false }));
+        };
+        if hidden_only {
+            // 隐藏线程（侧栏恢复面板）保持全量语义，不参与分页
+            let all = chat.list_threads(Some(true)).unwrap_or_default();
+            let total = all.len() as i64;
+            (all, total)
+        } else if project_filter.is_some() {
+            let (all, total) = chat.list_threads_page(None, 0).unwrap_or_default();
+            (all, total)
+        } else {
+            let (page, total) = chat.list_threads_page(limit, offset).unwrap_or_default();
+            (page, total)
+        }
+    };
     let manual_roots = crate::projects::load_manual_roots(&state.runtime.store).unwrap_or_default();
     let hidden_roots = crate::projects::load_hidden_roots(&state.runtime.store).unwrap_or_default();
     let home_norm = crate::projects::home_normalized();
@@ -165,7 +196,8 @@ pub async fn chat_threads(
         .store
         .pending_approval_counts()
         .unwrap_or_default();
-    let threads: Vec<Value> = threads
+    // project_root 是派生值（按 workdir 反查项目），SQL 侧不可直接过滤 ⇒ 先算后筛。
+    let rows: Vec<(crate::models::ChatThread, Option<String>)> = threads
         .into_iter()
         .map(|t| {
             let project_root = crate::projects::resolve_project_root_filtered(
@@ -175,6 +207,35 @@ pub async fn chat_threads(
                 &hidden_roots,
                 &mut git_cache,
             );
+            (t, project_root)
+        })
+        .collect();
+    let mut total = visible_total;
+    let mut slice = rows;
+    if let Some(filter) = project_filter.as_deref() {
+        slice.retain(|(_, root)| {
+            if filter == "none" {
+                root.is_none()
+            } else {
+                root.as_deref() == Some(filter)
+            }
+        });
+        total = slice.len() as i64;
+        // 项目过滤路径：过滤后本地切片（只有带了 limit 才分页，缺省全量，与改前一致）
+        slice = match limit {
+            Some(limit) => slice
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect(),
+            None => slice.into_iter().skip(offset as usize).collect(),
+        };
+    }
+    let has_more = offset + (slice.len() as i64) < total;
+    // 富化只对本页做（usage/background/approvals 是逐线程开销）
+    let threads: Vec<Value> = slice
+        .into_iter()
+        .map(|(t, project_root)| {
             let id = t.id.clone();
             let mut thread = serde_json::to_value(t).unwrap_or(Value::Null);
             if let Some(object) = thread.as_object_mut() {
@@ -197,7 +258,7 @@ pub async fn chat_threads(
             thread
         })
         .collect();
-    json_response(serde_json::json!({ "threads": threads }))
+    json_response(serde_json::json!({ "threads": threads, "total": total, "has_more": has_more }))
 }
 
 /// POST /api/chat/threads/hide {thread_id, hidden?=true}（软隐藏，可恢复）
@@ -223,6 +284,58 @@ pub async fn chat_threads_hide(
             response
         }
         Err(error) => chat_error(&error.to_string()),
+    }
+}
+
+/// POST /api/chat/threads/pin {thread_id, pinned}（P1-3，Rust 版专属；status.thread_meta 开关）
+/// 置顶是"标记"不是搬家：线程仍留在原项目位置，左栏另设「置顶对话」分区做跨项目汇总。
+pub async fn chat_thread_pin(
+    State(state): State<SharedState>,
+    body: axum::extract::Json<Value>,
+) -> Response {
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return chat_unavailable();
+    };
+    let Ok(payload) = payload_object(&body) else {
+        return invalid_request();
+    };
+    let Ok(thread_id) = str_field(payload, "thread_id", 128) else {
+        return invalid_request();
+    };
+    let Some(pinned) = payload.get("pinned").and_then(Value::as_bool) else {
+        return invalid_request();
+    };
+    match chat.set_thread_pinned(thread_id, pinned) {
+        Ok(()) => json_response(serde_json::json!({ "status": "ok", "pinned": pinned })),
+        Err(error) => chat_error(&error.0),
+    }
+}
+
+/// POST /api/chat/threads/emoji {thread_id, emoji}（P1-3，Rust 版专属）
+/// emoji 是纯装饰：≤4 个字符、不含控制字符；空串 = 清除。前端一律 textContent 渲染。
+pub async fn chat_thread_emoji(
+    State(state): State<SharedState>,
+    body: axum::extract::Json<Value>,
+) -> Response {
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return chat_unavailable();
+    };
+    let Ok(payload) = payload_object(&body) else {
+        return invalid_request();
+    };
+    let Ok(thread_id) = str_field(payload, "thread_id", 128) else {
+        return invalid_request();
+    };
+    let raw = payload.get("emoji").and_then(Value::as_str).unwrap_or("");
+    let trimmed = raw.trim();
+    // 限长 + 拒控制字符/换行：装饰标记不该承载任意文本
+    if trimmed.chars().count() > 4 || trimmed.chars().any(|ch| ch.is_control()) {
+        return invalid_request();
+    }
+    let emoji = if trimmed.is_empty() { None } else { Some(trimmed) };
+    match chat.set_thread_emoji(thread_id, emoji) {
+        Ok(()) => json_response(serde_json::json!({ "status": "ok", "emoji": trimmed })),
+        Err(error) => chat_error(&error.0),
     }
 }
 

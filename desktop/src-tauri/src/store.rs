@@ -199,6 +199,7 @@ impl Store {
             "settings_json",
             "parent_ref",
             "overlay_ref",
+            "emoji",
         ] {
             let _ = connection.execute(&format!("ALTER TABLE chat_threads ADD COLUMN {column} TEXT"), []);
         }
@@ -209,6 +210,9 @@ impl Store {
         let _ = connection.execute("ALTER TABLE chat_approvals ADD COLUMN detail_json TEXT", []);
         // 线程软隐藏（0.2.3）：0.2.1 的线程删除是物理删，隐藏可恢复
         let _ = connection.execute("ALTER TABLE chat_threads ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
+        // 线程置顶（P1-3）：置顶是"标记"不是搬家——线程仍留在原项目位置（带 pin 标记），
+        // 左栏另设「置顶对话」分区做跨项目汇总，避免会话凭空消失。
+        let _ = connection.execute("ALTER TABLE chat_threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
         // 助手回合耗时（毫秒）：回合收束时写入；NULL=旧消息
         let _ = connection.execute("ALTER TABLE chat_messages ADD COLUMN duration_ms INTEGER", []);
         // 项目删除（从列表移除、对话归入收件箱的墓碑，可恢复；绝不删磁盘目录）
@@ -948,6 +952,49 @@ impl Store {
         )
     }
 
+    /// 线程置顶/取消置顶（P1-3）；返回受影响行数（0 = 线程不存在）。
+    /// 置顶是"标记"不是搬家：线程仍留在原项目位置，左栏另设「置顶对话」分区汇总。
+    pub fn set_thread_pinned(&self, thread_id: &str, pinned: bool) -> Result<usize, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "UPDATE chat_threads SET pinned=? WHERE id=?",
+            params_from_iter([
+                SqlValue::from(if pinned { 1_i64 } else { 0_i64 }),
+                SqlValue::from(thread_id.to_string()),
+            ]),
+        )
+    }
+
+    /// 设置/清除线程 emoji（P1-3，装饰性标记）；None 或空白表示清除。
+    pub fn set_thread_emoji(
+        &self,
+        thread_id: &str,
+        emoji: Option<&str>,
+    ) -> Result<usize, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let value = emoji
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string());
+        connection.execute(
+            "UPDATE chat_threads SET emoji=? WHERE id=?",
+            params_from_iter([
+                SqlValue::from(value),
+                SqlValue::from(thread_id.to_string()),
+            ]),
+        )
+    }
+
+    /// 可见线程总数（分页 total 用；不含已隐藏线程）。
+    pub fn count_visible_threads(&self) -> Result<i64, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.query_row(
+            "SELECT COUNT(*) FROM chat_threads WHERE COALESCE(hidden, 0) = 0",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// 只列隐藏线程（侧栏「已隐藏对话」恢复面板用）。
     pub fn list_hidden_threads(
         &self,
@@ -1020,7 +1067,8 @@ impl Store {
     // ---- 应用内聊天线程（chat.py / server 的持久化面） ----
 
     const THREAD_COLUMNS: &'static str = "id, source, title, workdir, created_at, updated_at, \
-         session_ref, mode, model, thinking, acp_session_id, settings_json, parent_ref, overlay_ref";
+         session_ref, mode, model, thinking, acp_session_id, settings_json, parent_ref, overlay_ref, \
+         pinned, emoji";
 
     fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::models::ChatThread> {
         let settings_json: Option<String> = row.get(11)?;
@@ -1045,6 +1093,8 @@ impl Store {
             config,
             parent_ref: row.get(12)?,
             overlay_ref: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            pinned: row.get::<_, i64>(14)? != 0,
+            emoji: row.get::<_, Option<String>>(15)?.filter(|e| !e.trim().is_empty()),
         })
     }
 
@@ -1087,6 +1137,7 @@ impl Store {
     }
 
     /// store.list_threads
+    /// 排序：置顶优先（pinned DESC），组内仍按最近活动（updated_at DESC）。
     pub fn list_threads(
         &self,
         limit: i64,
@@ -1094,7 +1145,7 @@ impl Store {
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare(&format!(
             "SELECT {} FROM chat_threads WHERE COALESCE(hidden, 0) = 0 \
-             ORDER BY updated_at DESC LIMIT ?",
+             ORDER BY pinned DESC, updated_at DESC LIMIT ?",
             Self::THREAD_COLUMNS
         ))?;
         let rows = statement.query_map([limit], Self::thread_from_row)?;
@@ -1980,6 +2031,8 @@ mod tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         store.create_thread(&thread).unwrap();
         store
@@ -2014,6 +2067,8 @@ mod tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         store.create_thread(&thread).unwrap();
         // 模拟 checkpoint 首写（created_at 为中途时间，无耗时）
@@ -2057,6 +2112,8 @@ mod tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         store.create_thread(&thread).unwrap();
         assert_eq!(store.list_threads(100).unwrap().len(), 1);
@@ -2071,6 +2128,65 @@ mod tests {
         assert_eq!(store.list_threads(100).unwrap().len(), 1);
         assert!(store.list_hidden_threads(100).unwrap().is_empty());
         assert_eq!(store.set_thread_hidden("th_missing", true).unwrap(), 0);
+    }
+
+    /// P1-3 置顶与 emoji：置顶排在最近活动之前；emoji 落库/清除。
+    #[test]
+    fn pinned_threads_sort_before_recent_threads() {
+        let (_dir, store) = temp_store("index.sqlite");
+        store.create_thread(&sample_thread_row("th-old", "/repo/a")).unwrap();
+        store.create_thread(&sample_thread_row("th-new", "/repo/a")).unwrap();
+        // th-new 的最近活动更晚（append_chat_message 会同步 updated_at）
+        store
+            .append_chat_message(
+                "th-new",
+                "user",
+                "晚",
+                "2030-01-01T00:00:00+00:00",
+                None,
+                "",
+                None,
+            )
+            .unwrap();
+        let ids = |list: Vec<crate::models::ChatThread>| -> Vec<String> {
+            list.into_iter().map(|thread| thread.id).collect()
+        };
+        assert_eq!(
+            ids(store.list_threads(10).unwrap()),
+            vec!["th-new", "th-old"],
+            "默认按最近活动排序"
+        );
+
+        assert_eq!(store.set_thread_pinned("th-old", true).unwrap(), 1);
+        assert_eq!(
+            ids(store.list_threads(10).unwrap()),
+            vec!["th-old", "th-new"],
+            "置顶线程必须排在最近活动之前"
+        );
+        assert!(store.get_thread("th-old").unwrap().unwrap().pinned);
+
+        assert_eq!(store.set_thread_pinned("th-old", false).unwrap(), 1);
+        assert_eq!(ids(store.list_threads(10).unwrap()), vec!["th-new", "th-old"]);
+        assert_eq!(
+            store.set_thread_pinned("nope", true).unwrap(),
+            0,
+            "不存在的线程不得被置顶"
+        );
+
+        // emoji：落库 / 回读 / 清除
+        assert_eq!(store.set_thread_emoji("th-old", Some("🔥")).unwrap(), 1);
+        assert_eq!(
+            store.get_thread("th-old").unwrap().unwrap().emoji.as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(store.set_thread_emoji("th-old", None).unwrap(), 1);
+        assert!(store.get_thread("th-old").unwrap().unwrap().emoji.is_none());
+        assert_eq!(
+            store.set_thread_emoji("nope", Some("🔥")).unwrap(),
+            0,
+            "不存在的线程不得写 emoji"
+        );
+        assert_eq!(store.count_visible_threads().unwrap(), 2);
     }
 
     #[test]
@@ -2108,6 +2224,8 @@ mod tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         }
     }
 
@@ -2310,6 +2428,8 @@ mod linked_filter_tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         store.create_thread(&mk_thread("t1", "/repo")).unwrap();
         store.create_thread(&mk_thread("t2", "/repo")).unwrap();
@@ -2393,6 +2513,8 @@ mod linked_filter_tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         store.create_thread(&thread).unwrap();
         store.append_chat_message("th-clean", "user", "问题", "t", None, "", None).unwrap();
@@ -2437,6 +2559,8 @@ mod linked_filter_tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         store.create_thread(&thread).unwrap();
         store

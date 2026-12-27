@@ -227,7 +227,7 @@ const state = {
   statuses: [],
   groups: [],
   activeSession: null,
-  workbench: { content_enabled: true, chat_enabled: true, session_actions: false, project_actions: false, memory_enabled: true },
+  workbench: { content_enabled: true, chat_enabled: true, session_actions: false, thread_actions: false, thread_meta: false, project_actions: false, memory_enabled: true },
   // 渲染保状态（阶段 1）：上次渲染的会话集指纹 + 展开中的工作段（重建后回放）
   // null = 尚未渲染过（空数组的指纹是 ""，不能用空串当哨兵，否则 0 会话永远跳过首帧渲染）
   renderedFingerprint: null,
@@ -722,6 +722,8 @@ async function loadStatus() {
     chat_enabled: Boolean(status.chat_enabled),
     session_actions: Boolean(status.session_actions),
     thread_actions: Boolean(status.thread_actions),
+    // P1-3：线程置顶/emoji 是 Rust 版专属端点，Python 版无此能力 → 前端按开关降级
+    thread_meta: Boolean(status.thread_meta),
     project_actions: Boolean(status.project_actions),
     memory_enabled: status.memory_enabled !== false,
   };
@@ -2215,6 +2217,12 @@ const chatState = {
   activityTimer: null,
   thoughtNode: null,
   stepsNode: null,
+  // P1-3 分页：项目工作台对话列表的明细（与上面的 threads 全量摘要是两份独立 state，
+  // 左栏项目树/搜索仍读 threads 全量，工作台列表读 projectThreads 分页明细）
+  projectThreads: [],
+  projectThreadsRoot: null,
+  projectThreadsTotal: null,
+  projectThreadsHasMore: false,
 };
 
 // 起始页（AionUI 式）：问候 + Agent 胶囊 + 卡片输入框 + 示例指令；
@@ -2326,6 +2334,10 @@ async function loadChatThreads() {
   chatState.threads = result.threads || [];
   renderThreadList();
   syncUsageFromThreadList();
+  // P1-3：全量刷新后同步刷新工作台的分页明细（归档/删除后不留残影）
+  if (chatState.mode === "project" && projectState.selectedRoot) {
+    await loadProjectThreadsPage(projectState.selectedRoot);
+  }
   refreshProjectThreadsBox();
 }
 
@@ -2379,6 +2391,7 @@ function syncUsageFromThreadList() {
 function renderThreadList() {
   if (projectState.enabled) {
     renderProjectSidebarList();
+    renderPinnedThreadsSection();
     return;
   }
   const query = chatState.threadQuery.trim().toLowerCase();
@@ -2393,6 +2406,7 @@ function renderThreadList() {
   list.replaceChildren();
   document.getElementById("threads-empty").hidden = visible.length !== 0;
   for (const thread of visible) list.append(makeThreadSidebarItem(thread));
+  renderPinnedThreadsSection();
   applyActivityBadges();
 }
 
@@ -2427,7 +2441,7 @@ function makeThreadSidebarItem(thread) {
   item.dataset.threadId = thread.id;
   if (thread.id === chatState.activeThreadId) item.classList.add("is-active");
   const body = element("span", "thread-body");
-  const titleEl = element("span", "thread-title", thread.title || t("chat.title"));
+  const titleEl = makeThreadTitleNode(thread, "thread-title");
   titleEl.title = thread.title || t("chat.title");
   const pathLine = element("span", "thread-path", thread.workdir || "");
   pathLine.title = thread.workdir || "";
@@ -2463,6 +2477,212 @@ function makeThreadSidebarItem(thread) {
   });
   attachThreadContextMenu(item, thread, titleEl);
   return item;
+}
+
+// ---- P1-3 会话生命周期：置顶分组 / emoji 标记 / 加载更多分页 ----
+
+// 线程标题前的装饰标记：置顶（pin）与 emoji。
+// emoji 一律 textContent 写入（服务端已限长 ≤4 字符并拒控制字符），不走 innerHTML。
+function makeThreadTitleNode(thread, className) {
+  const node = element("span", className);
+  if (thread.pinned) {
+    const mark = element("span", "thread-pin-mark");
+    mark.append(iconNode("pin"));
+    mark.title = t("chat.thread_pinned_badge");
+    node.append(mark);
+  }
+  if (thread.emoji) {
+    const emo = element("span", "thread-emoji");
+    emo.textContent = thread.emoji;
+    emo.title = t("chat.thread_emoji_badge");
+    node.append(emo);
+  }
+  node.append(document.createTextNode(thread.title || t("chat.title")));
+  return node;
+}
+
+// 置顶是"标记"不是搬家：线程仍留在原项目位置，左栏另设「置顶对话」分区做跨项目汇总。
+function pinnedThreads() {
+  if (!state.workbench.thread_meta) return [];
+  return chatState.threads.filter((thread) => thread.pinned);
+}
+
+function pinnedSectionExpanded() {
+  try {
+    return window.localStorage.getItem("session-trail.pinned-fold") !== "0";
+  } catch (error) {
+    return true;
+  }
+}
+
+function renderPinnedThreadsSection() {
+  const host = document.getElementById("thread-pinned-section");
+  const list = document.getElementById("thread-list");
+  if (!host || !list) return;
+  const pinned = pinnedThreads();
+  host.replaceChildren();
+  if (!pinned.length) {
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  const empty = document.getElementById("threads-empty");
+  if (empty) empty.hidden = true;
+  const expanded = pinnedSectionExpanded();
+  const head = element("button", "thread-pinned-head");
+  head.type = "button";
+  head.setAttribute("aria-expanded", String(expanded));
+  head.append(
+    iconNode(expanded ? "chevron-down" : "chevron-right"),
+    element("span", "", t("chat.threads_pinned_heading")),
+    element("span", "thread-pinned-count", String(pinned.length)),
+  );
+  head.addEventListener("click", () => {
+    try {
+      window.localStorage.setItem("session-trail.pinned-fold", expanded ? "0" : "1");
+    } catch (error) { /* 隐私模式：折叠态不持久化即可 */ }
+    renderThreadList();
+  });
+  host.append(head);
+  if (!expanded) return;
+  const items = element("div", "thread-pinned-items");
+  for (const thread of pinned) items.append(makeThreadSidebarItem(thread));
+  host.append(items);
+}
+
+// 置顶/emoji 写回两份 state：菜单可能来自工作台的分页明细（projectThreads），
+// 而左栏「置顶对话」分区读的是全量摘要（threads）——只改一份会让分区不出现。
+function applyThreadMeta(thread, patch) {
+  for (const list of [chatState.threads, chatState.projectThreads]) {
+    const hit = list.find((item) => item.id === thread.id);
+    if (hit) Object.assign(hit, patch);
+  }
+  Object.assign(thread, patch);
+}
+
+function sortThreadsByPinned(list) {
+  list.sort((a, b) => {
+    const pa = a.pinned ? 1 : 0;
+    const pb = b.pinned ? 1 : 0;
+    if (pa !== pb) return pb - pa;
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+  });
+}
+
+async function toggleThreadPinned(thread) {
+  if (!state.workbench.thread_meta) return;
+  const pinned = !thread.pinned;
+  try {
+    await api("/api/chat/threads/pin", {
+      method: "POST",
+      body: JSON.stringify({ thread_id: thread.id, pinned }),
+    });
+    applyThreadMeta(thread, { pinned });
+    sortThreadsByPinned(chatState.threads);
+    sortThreadsByPinned(chatState.projectThreads);
+    renderThreadList();
+    refreshProjectThreadsBox();
+    showToast(pinned ? t("toast.thread_pinned") : t("toast.thread_unpinned"));
+  } catch (error) {
+    showToast(t("toast.thread_pin_failed"));
+  }
+}
+
+// 会话表情：固定网格（不引第三方 picker 库），点选即写库
+const THREAD_EMOJIS = [
+  "👍", "🎯", "🔥", "✅", "🐛", "💡", "🚀", "📌",
+  "👀", "🧭", "🛠️", "📝", "🤔", "⚠️", "⏳", "🎉",
+  "❤️", "⭐", "📎", "🧩", "🔍", "🧪", "📦", "🗑️",
+  "🔒", "🌱", "🏁", "💬", "🧠", "⏭️", "✨",
+];
+
+let emojiPickerNode = null;
+function closeEmojiPicker() {
+  if (emojiPickerNode) {
+    emojiPickerNode.remove();
+    emojiPickerNode = null;
+  }
+}
+
+function openEmojiPicker(x, y, thread) {
+  closeEmojiPicker();
+  const pop = element("div", "emoji-picker");
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", t("chat.thread_emoji_title"));
+  const grid = element("div", "emoji-grid");
+  for (const emoji of THREAD_EMOJIS) {
+    const option = element("button", "emoji-option", emoji);
+    option.type = "button";
+    option.addEventListener("click", () => {
+      closeEmojiPicker();
+      setThreadEmoji(thread, emoji);
+    });
+    grid.append(option);
+  }
+  const clear = element("button", "emoji-clear", t("chat.thread_emoji_clear"));
+  clear.type = "button";
+  clear.addEventListener("click", () => {
+    closeEmojiPicker();
+    setThreadEmoji(thread, "");
+  });
+  pop.append(element("p", "emoji-picker-title", t("chat.thread_emoji_title")), grid, clear);
+  document.body.append(pop);
+  const rect = pop.getBoundingClientRect();
+  pop.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+  pop.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+  emojiPickerNode = pop;
+}
+
+async function setThreadEmoji(thread, emoji) {
+  if (!state.workbench.thread_meta) return;
+  try {
+    await api("/api/chat/threads/emoji", {
+      method: "POST",
+      body: JSON.stringify({ thread_id: thread.id, emoji }),
+    });
+    applyThreadMeta(thread, { emoji: emoji || null });
+    renderThreadList();
+    refreshProjectThreadsBox();
+    showToast(t("toast.thread_emoji_saved"));
+  } catch (error) {
+    showToast(t("toast.thread_emoji_failed"));
+  }
+}
+
+// 项目工作台对话列表：分页拉取。
+// 与左栏的全量 threads 是两份独立 state —— project_root 是派生值，服务端按项目过滤
+// 后再切片；左栏项目树与标题搜索仍读全量，二者不得混用。
+const PROJECT_THREADS_PAGE = 50;
+let projectThreadsToken = 0;
+
+async function loadProjectThreadsPage(root, options = {}) {
+  const append = Boolean(options.append);
+  const offset = append ? chatState.projectThreads.length : 0;
+  const token = ++projectThreadsToken;
+  if (!append) {
+    chatState.projectThreads = [];
+    chatState.projectThreadsTotal = null;
+    chatState.projectThreadsHasMore = false;
+  }
+  chatState.projectThreadsRoot = root;
+  try {
+    const result = await api(
+      `/api/chat/threads?project=${encodeURIComponent(root)}&limit=${PROJECT_THREADS_PAGE}&offset=${offset}`,
+    );
+    if (token !== projectThreadsToken) return;
+    const page = Array.isArray(result.threads) ? result.threads : [];
+    chatState.projectThreads = append ? chatState.projectThreads.concat(page) : page;
+    const total = Number(result.total);
+    chatState.projectThreadsTotal = Number.isFinite(total) ? total : null;
+    chatState.projectThreadsHasMore = result.has_more === true;
+  } catch (error) {
+    if (token !== projectThreadsToken) return;
+    if (!append) {
+      chatState.projectThreads = [];
+      chatState.projectThreadsTotal = null;
+      chatState.projectThreadsHasMore = false;
+    }
+  }
 }
 
 // ---- 项目中心工作台 ----
@@ -3212,6 +3432,8 @@ async function openProject(root, options = {}) {
   if (root === "none") projectState.tab = "threads";
   setChatMode("project");
   renderThreadList();
+  // P1-3：对话页签走分页明细（project_root 是派生值，服务端按项目过滤后切片）
+  if (projectState.tab === "threads") await loadProjectThreadsPage(root);
   await renderProjectWorkspace();
 }
 
@@ -3507,8 +3729,24 @@ function projectThreadMenuEntries(thread, titleEl, row, root) {
     },
   });
   entries.push({ label: t("export.thread_item"), run: () => exportThread(thread) });
+  entries.push(...threadMetaMenuEntries(thread));
   entries.push({ label: t("project.delete_item"), run: () => deleteProjectThread(thread, root).catch(() => {}) });
   return entries;
+}
+
+// 置顶与表情菜单项（Rust 版专属能力：status.thread_meta 关闭时整段不出现）
+function threadMetaMenuEntries(thread) {
+  if (!state.workbench.thread_meta) return [];
+  return [
+    {
+      label: thread.pinned ? t("chat.thread_unpin") : t("chat.thread_pin"),
+      run: () => toggleThreadPinned(thread),
+    },
+    {
+      label: t("chat.thread_emoji"),
+      run: () => openEmojiPicker(threadMenuPos.x, threadMenuPos.y, thread),
+    },
+  ];
 }
 
 async function deleteProjectThread(thread, root) {
@@ -3546,7 +3784,9 @@ async function deleteProjectThread(thread, root) {
 
 function renderProjectThreadsInto(wrap, root) {
   wrap.replaceChildren();
-  const threads = projectThreadsFor(root);
+  // 分页明细（projectThreads）与左栏全量摘要是两份 state；分页数据没到位时回退全量
+  const paged = chatState.projectThreadsRoot === root ? chatState.projectThreads : null;
+  const threads = paged || projectThreadsFor(root);
   if (!threads.length) {
     wrap.append(element("p", "project-empty-note", t("project.no_threads")));
     return;
@@ -3557,7 +3797,7 @@ function renderProjectThreadsInto(wrap, root) {
     row.tabIndex = 0;
     row.setAttribute("role", "button");
     const main = element("div", "project-thread-main");
-    const titleEl = element("span", "project-thread-title", thread.title || t("chat.title"));
+    const titleEl = makeThreadTitleNode(thread, "project-thread-title");
     const rel = thread.workdir && root !== "none" && thread.workdir.startsWith(`${root}/`)
       ? thread.workdir.slice(root.length + 1) : "";
     const pathText = root === "none" ? (thread.workdir || "") : (rel ? t("project.relative_dir", { path: rel }) : "");
@@ -3605,6 +3845,24 @@ function renderProjectThreadsInto(wrap, root) {
     list.append(row);
   }
   wrap.append(list);
+  if (!paged) return;
+  // 分页尾部：计数 + 加载更多（total/has_more 缺失 ⇒ 不显示，退化为全量）
+  const foot = element("div", "project-threads-foot");
+  const total = chatState.projectThreadsTotal;
+  if (total != null) {
+    foot.append(element("span", "project-threads-count", t("chat.threads_paged_count", { n: threads.length, total })));
+  }
+  if (chatState.projectThreadsHasMore) {
+    const more = element("button", "chip-toggle project-threads-more", t("chat.threads_load_more"));
+    more.type = "button";
+    more.addEventListener("click", async () => {
+      more.disabled = true;
+      await loadProjectThreadsPage(root, { append: true });
+      renderProjectThreadsInto(wrap, root);
+    });
+    foot.append(more);
+  }
+  if (foot.children.length) wrap.append(foot);
 }
 
 function refreshProjectThreadsBox() {
@@ -4576,6 +4834,7 @@ function attachThreadContextMenu(item, thread, titleEl) {
   if (!state.workbench.thread_actions) return;
   const entries = () => [
     { label: t("chat.thread_rename"), run: () => renameThreadInline(item, thread, titleEl) },
+    ...threadMetaMenuEntries(thread),
     { label: t("chat.thread_archive"), run: () => archiveThread(thread) },
     { label: t("export.thread_item"), run: () => exportThread(thread) },
     { label: t("chat.thread_delete"), run: () => deleteThread(thread) },
@@ -4596,10 +4855,12 @@ function attachThreadContextMenu(item, thread, titleEl) {
 
 // 全局唯一的右键菜单浮层（挂在 body 上，避免被侧栏 overflow 裁掉）
 let threadMenu = null;
+let threadMenuPos = { x: 0, y: 0 };
 function closeThreadMenu() {
   if (threadMenu) threadMenu.hidden = true;
 }
 function openThreadMenu(x, y, entries) {
+  threadMenuPos = { x, y };
   if (!threadMenu) {
     threadMenu = element("div", "thread-context-menu");
     threadMenu.setAttribute("role", "menu");

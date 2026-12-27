@@ -698,6 +698,8 @@ mod tests {
                 config: serde_json::Map::new(),
                 parent_ref: None,
                 overlay_ref: String::new(),
+                pinned: false,
+                emoji: None,
                 acp_session_id: Some("sess-b".to_string()),
             })
             .unwrap();

@@ -1367,6 +1367,8 @@ impl ChatManager {
             config: config.clone(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         self.store
             .create_thread(&thread)
@@ -1382,6 +1384,59 @@ impl ChatManager {
             self.store.list_threads(1_000_000)
         };
         result.map_err(|error| ChatError(error.to_string()))
+    }
+
+    /// 分页取可见线程（P1-3）：返回 (本页线程, 可见线程总数)。
+    /// limit=None ⇒ 不限条数（与现状等价）；offset 越界时返回空页。
+    /// 注意：project_root 是派生值（按 workdir 反查项目），只能在 API 层过滤，
+    /// 因此这里的分页是「先取全量再切片」——收益在响应体积与 DOM 节点数，不是 DB 层分页。
+    pub fn list_threads_page(
+        &self,
+        limit: Option<i64>,
+        offset: i64,
+    ) -> Result<(Vec<ChatThread>, i64), ChatError> {
+        let all = self
+            .store
+            .list_threads(1_000_000)
+            .map_err(|error| ChatError(error.to_string()))?;
+        let total = self
+            .store
+            .count_visible_threads()
+            .map_err(|error| ChatError(error.to_string()))?;
+        let start = offset.max(0) as usize;
+        let page: Vec<ChatThread> = match limit {
+            Some(limit) => all
+                .into_iter()
+                .skip(start)
+                .take(limit.max(0) as usize)
+                .collect(),
+            None => all.into_iter().skip(start).collect(),
+        };
+        Ok((page, total))
+    }
+
+    /// 置顶/取消置顶（P1-3）。置顶是"标记"不是搬家：线程仍留在原项目位置。
+    pub fn set_thread_pinned(&self, thread_id: &str, pinned: bool) -> Result<(), ChatError> {
+        let changed = self
+            .store
+            .set_thread_pinned(thread_id, pinned)
+            .map_err(|error| ChatError(error.to_string()))?;
+        if changed == 0 {
+            return Err(ChatError("thread not found".to_string()));
+        }
+        Ok(())
+    }
+
+    /// 设置/清除线程 emoji（P1-3，装饰性标记）。
+    pub fn set_thread_emoji(&self, thread_id: &str, emoji: Option<&str>) -> Result<(), ChatError> {
+        let changed = self
+            .store
+            .set_thread_emoji(thread_id, emoji)
+            .map_err(|error| ChatError(error.to_string()))?;
+        if changed == 0 {
+            return Err(ChatError("thread not found".to_string()));
+        }
+        Ok(())
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<ChatThread, ChatError> {
@@ -3708,6 +3763,8 @@ impl ChatManager {
             config: Default::default(),
             parent_ref,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         };
         self.store
             .create_thread(&thread)
@@ -3880,6 +3937,8 @@ impl ChatManager {
             config: Default::default(),
             parent_ref,
             overlay_ref: overlay_json,
+            pinned: false,
+            emoji: None,
         };
         self.store
             .create_thread(&thread)

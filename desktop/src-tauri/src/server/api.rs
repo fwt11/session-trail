@@ -129,6 +129,8 @@ pub async fn status(State(state): State<SharedState>) -> Response {
         "chat_enabled": runtime.chat_enabled,
         "session_actions": true,
         "thread_actions": true,
+        // P1-3：线程置顶/emoji 是 Rust 版专属端点，Python 版无此能力 → 前端按开关降级
+        "thread_meta": true,
         "project_actions": true,
         "memory_enabled": runtime.memory_enabled,
         "version": env!("CARGO_PKG_VERSION"),

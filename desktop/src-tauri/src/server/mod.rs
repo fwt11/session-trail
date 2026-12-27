@@ -152,6 +152,8 @@ fn router(state: SharedState) -> Router {
         .route("/api/chat/config-refresh", get(chat_api::chat_config_refresh))
         .route("/api/chat/approvals", get(chat_api::chat_approvals))
         .route("/api/chat/activity", get(chat_api::chat_activity))
+        .route("/api/chat/threads/pin", post(chat_api::chat_thread_pin))
+        .route("/api/chat/threads/emoji", post(chat_api::chat_thread_emoji))
         .route("/api/chat/approvals/decision", post(chat_api::chat_approval_decision))
         .route("/api/chat/agent", post(chat_api::chat_agent))
         .route("/api/chat/settings", post(chat_api::chat_settings))
@@ -618,6 +620,14 @@ mod tests {
         }
     }
 
+    /// 指定 updated_at 的线程（分页/排序断言需要可区分的活动时间）
+    fn proj_test_thread_at(id: &str, workdir: &str, updated: &str) -> crate::models::ChatThread {
+        let mut thread = proj_test_thread(id, workdir);
+        thread.created_at = updated.to_string();
+        thread.updated_at = updated.to_string();
+        thread
+    }
+
     fn proj_test_thread(id: &str, workdir: &str) -> crate::models::ChatThread {
         crate::models::ChatThread {
             id: id.to_string(),
@@ -634,6 +644,8 @@ mod tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         }
     }
 
@@ -2799,5 +2811,197 @@ for line in sys.stdin:
         assert_eq!(status, 400);
     }
 
+    /// P1-3 置顶端点：置顶/取消置顶可回读；不存在的线程报 thread_not_found。
+    #[tokio::test]
+    async fn thread_pin_endpoint_toggles_pinned_flag() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        runtime
+            .store
+            .create_thread(&proj_test_thread("th-pin", "/tmp/proj-pin"))
+            .unwrap();
+        let client = HttpClient::new(runtime).await;
+
+        let (status, body) = client.get("/api/chat/threads").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["threads"][0]["pinned"], false, "新线程默认不置顶");
+        assert!(body["threads"][0]["emoji"].is_null(), "新线程默认无 emoji");
+
+        let (status, body) = client
+            .post(
+                "/api/chat/threads/pin",
+                serde_json::json!({ "thread_id": "th-pin", "pinned": true }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = client.get("/api/chat/threads").await;
+        assert_eq!(body["threads"][0]["pinned"], true, "置顶后应回读为 true");
+
+        let (status, body) = client
+            .post(
+                "/api/chat/threads/pin",
+                serde_json::json!({ "thread_id": "th-pin", "pinned": false }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = client.get("/api/chat/threads").await;
+        assert_eq!(body["threads"][0]["pinned"], false, "取消置顶后应回读为 false");
+
+        // 不存在的线程 → thread_not_found
+        let (status, body) = client
+            .post(
+                "/api/chat/threads/pin",
+                serde_json::json!({ "thread_id": "nope", "pinned": true }),
+            )
+            .await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["code"], "thread_not_found");
+    }
+
+    /// P1-3 emoji 端点：合法值落库回读；超长/控制字符被拒；空串清除。
+    #[tokio::test]
+    async fn thread_emoji_endpoint_validates_length_and_stores() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        runtime
+            .store
+            .create_thread(&proj_test_thread("th-emoji", "/tmp/proj-emoji"))
+            .unwrap();
+        let client = HttpClient::new(runtime).await;
+
+        let (status, body) = client
+            .post(
+                "/api/chat/threads/emoji",
+                serde_json::json!({ "thread_id": "th-emoji", "emoji": "🔥" }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = client.get("/api/chat/threads").await;
+        assert_eq!(body["threads"][0]["emoji"], "🔥", "emoji 应落库并回读");
+
+        // 超长（>4 字符）→ 400
+        let (status, body) = client
+            .post(
+                "/api/chat/threads/emoji",
+                serde_json::json!({ "thread_id": "th-emoji", "emoji": "🔥🔥🔥🔥🔥" }),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+
+        // 含控制字符 → 400
+        let (status, body) = client
+            .post(
+                "/api/chat/threads/emoji",
+                serde_json::json!({ "thread_id": "th-emoji", "emoji": "a\u{0007}b" }),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+
+        // 被拒的值不得落库
+        let (_, body) = client.get("/api/chat/threads").await;
+        assert_eq!(body["threads"][0]["emoji"], "🔥", "被拒的 emoji 不得写库");
+
+        // 空串 = 清除
+        let (status, body) = client
+            .post(
+                "/api/chat/threads/emoji",
+                serde_json::json!({ "thread_id": "th-emoji", "emoji": "" }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = client.get("/api/chat/threads").await;
+        assert!(body["threads"][0]["emoji"].is_null(), "空串应清除 emoji");
+    }
+
+    /// P1-3 分页：total / has_more / 切片与排序；project 过滤生效。
+    #[tokio::test]
+    async fn chat_threads_page_returns_total_and_has_more() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        for i in 0..7 {
+            runtime
+                .store
+                .create_thread(&proj_test_thread_at(
+                    &format!("th-p{i}"),
+                    "/tmp/proj-page",
+                    &format!("2026-12-24T00:00:0{i}+00:00"),
+                ))
+                .unwrap();
+        }
+        let client = HttpClient::new(runtime).await;
+
+        let (status, body) = client.get("/api/chat/threads?limit=3").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 7);
+        assert_eq!(body["has_more"], true);
+        let page = body["threads"].as_array().unwrap();
+        assert_eq!(page.len(), 3);
+        assert_eq!(page[0]["id"], "th-p6", "分页内仍按最近活动排序");
+        assert_eq!(page[2]["id"], "th-p4");
+
+        let (status, body) = client.get("/api/chat/threads?limit=3&offset=3").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 7);
+        assert_eq!(body["has_more"], true);
+        assert_eq!(body["threads"][0]["id"], "th-p3");
+
+        let (status, body) = client.get("/api/chat/threads?limit=3&offset=6").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["has_more"], false, "末页后没有更多");
+        assert_eq!(body["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(body["threads"][0]["id"], "th-p0");
+
+        // offset 越界 → 空页但 total 仍为真实总数
+        let (status, body) = client.get("/api/chat/threads?limit=3&offset=99").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["threads"].as_array().unwrap().len(), 0);
+        assert_eq!(body["total"], 7);
+
+        // project 过滤：未登记项目的对话归收件箱（project=none）
+        let (status, body) = client.get("/api/chat/threads?project=none&limit=3").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 7, "未登记项目的线程全在收件箱");
+        // 不存在的项目 → 空
+        let (status, body) = client.get("/api/chat/threads?project=/tmp/not-a-project").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 0);
+        assert_eq!(body["threads"].as_array().unwrap().len(), 0);
+    }
+
+    /// P1-3 回归：不带参数时线程列表仍是全量（老契约不破），且每条仍带 project_root。
+    #[tokio::test]
+    async fn chat_threads_without_params_keeps_legacy_full_list() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        for i in 0..7 {
+            runtime
+                .store
+                .create_thread(&proj_test_thread_at(
+                    &format!("th-l{i}"),
+                    "/tmp/proj-legacy",
+                    &format!("2026-12-24T00:00:0{i}+00:00"),
+                ))
+                .unwrap();
+        }
+        let client = HttpClient::new(runtime).await;
+
+        let (status, body) = client.get("/api/chat/threads").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["threads"].as_array().unwrap().len(),
+            7,
+            "不带参数必须是全量列表（左栏与搜索依赖）"
+        );
+        assert_eq!(body["total"], 7);
+        assert_eq!(body["has_more"], false);
+        assert!(
+            body["threads"][0]["project_root"].is_null(),
+            "project_root 字段仍须存在：{body}"
+        );
+    }
 }
 

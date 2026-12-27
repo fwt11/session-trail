@@ -895,6 +895,8 @@ mod tests {
             config: Default::default(),
             parent_ref: None,
             overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
         }
     }
 

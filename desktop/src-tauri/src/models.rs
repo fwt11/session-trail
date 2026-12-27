@@ -155,6 +155,12 @@ pub struct ChatThread {
     /// 会话视图（overlay）声明 JSON；"" 表示无视图
     #[serde(default)]
     pub overlay_ref: String,
+    /// 置顶标记（P1-3）：true = 该线程在左栏「置顶对话」分区汇总；仍留在原项目位置。
+    #[serde(default)]
+    pub pinned: bool,
+    /// 装饰性 emoji 标记（P1-3）：纯装饰，不影响功能识别。
+    #[serde(default)]
+    pub emoji: Option<String>,
 }
 
 /// models.ChatMessage

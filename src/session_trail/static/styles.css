@@ -524,9 +524,50 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .thread-meta { display: block; margin-top: 2px; color: var(--muted); font-family: var(--font-mono); font-size: calc(10px * var(--font-scale)); }
 /* 审批可见性：挂起审批的线程 meta 行前置醒目提示 */
 .thread-meta.has-approval { color: var(--rust); font-weight: 700; }
+/* ---- 会话置顶与表情标记（P1-3） ---- */
+.thread-pinned-section { margin-top: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.thread-pinned-head {
+  display: flex; align-items: center; gap: 7px; width: 100%;
+  padding: 4px 2px; border: 0; background: transparent; cursor: pointer;
+  color: var(--muted); font-family: var(--font-ui);
+  font-size: calc(11px * var(--font-scale)); font-weight: 650; letter-spacing: .4px;
+}
+.thread-pinned-head:hover { color: var(--rust); }
+.thread-pinned-head .icon { --icon-size: 13px; }
+.thread-pinned-count {
+  margin-left: auto; padding: 0 6px; border-radius: 999px;
+  background: var(--paper-deep); color: var(--muted);
+  font-family: var(--font-mono); font-size: calc(10px * var(--font-scale));
+}
+.thread-pinned-items { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin-top: 4px; }
+.thread-pin-mark { display: inline-flex; flex: none; align-items: center; margin-right: 3px; color: var(--rust); vertical-align: -2px; }
+.thread-pin-mark .icon { --icon-size: 12px; }
+.thread-emoji { margin-right: 4px; font-size: calc(13px * var(--font-scale)); line-height: 1; }
+/* 表情选择器：固定网格，不引第三方 picker 库 */
+.emoji-picker {
+  position: fixed; z-index: 60; min-width: 216px; max-width: 272px;
+  padding: 10px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--white); box-shadow: 0 10px 28px rgba(32, 51, 45, .16);
+}
+.emoji-picker-title { margin: 0 0 8px; color: var(--muted); font-size: calc(11px * var(--font-scale)); font-weight: 650; }
+.emoji-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; }
+.emoji-option {
+  width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; cursor: pointer; font-size: 15px; line-height: 1;
+}
+.emoji-option:hover { background: var(--paper-deep); }
+.emoji-clear {
+  margin-top: 8px; width: 100%; padding: 5px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--white); cursor: pointer; color: var(--muted);
+  font-family: var(--font-ui); font-size: calc(11px * var(--font-scale));
+}
+.emoji-clear:hover { color: var(--rust); }
 .thread-empty { margin: 12px 0 0; color: var(--muted); font-size: calc(12px * var(--font-scale)); }
 .chat-area { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
 .chat-area .composer { flex: none; }
+/* ---- 项目工作台对话列表分页（P1-3） ---- */
+.project-threads-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
+.project-threads-count { color: var(--muted); font-family: var(--font-mono); font-size: calc(10px * var(--font-scale)); }
 .chat-header {
   flex: none;
   padding: 12px 24px;
