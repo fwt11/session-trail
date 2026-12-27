@@ -2904,6 +2904,7 @@ function renderDock() {
   tabs.setAttribute("role", "tablist");
   for (const [key, label] of [
     ["todos", t("dock.tab_todos")],
+    ["plan", t("dock.tab_plan")],
     ["usage", t("dock.tab_usage")],
     ["activity", t("dock.tab_activity")],
   ]) {
@@ -2921,8 +2922,81 @@ function renderDock() {
   const body = element("div", "chat-dock-body");
   host.append(tabs, body);
   if (dockState.tab === "todos") renderDockTodos(body, thread);
+  else if (dockState.tab === "plan") renderDockPlan(body, thread);
   else if (dockState.tab === "usage") renderDockUsage(body, thread);
   else renderDockActivity(body, thread);
+}
+
+// ---- agent 上报的执行计划（ACP v2 plan_update / plan_removed）----
+// 计划是活状态：agent 每次上报都整体替换该 planId 的计划，所以界面按需重拉。
+
+function planStatusText(status) {
+  const key = `dock.plan_status_${status}`;
+  const translated = t(key);
+  return translated === key ? String(status || "") : translated;
+}
+
+function planPriorityText(priority) {
+  const key = `dock.plan_priority_${priority}`;
+  const translated = t(key);
+  return translated === key ? "" : translated;
+}
+
+function renderPlanCard(plan) {
+  const card = element("div", "chat-dock-plan");
+  const head = element("div", "chat-dock-plan-head");
+  head.append(element("span", "chat-dock-plan-title", t("dock.plan_title")));
+  card.append(head);
+  const kind = String(plan?.kind || "items");
+  if (kind === "markdown" && plan?.content) {
+    card.append(element("pre", "chat-dock-plan-md", String(plan.content)));
+    return card;
+  }
+  const entries = Array.isArray(plan?.entries) ? plan.entries : [];
+  if (!entries.length) {
+    card.append(element("p", "chat-dock-empty", t("dock.empty_plan")));
+    return card;
+  }
+  const list = element("div", "chat-dock-list");
+  for (const entry of entries) {
+    const status = String(entry?.status || "");
+    const row = element("div", "chat-dock-row" + (status === "completed" ? " is-done" : ""));
+    const tags = [planStatusText(status)];
+    const priority = planPriorityText(entry?.priority);
+    if (priority) tags.push(priority);
+    row.append(
+      element("span", "chat-dock-row-text", String(entry?.content || "")),
+      element("span", "chat-dock-row-status", tags.join(" · ")),
+    );
+    list.append(row);
+  }
+  card.append(list);
+  return card;
+}
+
+async function renderDockPlan(body, thread) {
+  const threadId = thread?.id;
+  if (!threadId) {
+    body.append(element("p", "chat-dock-empty", t("dock.empty_plan")));
+    return;
+  }
+  const holder = element("div", "chat-dock-list");
+  body.append(holder);
+  holder.append(element("p", "chat-dock-hint", t("dock.loading")));
+  let plans = Array.isArray(thread.plan) ? thread.plan : [];
+  try {
+    const result = await api(`/api/chat/plan?thread_id=${encodeURIComponent(threadId)}`);
+    if (Array.isArray(result.plans)) plans = result.plans;
+  } catch (error) {
+    // 用线程载荷里的兜底（agent 没上报就是没有计划，别编）
+  }
+  if (!holder.isConnected) return; // 期间用户切走了
+  holder.replaceChildren();
+  if (!plans.length) {
+    holder.append(element("p", "chat-dock-empty", t("dock.empty_plan")));
+    return;
+  }
+  for (const plan of plans) holder.append(renderPlanCard(plan));
 }
 
 // 待办：项目级 TASKS.md 的只读视图（写操作仍只在项目工作台，避免两处写同一文件）
@@ -6765,6 +6839,26 @@ function removeUnfinishedCheckpoint(container) {
 function handleChatEvent(threadId, event) {
   if (event.type === "steer") {
     if (threadId) loadSteers(threadId).catch(() => {});
+    return;
+  }
+  if (event.type === "config") {
+    // agent 改了配置（config_option_update / current_mode_update）：
+    // 胶囊要跟着变，否则显示的是过期值
+    if (threadId && threadId === chatState.activeThreadId && chatState.activeThread) {
+      loadThreadConfig(chatState.activeThread).catch(() => {});
+    }
+    return;
+  }
+  if (event.type === "plan") {
+    // agent 更新了执行计划：右侧「计划」页重拉（切到别的页签就不用动）
+    if (
+      threadId
+      && threadId === chatState.activeThreadId
+      && dockState.open
+      && dockState.tab === "plan"
+    ) {
+      renderDock();
+    }
     return;
   }
   const stream = chatState.streams[threadId];

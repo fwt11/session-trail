@@ -1003,6 +1003,8 @@ pub struct ChatManager {
     usage: Mutex<HashMap<String, crate::chat::acp::AcpUsage>>,
     /// 每个线程 agent 广播的斜杠命令（P1-2；只存 agent 自己广告过的条目）
     available_commands: Mutex<HashMap<String, Vec<crate::chat::acp::AcpCommand>>>,
+    /// agent 上报的执行计划（thread → plans；ACP v2 plan_update / plan_removed）
+    plans: Mutex<HashMap<String, Vec<crate::chat::acp::AcpPlan>>>,
     /// 每个线程最近一次「已陈述的协议态」（签名 + 文案）
     /// 签名含后台工作列表——列表变了就是新事实，必须再说一次。
     reported_state_signatures: Mutex<HashMap<String, (String, String)>>,
@@ -1053,6 +1055,7 @@ impl ChatManager {
             post_turn_updates: Mutex::new(HashMap::new()),
             usage: Mutex::new(HashMap::new()),
             available_commands: Mutex::new(HashMap::new()),
+            plans: Mutex::new(HashMap::new()),
             reported_state_signatures: Mutex::new(HashMap::new()),
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
@@ -1974,6 +1977,7 @@ impl ChatManager {
         self.needs_history_recovery.lock().unwrap().remove(thread_id);
         self.starting_threads.lock().unwrap().remove(thread_id);
         self.reported_state_signatures.lock().unwrap().remove(thread_id);
+        self.plans.lock().unwrap().remove(thread_id);
         self.drop_post_turn_activity(thread_id);
         self.cleanup_thread_tmp_dir(thread_id);
         self.steers.lock().unwrap().remove(thread_id);
@@ -2516,6 +2520,8 @@ impl ChatManager {
         self.acp_clients.lock().unwrap().remove(thread_id);
         // 连接没了，之前陈述过的协议态也就无从延续（下次建连要能重新陈述）
         self.reported_state_signatures.lock().unwrap().remove(thread_id);
+        // 计划是会话级活状态：连接断了，计划也就没了
+        self.plans.lock().unwrap().remove(thread_id);
     }
 
     /// 关闭空闲超时的 ACP 子进程；绝不回收仍有进行中回合的线程
@@ -3120,6 +3126,29 @@ impl ChatManager {
         if update.get("sessionUpdate").and_then(Value::as_str) == Some("state_update") {
             self.report_protocol_state(thread_id);
         }
+        // 执行计划：agent 上报的计划要能被界面看见（plan_update 整体替换，plan_removed 删除）
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("plan_update") => {
+                if let Some(plan) = crate::chat::acp::parse_plan_update(update) {
+                    self.apply_plan_update(thread_id, plan);
+                }
+            }
+            Some("plan_removed") => {
+                if let Some(plan_id) = crate::chat::acp::parse_plan_removed(update) {
+                    self.remove_plan(thread_id, &plan_id);
+                }
+            }
+            // 配置变更：agent 改了模型/模式等，胶囊必须跟着变（否则显示的是过期值）
+            Some("config_option_update") => {
+                self.apply_config_options(thread_id, update);
+            }
+            Some("current_mode_update") => {
+                if let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str) {
+                    self.apply_current_mode(thread_id, mode_id);
+                }
+            }
+            _ => {}
+        }
         let Some(turn) = self.active_turn_for(thread_id) else {
             // 无活动回合 ≠ agent 没在干活。2026-12-23 现场（kimi）：长跑命令被放进
             // detached 后台任务，ACP 的 session/prompt 已经回了 end_turn，agent 之后
@@ -3178,6 +3207,86 @@ impl ChatManager {
             }
             _ => {}
         }
+    }
+
+    /// 线程级事件（不进消息流、不落库）：有活动回合就顺着回合事件流推给界面。
+    /// 用来通知「界面该重新拉某个线程级数据了」（计划变了、配置变了）。
+    fn emit_thread_event(&self, thread_id: &str, event: Value) {
+        if let Some(turn) = self.active_turn_for(thread_id) {
+            turn.emit(event);
+        }
+    }
+
+    /// 协议上报的执行计划：整体替换该 planId 的计划。
+    /// 规范：每次 plan_update 换的是**整份**计划（哪怕 type 从 items 变成 markdown），
+    /// 空 entries 就是把这个计划清空。
+    fn apply_plan_update(&self, thread_id: &str, plan: crate::chat::acp::AcpPlan) {
+        {
+            let mut plans = self.plans.lock().unwrap();
+            let list = plans.entry(thread_id.to_string()).or_default();
+            match list.iter_mut().find(|item| item.plan_id == plan.plan_id) {
+                Some(slot) => *slot = plan,
+                None => list.push(plan),
+            }
+        }
+        self.emit_thread_event(thread_id, json!({"type": "plan"}));
+    }
+
+    /// plan_removed：只认 planId；未知的 planId 必须忽略（规范明写）
+    fn remove_plan(&self, thread_id: &str, plan_id: &str) {
+        {
+            let mut plans = self.plans.lock().unwrap();
+            let Some(list) = plans.get_mut(thread_id) else {
+                return;
+            };
+            let before = list.len();
+            list.retain(|item| item.plan_id != plan_id);
+            if list.len() == before {
+                return;
+            }
+        }
+        self.emit_thread_event(thread_id, json!({"type": "plan"}));
+    }
+
+    /// 线程当前生效的执行计划（供界面读取）
+    pub fn plans_for(&self, thread_id: &str) -> Vec<crate::chat::acp::AcpPlan> {
+        self.plans.lock().unwrap().get(thread_id).cloned().unwrap_or_default()
+    }
+
+    /// agent 改了配置（config_option_update）：整份列表替换 + 缓存刷新 + 通知界面。
+    /// 规范：每次通知携带**完整列表**，整体替换——不是增量补丁。
+    fn apply_config_options(&self, thread_id: &str, update: &Value) {
+        let Some(options) = update.get("configOptions").and_then(Value::as_array) else {
+            return;
+        };
+        let options = options.clone();
+        let Some(client) = self.acp_client(thread_id) else {
+            return;
+        };
+        client.replace_config_options(options.clone());
+        // 起始页按 source 取缓存：agent 运行中改配置后，胶囊要跟着变
+        if let Some(source) = self.thread_source(thread_id) {
+            self.store_config_cache(&source, options);
+        }
+        self.emit_thread_event(thread_id, json!({"type": "config"}));
+    }
+
+    /// agent 自己换了模式（current_mode_update）：mode 胶囊要跟着变
+    fn apply_current_mode(&self, thread_id: &str, mode_id: &str) {
+        let Some(client) = self.acp_client(thread_id) else {
+            return;
+        };
+        client.set_current_mode(mode_id);
+        let options = client.config_options();
+        if let Some(source) = self.thread_source(thread_id) {
+            self.store_config_cache(&source, options);
+        }
+        self.emit_thread_event(thread_id, json!({"type": "config"}));
+    }
+
+    /// 线程对应的 agent 来源（配置缓存按 source 存）
+    fn thread_source(&self, thread_id: &str) -> Option<String> {
+        self.get_thread(thread_id).ok().map(|thread| thread.source)
     }
 
     /// 协议态事实的**事件驱动**陈述：agent 每次上报 state_update 就立刻按协议态
@@ -7179,6 +7288,143 @@ for line in sys.stdin:
         assert!(
             events.iter().all(|event| event["code"] != "stream_stall"),
             "已上报协议态时不应再发无流式更新猜谜"
+        );
+        wait_turn(&manager, &task_id, 30).await;
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_config_updates_reach_the_client() {
+        // agent 上报的执行计划要能被界面看到（plan_update），
+        // agent 改了配置时胶囊要跟着变（config_option_update 整份替换）
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method"); sid=(m.get("params") or {}).get("sessionId")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"plan-sess","configOptions":[{"id":"model","name":"Model","currentValue":"old-model","options":[{"value":"old-model","name":"Old"}]}]}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"plan-1","entries":[{"content":"分析代码结构","priority":"high","status":"in_progress"},{"content":"写测试","priority":"medium","status":"pending"}]}}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","currentValue":"new-model","options":[{"value":"new-model","name":"New"}]}]}}})
+        time.sleep(1)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager.start_turn(&thread.id, "做个计划", &[]).unwrap();
+        for _ in 0..60 {
+            if !manager.plans_for(&thread.id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let plans = manager.plans_for(&thread.id);
+        assert_eq!(plans.len(), 1, "应收到 agent 上报的计划");
+        assert_eq!(plans[0].plan_id, "plan-1");
+        assert_eq!(plans[0].kind, "items");
+        assert_eq!(plans[0].entries.len(), 2);
+        assert_eq!(plans[0].entries[0].content, "分析代码结构");
+        assert_eq!(plans[0].entries[0].status, "in_progress");
+        // 配置：整份列表替换，currentValue 变成 agent 报的新值
+        let client = manager.acp_client(&thread.id).expect("连接还在");
+        let options = client.config_options();
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            options[0].get("currentValue").and_then(|v| v.as_str()),
+            Some("new-model"),
+            "config_option_update 应整体替换配置列表"
+        );
+        // 界面要收到通知：有活动回合时事件进回合事件流
+        let turn = manager.active_turn_for(&thread.id).expect("回合仍在跑");
+        let (events, _) = turn.snapshot_from(0);
+        assert!(
+            events.iter().any(|event| event["type"] == "plan"),
+            "计划变化要通知界面"
+        );
+        assert!(
+            events.iter().any(|event| event["type"] == "config"),
+            "配置变化要通知界面"
+        );
+        wait_turn(&manager, &task_id, 30).await;
+    }
+
+    #[tokio::test]
+    async fn plan_removed_drops_plan_and_unknown_id_is_ignored() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method"); sid=(m.get("params") or {}).get("sessionId")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"plan-sess","configOptions":[{"id":"model","name":"Model","currentValue":"old-model","options":[{"value":"old-model","name":"Old"}]}]}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"plan-1","entries":[{"content":"分析代码结构","priority":"high","status":"in_progress"},{"content":"写测试","priority":"medium","status":"pending"}]}}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","currentValue":"new-model","options":[{"value":"new-model","name":"New"}]}]}}})
+        time.sleep(1)
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"plan_removed","planId":"plan-1"}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager.start_turn(&thread.id, "做个计划", &[]).unwrap();
+        for _ in 0..60 {
+            if !manager.plans_for(&thread.id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(manager.plans_for(&thread.id).len(), 1);
+        // 未知的 planId：必须忽略（规范明写），不能误删别的计划
+        manager.remove_plan(&thread.id, "plan-unknown");
+        assert_eq!(
+            manager.plans_for(&thread.id).len(),
+            1,
+            "未知 planId 应被忽略"
+        );
+        manager.remove_plan(&thread.id, "plan-1");
+        assert!(
+            manager.plans_for(&thread.id).is_empty(),
+            "plan_removed 应把计划删掉"
         );
         wait_turn(&manager, &task_id, 30).await;
     }

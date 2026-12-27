@@ -264,6 +264,95 @@ fn parse_background_items(value: &Value) -> Option<Vec<AcpBackgroundItem>> {
     Some(items)
 }
 
+/// agent 上报的执行计划（ACP v2 plan_update / plan_removed）
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AcpPlan {
+    pub plan_id: String,
+    /// items（条目式）/ markdown（整篇）/ 其它自定义类型（按原样保留）
+    pub kind: String,
+    pub entries: Vec<AcpPlanEntry>,
+    /// markdown 计划的正文（items 计划为 None）
+    pub content: Option<String>,
+    /// markdown 计划对应的文件路径（可选）
+    pub path: Option<String>,
+}
+
+/// 计划条目：内容 / 优先级 / 状态
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AcpPlanEntry {
+    pub content: String,
+    pub priority: String,
+    pub status: String,
+}
+
+/// 解析 plan_update：planId 必填；type 决定是条目式还是 markdown 式。
+/// 规范：每次 plan_update 都**整体替换**该 planId 的计划（哪怕 type 变了）；
+/// 空 entries 即把这个计划清空。
+pub fn parse_plan_update(update: &Value) -> Option<AcpPlan> {
+    let plan = update.get("plan")?;
+    let plan_id = plan.get("planId").and_then(Value::as_str)?.trim().to_string();
+    if plan_id.is_empty() {
+        return None;
+    }
+    let kind = plan
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("items")
+        .to_string();
+    let entries = plan
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|entry| {
+                    let content = entry
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if content.is_empty() {
+                        return None;
+                    }
+                    Some(AcpPlanEntry {
+                        content,
+                        priority: entry
+                            .get("priority")
+                            .and_then(Value::as_str)
+                            .unwrap_or("medium")
+                            .to_string(),
+                        status: entry
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let content = plan.get("content").and_then(Value::as_str).map(String::from);
+    let path = plan.get("path").and_then(Value::as_str).map(String::from);
+    Some(AcpPlan {
+        plan_id,
+        kind,
+        entries,
+        content,
+        path,
+    })
+}
+
+/// plan_removed：只认 planId；未知的 planId 必须忽略
+pub fn parse_plan_removed(update: &Value) -> Option<String> {
+    let plan_id = update.get("planId").and_then(Value::as_str)?.trim().to_string();
+    if plan_id.is_empty() {
+        None
+    } else {
+        Some(plan_id)
+    }
+}
+
 /// 读循环分发的事件：更新载荷 / 权限请求（需回复 outcome）/ 进程关闭。
 #[derive(Debug)]
 pub enum AcpEvent {
@@ -899,6 +988,35 @@ impl AcpClient {
         self.0.config_options.lock().unwrap().clone()
     }
 
+    /// 协议上报的整份配置列表（`config_option_update`：每次都是**完整列表**，整体替换）。
+    /// 规范：每次通知都替换整个列表，客户端按到达顺序应用。
+    pub fn replace_config_options(&self, options: Vec<Value>) {
+        *self.0.config_options.lock().unwrap() = options;
+    }
+
+    /// 协议上报的当前模式（`current_mode_update`）。
+    /// agent 自己改模式时（如退出 plan 模式）会发这个通知——胶囊必须跟着变，
+    /// 否则界面显示的还是用户当初点的那个值。
+    pub fn set_current_mode(&self, mode_id: &str) {
+        {
+            let mut modes = self.0.modes.lock().unwrap();
+            if let Some(modes) = modes.as_mut() {
+                if modes.is_object() {
+                    modes["currentModeId"] = Value::from(mode_id);
+                }
+            }
+        }
+        // 旧版方言里 mode 是合成出来的 configOption：currentValue 也要跟着改
+        let mut options = self.0.config_options.lock().unwrap();
+        for option in options.iter_mut() {
+            let is_mode = option.get("id").and_then(Value::as_str) == Some("mode")
+                || option.get("category").and_then(Value::as_str) == Some("mode");
+            if is_mode {
+                option["currentValue"] = Value::from(mode_id);
+            }
+        }
+    }
+
 
     pub fn session_id(&self) -> Option<String> {
         self.0.session_id.lock().unwrap().clone()
@@ -1513,6 +1631,59 @@ mod tests {
         assert_eq!((items[2].kind.as_str(), items[2].id.as_str()), ("subagent", "sess_child_1"));
         // 未知类型照样算一项（规范：未知项不使列表失效）
         assert_eq!((items[3].kind.as_str(), items[3].id.as_str()), ("other", "x1"));
+    }
+
+    #[test]
+    fn plan_update_parses_items_and_markdown_plans() {
+        let items = serde_json::json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-1",
+                "entries": [
+                    {"content": "分析代码结构", "priority": "high", "status": "in_progress"},
+                    {"content": "写测试", "priority": "medium", "status": "pending"}
+                ]
+            }
+        });
+        let plan = parse_plan_update(&items).expect("应解析出计划");
+        assert_eq!(plan.plan_id, "plan-1");
+        assert_eq!(plan.kind, "items");
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.entries[0].content, "分析代码结构");
+        assert_eq!(plan.entries[0].priority, "high");
+        assert_eq!(plan.entries[0].status, "in_progress");
+        assert_eq!(plan.entries[1].status, "pending");
+
+        let markdown = serde_json::json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "markdown",
+                "planId": "md-1",
+                "content": "## Steps\n- [ ] Refactor",
+                "path": "/tmp/PLAN.md"
+            }
+        });
+        let plan = parse_plan_update(&markdown).expect("应解析出 markdown 计划");
+        assert_eq!(plan.kind, "markdown");
+        assert_eq!(plan.content.as_deref(), Some("## Steps\n- [ ] Refactor"));
+        assert_eq!(plan.path.as_deref(), Some("/tmp/PLAN.md"));
+        assert!(plan.entries.is_empty());
+
+        // planId 必填：没有就无从跟踪，必须忽略
+        let no_id = serde_json::json!({
+            "sessionUpdate": "plan_update",
+            "plan": {"type": "items", "entries": []}
+        });
+        assert!(parse_plan_update(&no_id).is_none());
+    }
+
+    #[test]
+    fn plan_removed_takes_plan_id() {
+        let update = serde_json::json!({"sessionUpdate": "plan_removed", "planId": "plan-1"});
+        assert_eq!(parse_plan_removed(&update).as_deref(), Some("plan-1"));
+        let empty = serde_json::json!({"sessionUpdate": "plan_removed"});
+        assert!(parse_plan_removed(&empty).is_none());
     }
 
     #[test]

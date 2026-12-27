@@ -602,6 +602,15 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .chat-dock-tool .icon { --icon-size: 13px; flex: none; color: var(--muted); }
 .chat-dock-tool-title { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-size: calc(11.5px * var(--font-scale)); }
 .chat-dock-tool-status { flex: none; color: var(--muted); font-family: var(--font-mono); font-size: calc(10px * var(--font-scale)); }
+/* ---- agent 执行计划（ACP v2 plan_update）---- */
+.chat-dock-plan { display: flex; flex-direction: column; gap: 6px; }
+.chat-dock-plan-head { display: flex; align-items: center; gap: 6px; }
+.chat-dock-plan-title { font-size: calc(11px * var(--font-scale)); color: var(--muted); }
+.chat-dock-plan-md {
+  margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--white);
+  font-family: var(--font-mono); font-size: calc(10.5px * var(--font-scale)); line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto;
+}
 /* ---- 项目工作台对话列表分页（P1-3） ---- */
 .project-threads-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
 .project-threads-count { color: var(--muted); font-family: var(--font-mono); font-size: calc(10px * var(--font-scale)); }

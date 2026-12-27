@@ -415,6 +415,11 @@ pub async fn chat_thread(
         if let Some(usage) = chat.usage_for(&thread_id) {
             object.insert("usage".to_string(), serde_json::to_value(usage).unwrap_or(Value::Null));
         }
+        // agent 上报的执行计划（ACP v2 plan_update）：右侧「计划」页的数据源
+        let plans = chat.plans_for(&thread_id);
+        if !plans.is_empty() {
+            object.insert("plan".to_string(), serde_json::to_value(plans).unwrap_or(Value::Null));
+        }
     }
     json_response(serde_json::json!({
         "thread": thread_value,
@@ -862,6 +867,23 @@ pub async fn chat_approvals(
         }
     }
     json_response(serde_json::json!({ "approvals": approvals }))
+}
+
+/// GET /api/chat/plan?thread_id= —— agent 上报的执行计划（ACP v2 plan_update）
+/// 计划是活状态：agent 每次上报都整体替换该 planId 的计划，所以界面按需重拉。
+pub async fn chat_plan(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return chat_unavailable();
+    };
+    let query = super::api::parse_query(raw.as_deref());
+    let Some(thread_id) = one(&query, "thread_id").ok().flatten() else {
+        return invalid_request();
+    };
+    let plans = chat.plans_for(&thread_id);
+    json_response(serde_json::json!({ "plans": plans }))
 }
 
 /// POST /api/chat/approvals/decision
