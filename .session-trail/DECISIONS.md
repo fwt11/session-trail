@@ -309,3 +309,10 @@
   - 此前多轮默认「不提交、不推送、不打 tag」的约定被用户明确推翻。
   - 桌面版 tag 命名沿用既有约定 `desktop-vX.Y.Z`：`release.yml` 按 `desktop-v*` 触发 CI 构建 Linux deb + Windows NSIS + macOS DMG 并创建公开 Release；应用内更新检查只认 `desktop-` 前缀，Python 版裸 `vX.Y.Z` 不受影响。
   - 本次 tag `desktop-v0.2.41`；同时推送 main（此前已领先 origin/main 3 个提交）。
+
+- 2026-12-27 **Python 版彻底退场（用户拍板「python版我们不是不用了嘛，我们已经完全转到rust版本了」）**：
+  - 仓库自此**只有 Rust 桌面版一条交付线**：删除 Python 实现（38 个 .py）、打包元数据（pyproject.toml / MANIFEST.in）、历史上误提交的构建残留（src 下的 __pycache__/*.pyc 与 *.egg-info、build/、dist/ 旧 whl）与 scripts/detect_windows_paths.py（独立 Windows 路径探测器，一并删让仓库零 Python——其当年探测结论早已并入 Rust 适配器的候选目录，已用 git grep 确认无跟踪文件引用它）。
+  - **前端源从 Python 包目录迁到 desktop/src-tauri/ui/ 并入版本库**（原为 build.rs 每次构建从 src/session_trail/static/ 拷贝）——仓库从「两份前端」变「一份」，Python 一删构建即 panic 的隐患随之消除；tauri.conf.json 的 frontendDist 已是该路径，Tauri 配置零改动；build.rs 改为只做存在性校验 + ui/ 内容哈希注入（保留 0.2.8「前端改了不重编」的修复机制：rust-embed 属宏展开期行为，cargo 不追踪其内容变化）。.gitignore 清空全部 Python 条目；.gitattributes 的 LF 规则改指新路径（CSP 内联脚本 sha256 按字节算，LF 必须锁死）。
+  - **parity 校验从「两版对拍」改为「Rust 版对拍黄金期望值」**：原 scripts/parity_check.sh 靠 PYTHONPATH=src python3 -m session_trail 起 Python 版，Python 退场后必坏（CI 的 smoke 步骤正调它）；fixture 原样搬进 Rust 单测（scanner::tests::parity_fixture_scan_matches_expected_sessions），四条跳过规则（删除墓碑、陈旧目录、子代理会话 parent_id、0 消息空会话）与 synthetic 正文一并守住；mimo 适配器 with_root 提升为 pub(crate)，避免测试依赖进程级 XDG_DATA_HOME / MIMOCODE_DB 环境变量。
+  - Rust 源码注释里的「对齐 Python 语义」等历史对照说明**保留**（它们记录行为出处，不含任何 Python 代码，不值得为措辞制造大 diff）；README 中英改为「Rust 单一交付」表述，docs/ 四份历史设计文档加存档抬头。
+  - 遗留分支 rust / pyapp-launchers（均已并入 main）与旧 tag v0.9.12 **不动**——删除属破坏性且用户未要求。
