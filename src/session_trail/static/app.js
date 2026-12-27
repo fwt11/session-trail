@@ -2272,6 +2272,7 @@ function setChatMode(mode) {
   }
   updateComposerPlaceholder();
   if (startMode) loadStartConfig().catch(() => {});
+  renderDock(); // P1-1：dock 只在有选中线程时可用
 }
 
 async function refreshChat() {
@@ -2683,6 +2684,189 @@ async function loadProjectThreadsPage(root, options = {}) {
       chatState.projectThreadsHasMore = false;
     }
   }
+}
+
+// ---- P1-1 右侧 dock：待办 / 用量 / 后台（默认折叠，不动 .shell-chat 网格） ----
+const DOCK_KEY = "session-trail.dock";
+const dockState = { open: false, tab: "todos" };
+
+function loadDockState() {
+  try {
+    const raw = window.localStorage.getItem(DOCK_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    dockState.open = Boolean(parsed.open);
+    if (parsed.tab) dockState.tab = parsed.tab;
+  } catch (error) { /* 隐私模式：用默认值 */ }
+}
+
+function saveDockState() {
+  try {
+    window.localStorage.setItem(DOCK_KEY, JSON.stringify({ open: dockState.open, tab: dockState.tab }));
+  } catch (error) { /* 隐私模式：不持久化 */ }
+}
+
+function toggleDock() {
+  dockState.open = !dockState.open;
+  saveDockState();
+  renderDock();
+}
+
+function renderDock() {
+  const host = document.getElementById("chat-dock");
+  const area = document.getElementById("chat-area");
+  const toggle = document.getElementById("chat-dock-toggle");
+  if (!host || !area) return;
+  const thread = chatState.activeThread;
+  const available = chatState.mode === "thread" && Boolean(thread);
+  if (toggle) {
+    toggle.hidden = !available;
+    toggle.classList.toggle("is-on", dockState.open && available);
+    toggle.setAttribute("aria-expanded", String(dockState.open && available));
+    toggle.title = t("dock.toggle");
+  }
+  if (!available || !dockState.open) {
+    host.hidden = true;
+    area.classList.remove("has-dock");
+    return;
+  }
+  host.hidden = false;
+  area.classList.add("has-dock");
+  host.replaceChildren();
+  const tabs = element("div", "chat-dock-tabs");
+  tabs.setAttribute("role", "tablist");
+  for (const [key, label] of [
+    ["todos", t("dock.tab_todos")],
+    ["usage", t("dock.tab_usage")],
+    ["activity", t("dock.tab_activity")],
+  ]) {
+    const btn = element("button", "chat-dock-tab" + (dockState.tab === key ? " is-active" : ""), label);
+    btn.type = "button";
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", String(dockState.tab === key));
+    btn.addEventListener("click", () => {
+      dockState.tab = key;
+      saveDockState();
+      renderDock();
+    });
+    tabs.append(btn);
+  }
+  const body = element("div", "chat-dock-body");
+  host.append(tabs, body);
+  if (dockState.tab === "todos") renderDockTodos(body, thread);
+  else if (dockState.tab === "usage") renderDockUsage(body, thread);
+  else renderDockActivity(body, thread);
+}
+
+// 待办：项目级 TASKS.md 的只读视图（写操作仍只在项目工作台，避免两处写同一文件）
+async function renderDockTodos(body, thread) {
+  const root = thread?.project_root;
+  if (!root) {
+    body.append(element("p", "chat-dock-empty", t("dock.empty_todos")));
+    return;
+  }
+  body.append(element("p", "chat-dock-hint", t("dock.loading")));
+  try {
+    const result = await api(`/api/projects/tasks?root_path=${encodeURIComponent(root)}`);
+    if (!body.isConnected) return;
+    body.replaceChildren();
+    if (result.enabled === false) {
+      body.append(element("p", "chat-dock-empty", t("dock.todos_disabled")));
+      return;
+    }
+    const tasks = Array.isArray(result.tasks) ? result.tasks : [];
+    if (!tasks.length) {
+      body.append(element("p", "chat-dock-empty", t("dock.empty_todos")));
+      return;
+    }
+    const counts = result.counts || {};
+    body.append(element("p", "chat-dock-hint", t("dock.todos_summary", {
+      todo: counts.todo || 0,
+      done: counts.done || 0,
+      blocked: counts.blocked || 0,
+    })));
+    const list = element("div", "chat-dock-list");
+    for (const task of tasks) {
+      const row = element("div", "chat-dock-row" + (task.status === "done" ? " is-done" : ""));
+      row.append(
+        element("span", "chat-dock-row-text", task.text || ""),
+        element("span", "chat-dock-row-status", t(`project.task_st_${task.status || "todo"}`)),
+      );
+      list.append(row);
+    }
+    body.append(list);
+  } catch (error) {
+    if (!body.isConnected) return;
+    body.replaceChildren();
+    body.append(element("p", "chat-dock-empty", t("dock.todos_unavailable")));
+  }
+}
+
+// 用量：只呈现 agent 明确上报的数字——没有就整条说明，绝不显示假上限
+function renderDockUsage(body, thread) {
+  const usage = thread?.usage;
+  const used = usage && usage.used != null ? Number(usage.used) : null;
+  const size = usage && usage.size != null ? Number(usage.size) : null;
+  if (used == null && size == null) {
+    body.append(element("p", "chat-dock-empty", t("dock.empty_usage")));
+    return;
+  }
+  const rows = element("div", "chat-dock-list");
+  if (used != null) {
+    const row = element("div", "chat-dock-row");
+    row.append(
+      element("span", "chat-dock-row-text", t("dock.usage_used")),
+      element("span", "chat-dock-row-status", formatTokenCount(used)),
+    );
+    rows.append(row);
+  }
+  if (size != null && size > 0) {
+    const row = element("div", "chat-dock-row");
+    row.append(
+      element("span", "chat-dock-row-text", t("dock.usage_total")),
+      element("span", "chat-dock-row-status", formatTokenCount(size)),
+    );
+    rows.append(row);
+    if (used != null) {
+      const percent = Math.max(0, Math.min(100, Math.round((used / size) * 100)));
+      const bar = element("span", "chat-usage-bar");
+      bar.setAttribute("role", "meter");
+      bar.setAttribute("aria-valuenow", String(percent));
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", "100");
+      const fill = element("span", "chat-usage-fill");
+      fill.style.width = `${percent}%`;
+      bar.append(fill);
+      rows.append(bar);
+    }
+  }
+  body.append(rows);
+}
+
+// 后台：回合外仍在跑的工具（子代理 / Bash 等），沿用输入框上方横幅的图标与状态口径
+function renderDockActivity(body, thread) {
+  const activity = thread?.id ? chatState.activity?.[thread.id] : null;
+  const tools = activity && Array.isArray(activity.tools) ? activity.tools.filter(Boolean) : [];
+  if (!activity || !activity.active || !tools.length) {
+    body.append(element("p", "chat-dock-empty", t("dock.empty_activity")));
+    return;
+  }
+  const list = element("div", "chat-dock-list");
+  for (const tool of tools) {
+    const row = element("div", "chat-dock-tool");
+    const title = isBgSubagent(tool) ? bgSubagentLabel(tool) : cleanBgToolTitle(tool.title);
+    row.append(
+      iconNode(bgToolIcon(tool)),
+      element("span", "chat-dock-tool-title", title || t("chat.step_tool")),
+      element("span", "chat-dock-tool-status", bgToolStatusBadge(tool, false).text),
+    );
+    list.append(row);
+  }
+  if (!list.children.length) {
+    body.append(element("p", "chat-dock-empty", t("dock.empty_activity")));
+    return;
+  }
+  body.append(list);
 }
 
 // ---- 项目中心工作台 ----
@@ -4957,6 +5141,7 @@ async function selectThread(threadId) {
   const thread = result.thread;
   chatState.activeThread = thread;
   renderUsageMeter();
+  renderDock(); // P1-1：dock 内容随选中线程切换
   if (projectState.enabled) {
     projectState.selectedRoot = thread.project_root || "none";
     renderThreadList();
@@ -7638,6 +7823,11 @@ async function initialize() {
   // 设置页（阶段 2）
   document.getElementById("settings-button").addEventListener("click", openSettings);
   bindFontSettings();
+  // P1-1 右侧 dock：状态持久化 + 开关绑定
+  loadDockState();
+  const dockToggle = document.getElementById("chat-dock-toggle");
+  if (dockToggle) dockToggle.addEventListener("click", toggleDock);
+  renderDock();
   document.getElementById("settings-close").addEventListener("click", () => {
     document.getElementById("settings-dialog").close();
   });

@@ -196,6 +196,9 @@
           <div class="chat-header-right">
             <span id="view-chip" class="view-chip" hidden></span>
             <button id="view-refresh" class="chip-toggle" type="button" hidden data-i18n="overlay.refresh">刷新视图</button>
+            <button id="chat-dock-toggle" class="chip-toggle" type="button" hidden title="右侧面板" aria-label="右侧面板" aria-expanded="false">
+              <span class="icon icon--sm" data-icon="panel-right" aria-hidden="true"></span>
+            </button>
             <p id="chat-context" class="chat-context"></p>
           </div>
         </div>
@@ -241,6 +244,7 @@
         <button id="fs-browse" class="chip-toggle" type="button"><span class="icon icon--sm" data-icon="folder" aria-hidden="true"></span><span data-i18n="fs.browse">浏览…</span></button>
       </div>
       <div id="workdir-history" class="workdir-history" hidden></div>
+      <aside id="chat-dock" class="chat-dock" hidden aria-label="右侧面板"></aside>
       <div class="chat-drop-overlay" aria-hidden="true"><span data-i18n="chat.drop_hint">释放鼠标，添加为附件</span></div>
     </section>
   </main>
