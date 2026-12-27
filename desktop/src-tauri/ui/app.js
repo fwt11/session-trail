@@ -3384,8 +3384,21 @@ function makeProjectSidebarItem(opts) {
     body.append(pathLine);
   }
   if (badges.children.length) body.append(badges);
-  const projectMark = element("span", "project-mark");
-  projectMark.append(iconNode(opts.isInbox ? "inbox" : "folder"));
+  const markIcon = opts.isInbox ? "inbox" : opts.expandable && !opts.collapsed ? "folder-open" : "folder";
+  const projectMark = element(opts.expandable ? "button" : "span", "project-mark");
+  projectMark.append(iconNode(markIcon));
+  if (opts.expandable) {
+    projectMark.type = "button";
+    const toggleLabel = t(opts.collapsed ? "project.expand_worktrees" : "project.collapse_worktrees");
+    projectMark.title = toggleLabel;
+    projectMark.setAttribute("aria-label", toggleLabel);
+    projectMark.setAttribute("aria-expanded", String(!opts.collapsed));
+    projectMark.addEventListener("click", (event) => {
+      event.stopPropagation();
+      projectState.treeCollapsed[opts.root] = !projectState.treeCollapsed[opts.root];
+      renderThreadList();
+    });
+  }
   item.append(projectMark, body);
   const open = () => openProject(opts.root).catch(() => {});
   if (opts.project) {
@@ -3553,6 +3566,8 @@ function renderProjectSidebarList() {
   for (const project of visible) {
     const group = element("div", "project-tree-group");
     const kidsAll = project.worktrees || [];
+    const kids = query && !projectMatches(project) ? kidsAll.filter(childMatches) : kidsAll;
+    const collapsed = Boolean(projectState.treeCollapsed[project.root_path]) && !query;
     const item = makeProjectSidebarItem({
       root: project.root_path,
       name: project.name,
@@ -3562,21 +3577,10 @@ function renderProjectSidebarList() {
       approvals: project.approvals_pending,
       bgCount: project.background_count,
       lastAt: project.last_activity_at,
+      expandable: kidsAll.length > 0,
+      collapsed,
     });
-    const kids = query && !projectMatches(project) ? kidsAll.filter(childMatches) : kidsAll;
     if (kidsAll.length) {
-      const collapsed = Boolean(projectState.treeCollapsed[project.root_path]) && !query;
-      const toggle = element("button", "project-tree-toggle");
-      toggle.append(iconNode(collapsed ? "chevron-right" : "chevron-down"));
-      toggle.type = "button";
-      toggle.title = project.name;
-      toggle.setAttribute("aria-label", collapsed ? "展开 worktree" : "收起 worktree");
-      toggle.addEventListener("click", (event) => {
-        event.stopPropagation();
-        projectState.treeCollapsed[project.root_path] = !projectState.treeCollapsed[project.root_path];
-        renderThreadList();
-      });
-      item.insertBefore(toggle, item.firstChild);
       const hasActiveChild = kidsAll.some((w) => w.root_path === projectState.selectedRoot);
       if (hasActiveChild) item.classList.add("has-active-child");
       group.append(item);
