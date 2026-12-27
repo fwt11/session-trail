@@ -1844,6 +1844,22 @@ div.hidden-main { cursor: default; }
 }
 .chat-msg.role-user .chat-msg-time { align-self: flex-end; }
 
+/* ---- 插话标记行：如实显示「这条是插话 / 怎么投递 / agent 收到没有」 ---- */
+
+.chat-msg-steer {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-top: 5px;
+}
+.chat-msg.role-user .chat-msg-steer { align-self: flex-end; }
+.steer-badge {
+  font-size: calc(10.5px * var(--font-scale)); font-weight: 700; letter-spacing: 0.02em;
+  padding: 2px 7px; border-radius: 999px;
+  background: var(--rust, #b4553f); color: var(--white, #fff);
+}
+.steer-kind-hint {
+  font-size: calc(11px * var(--font-scale)); color: var(--muted);
+}
+
 /* ---- 技能页双栏：左矩阵 + 右详情面板 ---- */
 
 .skills-content {

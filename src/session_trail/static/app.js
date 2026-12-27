@@ -1852,7 +1852,7 @@ const MESSAGE_ACTION_ICONS = Object.freeze({
   regen: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-3.95M13.5 1.5v3h-3"/></svg>',
 });
 
-function makeMessageNode(role, html, { streaming = false, agent = null, showMeta = true, ts = "" } = {}) {
+function makeMessageNode(role, html, { streaming = false, agent = null, showMeta = true, ts = "", steer = null } = {}) {
   // 布局参照主流聊天界面：用户消息=右侧气泡；助手消息=靠左，左上角
   // 只放 agent 图标（不渲染 "你/AGENT" 文字标签）。
   const node = element("div", `chat-msg role-${role}${streaming ? " is-streaming" : ""}`);
@@ -1864,8 +1864,64 @@ function makeMessageNode(role, html, { streaming = false, agent = null, showMeta
   const body = element("div", "md-body");
   body.innerHTML = html;
   node.append(body);
+  // 插话标记：如实显示「这条是插话 / 怎么投递的 / agent 收到没有」
+  if (steer) node.append(makeSteerBadgeNode(steer));
   if (ts) node.append(makeMsgTimeLine(role, ts, null));
   return node;
+}
+
+// 插话标记行：插话此前与普通提问完全同形，用户看不出它有没有进入 agent。
+// 后端已把来源（kind）与送达状态（state/consumed_at）落库，这里如实显示。
+function makeSteerBadgeNode(steer) {
+  const wrap = element("div", "chat-msg-steer");
+  wrap.append(element("span", "steer-badge", t("chat.steer_badge")));
+  const kind = steer.kind || "";
+  const state = steer.state || "";
+  const consumedAt = steer.consumed_at || "";
+  let stateText = t("chat.steer_state_queued");
+  if (state === "consumed") {
+    stateText = consumedAt
+      ? t("chat.steer_state_consumed", { time: formatTime(consumedAt) })
+      : t("chat.steer_state_consumed_no_time");
+  } else if (state === "dispatched") {
+    stateText = t("chat.steer_state_dispatched");
+  } else if (state === "sending") {
+    stateText = t("chat.steer_state_sending");
+  }
+  wrap.append(element("span", "steer-state-chip", stateText));
+  let kindText = "";
+  if (kind === "native_steer") kindText = t("chat.steer_kind_native_steer");
+  else if (kind === "native_prompt") kindText = t("chat.steer_kind_native_prompt");
+  else if (kind === "queue_turn") kindText = t("chat.steer_kind_queue_turn");
+  if (kindText) wrap.append(element("span", "steer-kind-hint", kindText));
+  wrap.title = kindText ? `${stateText} · ${kindText}` : stateText;
+  return wrap;
+}
+
+// 消息时间字段 → 插话标记对象（非插话行返回 null）
+function messageSteer(item) {
+  if (!item || !item.steer_kind) return null;
+  return {
+    kind: item.steer_kind,
+    state: item.steer_state || "",
+    consumed_at: item.steer_consumed_at || "",
+  };
+}
+
+// 消息流排序键：真实时间序。
+// user 行按发送时刻；assistant 行按完成时刻（收束时 created_at 已被改写成
+// 完成时刻）；回合进行中的 assistant checkpoint 行（duration_ms 尚未写入）
+// 排最后——它此刻正由直播气泡接管，排前面会与直播气泡错位。
+// 旧实现按落库 id 排：助手回合行在回合开始就插入，于是回合进行中发的插话
+// 会排在该回合回复之后（视觉时间倒置，用户看不出插话进了哪一轮）。
+function compareMessageTime(a, b) {
+  const aLive = a.role === "assistant" && a.duration_ms == null;
+  const bLive = b.role === "assistant" && b.duration_ms == null;
+  if (aLive !== bLive) return aLive ? 1 : -1;
+  const ta = a.created_at || "";
+  const tb = b.created_at || "";
+  if (ta !== tb) return ta < tb ? -1 : 1;
+  return (Number(a.id) || 0) - (Number(b.id) || 0);
 }
 
 // 消息时间行：跨天显示 日期+时间，当天只显示 HH:mm；title 悬浮完整时间
@@ -5222,11 +5278,11 @@ function renderThreadMessageList(container, thread, result) {
   const underlay = Array.isArray(result.underlay) ? result.underlay : [];
   const pending = pendingSteerMessageIds(thread.id);
   const ownMessages = (Array.isArray(result.messages) ? result.messages : [])
-    .filter((m) => !pending.has(String(m.id)));
-  // 顺序以落库顺序为准（/api/chat/thread 的 messages 是 ORDER BY id）：
-  // assistant 行的 created_at 在回合收束时会被改写成"完成时刻"用于显示，
-  // 若按 created_at 排序，长回合会被排到中途用户插话之后。underlay 属于
-  // 本线程之前的会话视图，固定排在最前并以分割线隔开。
+    .filter((m) => !pending.has(String(m.id)))
+    .sort(compareMessageTime);
+  // 顺序按真实时间排（见 compareMessageTime）：插话落在它发出的那一刻，
+  // 而不是被回合行的插入时刻挤到后面。underlay 属于本线程之前的会话视图，
+  // 固定排在最前并以分割线隔开。
   const merged = [
     ...underlay.map((item) => ({ ...item, kind: "underlay", ts: item.timestamp || "" })),
     ...ownMessages.map((item) => ({ ...item, kind: "own", ts: item.created_at || "" })),
@@ -5276,6 +5332,7 @@ function renderThreadMessageList(container, thread, result) {
         agent: thread.source,
         showMeta,
         ts: item.ts || "",
+        steer: messageSteer(item),
       });
     }
     const prevOwnUser = (item.role === "assistant" && lastOwnUser) ? { ...lastOwnUser } : null;
