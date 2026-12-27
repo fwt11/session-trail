@@ -4738,15 +4738,26 @@ function threadMessagesFingerprint(result) {
   return parts.join("|");
 }
 
-// 仍在插话队列（未消费）的消息 id：这类消息只显示在队列卡里，不提前进聊天历史，
-// 等后端消费（从 /api/chat/steers 移除）后再随历史刷新显示出来。
+// 还没进聊天历史的插话 id：只有「仍在本机排队、尚未下发给 agent」的才挡在历史外。
+// 已下发的（sending / dispatched）已经在 agent 手里，按用户的要求就该进聊天历史，
+// 而且之后的模型回复要排在它后面——继续把它挡在历史外，用户看到的顺序就成了
+// 「模型回复在前、插话在后」，插话像是跑到了回合末尾。
 function pendingSteerMessageIds(threadId) {
   const list = chatState.steers?.[threadId];
   const ids = new Set();
   for (const item of Array.isArray(list) ? list : []) {
+    if (item.state && item.state !== "queued") continue;
     if (item.message_id != null) ids.add(String(item.message_id));
   }
   return ids;
+}
+
+// 插话队列指纹（id + 状态）：状态一变就说明「这条插话的去向变了」，
+// 消息流要跟着重排（它进历史的位置按真实时间算）。
+function steerFingerprint(list) {
+  return (Array.isArray(list) ? list : [])
+    .map((item) => `${item.id}:${item.state || ""}`)
+    .join(",");
 }
 
 function viewMessagesFingerprint(result, threadId) {
@@ -4835,6 +4846,43 @@ async function refreshThreadMessagesFromPostTurn(threadId) {
   container.querySelectorAll("details").forEach((d, i) => {
     if (openDetails.includes(i)) d.open = true;
   });
+  if (nearBottom) container.scrollTop = container.scrollHeight;
+  else container.scrollTop = prevScrollTop;
+  return "ok";
+}
+
+// 回合进行中重排消息流：把直播气泡摘下来 → 重排持久化消息 → 原样接回直播气泡。
+// 直播气泡不能重建（打字机动画与增量更新都挂在那个节点上），所以摘下来再接回去，
+// 保持同一个 DOM 身份。
+async function refreshThreadMessagesDuringStream(threadId) {
+  if (chatState.activeThreadId !== threadId || chatState.mode !== "thread") return "skip";
+  const container = document.getElementById("chat-messages");
+  if (!container) return "skip";
+  let result;
+  try {
+    result = await api(`/api/chat/thread?id=${encodeURIComponent(threadId)}`);
+  } catch (error) {
+    return "defer";
+  }
+  if (chatState.activeThreadId !== threadId || chatState.mode !== "thread") return "skip";
+  // 摘下直播期间临时插入的节点（直播气泡 / 打字指示 / 系统提示条 / 错误条）：
+  // 它们不在持久化消息里，重排后必须原样接回去，不能被重建冲掉。
+  // 白名单而不是「非消息节点都留」——视图分割线与压缩点提示也是非消息节点，
+  // 但它们由 renderThreadMessageList 重建，留着会变成两份。
+  const keep = [...container.children].filter((node) => {
+    if (node.dataset.liveStream === "1") return true;
+    return ["chat-typing", "chat-system-note", "chat-error"].some((cls) =>
+      node.classList.contains(cls)
+    );
+  });
+  for (const node of keep) node.remove();
+  const prevScrollTop = container.scrollTop;
+  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  const thread = result.thread || chatState.activeThread;
+  renderThreadMessageList(container, thread, result);
+  // 回合进行中的 checkpoint 行与直播气泡展示同一份内容，去重
+  if (keep.some((node) => node.dataset.liveStream === "1")) removeUnfinishedCheckpoint(container);
+  for (const node of keep) container.append(node);
   if (nearBottom) container.scrollTop = container.scrollHeight;
   else container.scrollTop = prevScrollTop;
   return "ok";
@@ -6783,8 +6831,11 @@ function syncComposerState() {
 function renderSteerQueue() {
   const host = document.getElementById("steer-queue");
   if (!host) return;
-  const list = chatState.activeThreadId && Array.isArray(chatState.steers?.[chatState.activeThreadId])
+  const all = chatState.activeThreadId && Array.isArray(chatState.steers?.[chatState.activeThreadId])
     ? chatState.steers[chatState.activeThreadId] : [];
+  // 队列卡只留「还没下发给 agent」的：已下发的插话已经进了聊天历史，
+  // 两处同时显示就是同一个内容出现两次。
+  const list = all.filter((item) => !item.state || item.state === "queued");
   if (!list.length) {
     host.hidden = true;
     host.replaceChildren();
@@ -6837,14 +6888,21 @@ async function loadSteers(threadId) {
   const result = await api(`/api/chat/steers?thread_id=${encodeURIComponent(threadId)}`);
   if (!chatState.steers) chatState.steers = {};
   const prevCount = Array.isArray(chatState.steers[threadId]) ? chatState.steers[threadId].length : 0;
-  const prevIds = [...pendingSteerMessageIds(threadId)].join(",");
+  const prevFp = steerFingerprint(chatState.steers[threadId]);
   const nextList = Array.isArray(result.steers) ? result.steers : [];
   chatState.steers[threadId] = nextList;
   if (chatState.activeThreadId === threadId) {
     renderSteerQueue();
-    const nextIds = [...pendingSteerMessageIds(threadId)].join(",");
-    if (nextIds !== prevIds && chatState.mode === "thread" && !chatState.streams[threadId]) {
-      refreshThreadMessagesFromPostTurn(threadId).catch(() => {});
+    const nextFp = steerFingerprint(nextList);
+    if (nextFp !== prevFp && chatState.mode === "thread") {
+      // 插话状态一变（排队 → 已下发 → 已被 agent 接收）就要重排消息流：
+      // 它进历史的位置按真实时间算，之后的模型回复必须排在它后面。
+      // 回合进行中同样要重排，否则直播气泡会把插话压到后面。
+      if (chatState.streams[threadId]) {
+        refreshThreadMessagesDuringStream(threadId).catch(() => {});
+      } else {
+        refreshThreadMessagesFromPostTurn(threadId).catch(() => {});
+      }
     }
   }
   // 本地排队的插话由后端在回合结束后自动开新回合：检测到有新活动回合而前端未接流时自动接上
