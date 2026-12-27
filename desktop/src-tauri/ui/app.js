@@ -3217,14 +3217,9 @@ function applyProjectSidebarLabels() {
   const heading = document.getElementById("threads-heading");
   const empty = document.getElementById("threads-empty");
   const addBtn = document.getElementById("project-add");
-  const hint = document.getElementById("project-scope-hint");
   if (heading) heading.textContent = t(projectState.enabled ? "project.heading" : "chat.threads");
   if (empty) empty.textContent = t(projectState.enabled ? "project.empty" : "chat.threads_empty");
   if (addBtn) addBtn.hidden = !projectState.enabled;
-  if (hint) {
-    hint.hidden = !projectState.enabled;
-    hint.textContent = t("project.scope_hint");
-  }
 }
 
 async function loadProjects() {
@@ -3369,23 +3364,26 @@ function makeProjectSidebarItem(opts) {
   item.tabIndex = 0;
   item.setAttribute("role", "button");
   item.dataset.projectRoot = opts.root;
+  if (opts.lastAt) item.title = t("project.last_active", { time: formatFullTime(opts.lastAt) });
   if (projectState.selectedRoot === opts.root) item.classList.add("is-active");
   const body = element("span", "thread-body");
   const titleRow = element("span", "project-title-row");
   titleRow.append(element("span", "thread-title", opts.name));
   if (opts.gitBranch) titleRow.append(element("span", "project-branch", opts.gitBranch));
-  const pathLine = element("span", "thread-path", opts.pathText);
-  pathLine.title = opts.pathText;
   const badges = element("span", "project-badges");
-  badges.append(element("span", "", t("project.thread_count", { n: opts.threadCount })));
   if (opts.approvals > 0) {
     badges.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: opts.approvals })));
   }
   if (opts.bgCount > 0) {
     badges.append(element("span", "project-badge-bg", t("chat.background_badge")));
   }
-  if (opts.lastAt) badges.append(element("span", "", formatTime(opts.lastAt)));
-  body.append(titleRow, pathLine, badges);
+  body.append(titleRow);
+  if (opts.pathText) {
+    const pathLine = element("span", "thread-path", opts.pathText);
+    pathLine.title = opts.pathText;
+    body.append(pathLine);
+  }
+  if (badges.children.length) body.append(badges);
   const projectMark = element("span", "project-mark");
   projectMark.append(iconNode(opts.isInbox ? "inbox" : "folder"));
   item.append(projectMark, body);
@@ -3423,6 +3421,7 @@ function makeWorktreeChildItem(parent, wt) {
   row.setAttribute("role", "button");
   row.dataset.projectRoot = wt.root_path;
   row.dataset.worktreeChild = "1";
+  if (wt.last_activity_at) row.title = t("project.last_active", { time: formatFullTime(wt.last_activity_at) });
   const mark = element("span", "project-wt-mark");
   mark.append(iconNode("git-branch"));
   const body = element("span", "thread-body");
@@ -3431,7 +3430,6 @@ function makeWorktreeChildItem(parent, wt) {
   titleRow.append(element("span", "thread-title", label), element("span", "project-branch", t("project.worktree_badge")));
   body.append(titleRow);
   const badges = element("span", "project-badges");
-  if (wt.thread_count > 0) badges.append(element("span", "", t("project.thread_count", { n: wt.thread_count })));
   if (wt.approvals_pending > 0) badges.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: wt.approvals_pending })));
   if (wt.background_count > 0) badges.append(element("span", "project-badge-bg", t("chat.background_badge")));
   if (badges.children.length) body.append(badges);
@@ -3561,7 +3559,6 @@ function renderProjectSidebarList() {
       gitBranch: project.git_branch,
       project,
       pathText: project.root_path,
-      threadCount: project.thread_count,
       approvals: project.approvals_pending,
       bgCount: project.background_count,
       lastAt: project.last_activity_at,
@@ -3602,8 +3599,7 @@ function renderProjectSidebarList() {
       root: "none",
       isInbox: true,
       name: t("project.inbox"),
-      pathText: t("project.inbox_hint"),
-      threadCount: inbox.thread_count ?? inboxThreads.length,
+      pathText: "",
       approvals: inbox.approvals_pending || 0,
       bgCount: inbox.background_count || 0,
       lastAt: inbox.last_activity_at || "",
