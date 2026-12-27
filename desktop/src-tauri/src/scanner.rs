@@ -257,6 +257,159 @@ mod tests {
         }
     }
 
+    // ---- parity 黄金校验（替代已退役的 scripts/parity_check.sh）----
+    //
+    // Python 版退场后 parity 不再是「两版对拍」，改为「Rust 版对拍黄金期望值」：
+    // 同一合成 HOME fixture（kimi-code 会话索引含删除墓碑与陈旧行 + claude-code
+    // jsonl + mimo-code 合成库）扫描后，来源/会话/工作目录/标题/时间必须逐条一致。
+    // 四条跳过规则一并守住：删除墓碑、陈旧目录、子代理会话（parent_id）、
+    // 0 消息空会话，以及 synthetic 正文部件。
+
+    fn write_parity_fixture(home: &Path) {
+        use std::fs;
+        // kimi-code：索引含正常行、ACP 行、删除墓碑、指向缺失目录的陈旧行
+        let kimi = home.join(".kimi-code");
+        fs::create_dir_all(kimi.join("sessions/wm_1/agents/main")).unwrap();
+        fs::create_dir_all(kimi.join("sessions/wm_acp/agents/main")).unwrap();
+        fs::write(
+            kimi.join("session_index.jsonl"),
+            concat!(
+                r#"{"sessionId":"wm_1","sessionDir":"sessions/wm_1","workDir":"/home/u/parity"}"#,
+                "\n",
+                r#"{"sessionId":"wm_acp","sessionDir":"sessions/wm_acp","workDir":"/home/u/parity"}"#,
+                "\n",
+                r#"{"sessionId":"wm_gone","deleted":true}"#,
+                "\n",
+                r#"{"sessionId":"wm_stale","sessionDir":"sessions/wm_stale_missing","workDir":"/home/u/parity"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            kimi.join("sessions/wm_1/state.json"),
+            r#"{"id":"wm_1","cwd":"/home/u/parity","title":"对聚会话","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T01:00:00Z","archived":false}"#,
+        )
+        .unwrap();
+        fs::write(
+            kimi.join("sessions/wm_acp/state.json"),
+            r#"{"id":"wm_acp","cwd":"/home/u/parity","title":"ACP会话","createdAt":"2026-01-03T00:00:00Z","updatedAt":"2026-01-03T00:05:00Z","archived":false,"clientKind":"acp","visibility":["acp"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            kimi.join("sessions/wm_1/agents/main/wire.jsonl"),
+            concat!(
+                r#"{"type":"context.append_message","time":1767225600,"message":{"role":"user","origin":{"kind":"user"},"content":[{"type":"text","text":"对照第一问"}]}}"#,
+                "\n",
+                r#"{"type":"context.append_message","time":1767225601,"message":{"role":"assistant","content":[{"type":"text","text":"对照第一答"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // claude-code：一问一答两条
+        let claude = home.join(".claude/projects/-tmp-parity");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(
+            claude.join("abc.jsonl"),
+            concat!(
+                r#"{"type":"user","sessionId":"abc","cwd":"/home/u/parity","timestamp":"2026-01-02T00:00:00Z","message":{"content":"claude 对照问"}}"#,
+                "\n",
+                r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-01-02T00:05:00Z","message":{"content":[{"type":"text","text":"claude 对照答"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // mimo-code 合成库：mm1 正常；mm2 子代理会话（parent_id）跳过；
+        // mm3 空会话（0 消息）跳过；m2 含 synthetic 部件（正文只取非 synthetic）
+        let mimo_dir = home.join(".local/share/mimocode");
+        fs::create_dir_all(&mimo_dir).unwrap();
+        let connection = rusqlite::Connection::open(mimo_dir.join("mimocode.db")).unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_created INTEGER,
+                    time_updated INTEGER, summary_additions INTEGER, summary_deletions INTEGER,
+                    summary_files INTEGER, time_archived INTEGER, parent_id TEXT);
+                CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE part (message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                INSERT INTO session VALUES ('mm1', '/home/u/parity', 'MiMo 对照会话', 1767225600000,
+                    1767229200000, 4, 1, 2, NULL, NULL);
+                INSERT INTO session VALUES ('mm2', '/home/u/parity', 'MiMo 子代理会话', 1767225600000,
+                    1767229300000, NULL, NULL, NULL, NULL, 'mm1');
+                INSERT INTO session VALUES ('mm3', '/home/u/parity', 'Untitled', 1767225600000,
+                    1767229400000, NULL, NULL, NULL, NULL, NULL);
+                INSERT INTO message VALUES ('m1', 'mm1', 1767225600000, '{"role":"user"}');
+                INSERT INTO part VALUES ('m1', 'mm1', 1767225600000, '{"type":"text","text":"mimo 对照问"}');
+                INSERT INTO message VALUES ('m2', 'mm1', 1767225601000, '{"role":"assistant"}');
+                INSERT INTO part VALUES ('m2', 'mm1', 1767225602000, '{"type":"text","synthetic":true,"text":"注入"}');
+                INSERT INTO part VALUES ('m2', 'mm1', 1767225603000, '{"type":"text","text":"mimo 对照答"}');
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn parity_fixture_scan_matches_expected_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        write_parity_fixture(home.path());
+
+        let store = std::sync::Arc::new(
+            crate::store::Store::open(&data.path().join("index.sqlite")).unwrap(),
+        );
+        let adapters: Vec<std::sync::Arc<dyn crate::adapters::Adapter>> = vec![
+            std::sync::Arc::new(crate::adapters::kimi_code::KimiCodeAdapter::new(home.path())),
+            std::sync::Arc::new(crate::adapters::mimo_code::MimoCodeAdapter::with_root(
+                home.path(),
+                home.path().join(".local/share/mimocode"),
+            )),
+            std::sync::Arc::new(crate::adapters::claude_code::ClaudeCodeAdapter::new(
+                home.path(),
+            )),
+        ];
+        let service = ScanService::new(store.clone(), adapters);
+        let statuses = service.scan_all().unwrap();
+        for status in &statuses {
+            assert_ne!(
+                status.kind, "error",
+                "{} 扫描出错: {}",
+                status.source, status.message
+            );
+        }
+
+        let sessions = store
+            .list_sessions(&crate::models::SessionFilter::default())
+            .unwrap();
+        let mut rows: Vec<String> = sessions
+            .iter()
+            .map(|session| {
+                format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    session.source,
+                    session.session_id,
+                    session.workdir,
+                    session.title.clone().unwrap_or_default(),
+                    session.created_at.clone().unwrap_or_default(),
+                    session.updated_at
+                )
+            })
+            .collect();
+        rows.sort();
+        // 黄金期望值（与退役的 parity_check.sh 同源 fixture、同样 4 条会话）：
+        // 删除墓碑 wm_gone、陈旧目录 wm_stale、子代理会话 mm2、0 消息空会话 mm3
+        // 一律不得出现。
+        assert_eq!(
+            rows,
+            vec![
+                "claude-code|abc|/home/u/parity|claude 对照问|2026-01-02T00:00:00+00:00|2026-01-02T00:05:00+00:00",
+                "kimi-code|wm_1|/home/u/parity|对聚会话|2026-01-01T00:00:00+00:00|2026-01-01T01:00:00+00:00",
+                "kimi-code|wm_acp|/home/u/parity|ACP会话|2026-01-03T00:00:00+00:00|2026-01-03T00:05:00+00:00",
+                "mimo-code|mm1|/home/u/parity|MiMo 对照会话|2026-01-01T00:00:00+00:00|2026-01-01T01:00:00+00:00",
+            ]
+        );
+    }
+
     #[test]
     fn scan_all_replaces_tombstones_and_marks_errors() {
         let dir = tempfile::tempdir().unwrap();

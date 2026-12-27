@@ -39,7 +39,7 @@ impl MimoCodeAdapter {
 
     /// 测试专用：固定数据根（避开本机 XDG_DATA_HOME 等环境变量）。
     #[cfg(test)]
-    fn with_root(home: &Path, root: PathBuf) -> Self {
+    pub(crate) fn with_root(home: &Path, root: PathBuf) -> Self {
         MimoCodeAdapter {
             home: home.to_path_buf(),
             root_override: Some(root),

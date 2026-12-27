@@ -1,7 +1,6 @@
 name: Release (desktop)
 
-# 桌面版发布：打 `desktop-vX.Y.Z` tag 触发（Python 版裸 vX.Y.Z 已退役；
-# 应用内更新检查 src/update.rs 只认 desktop- 前缀）
+# 桌面版发布：打 `desktop-vX.Y.Z` tag 触发（应用内更新检查 src/update.rs 只认 desktop- 前缀）
 on:
   push:
     tags: ['desktop-v*']

@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
 
-# 默认令牌只读（Python 版已停止维护，CI 只跑 desktop job）
+# 默认令牌只读（仓库仅 Rust 交付，CI 只跑 desktop job）
 permissions:
   contents: read
 
@@ -35,7 +35,7 @@ jobs:
       - name: Cargo build
         working-directory: desktop/src-tauri
         run: cargo build
-      - name: Headless smoke & parity check
+      - name: Headless smoke check
         run: |
           BIN="$PWD/desktop/src-tauri/target/debug/session-trail-desktop"
           "$BIN" version
@@ -53,7 +53,6 @@ jobs:
           test -f "$DATA_DIR/desktop.log"
           kill "$PID" 2>/dev/null || true
           rm -rf "$DATA_DIR"
-          scripts/parity_check.sh "$BIN"
 
   desktop-windows:
     runs-on: windows-latest
