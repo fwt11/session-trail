@@ -5828,9 +5828,15 @@ function updateComposerPlaceholder() {
   const input = document.getElementById("chat-input");
   const thread = chatState.activeThread;
   const agent = thread ? thread.source : chatState.selectedAgent;
-  input.placeholder = agent
-    ? t("chat.input_placeholder_agent", { agent: sourceLabel(agent) })
-    : t("chat.input_placeholder");
+  if (!agent) {
+    input.placeholder = t("chat.input_placeholder");
+    return;
+  }
+  // 回合在跑时回车是插话（没有独立按钮可点，文案要自己说清楚）
+  const streaming = Boolean(chatState.streams[chatState.activeThreadId]);
+  input.placeholder = streaming
+    ? t("chat.input_placeholder_steer", { agent: sourceLabel(agent) })
+    : t("chat.input_placeholder_agent", { agent: sourceLabel(agent) });
 }
 
 // 输入框与附件按会话隔离：切走时保存当前线程草稿，切回时恢复；起始页/新会话保持空白
@@ -6470,17 +6476,21 @@ function handleChatEvent(threadId, event) {
   }
 }
 
-// 输入区状态跟随"正在查看的线程"：它在跑就原位切到停止，否则显示发送
+// 输入区状态跟随"正在查看的线程"：它在跑就只留停止按钮，否则显示发送。
+//
+// 插话没有独立按钮：输入框回车即插话（sendPrompt 按有无活动流分流到
+// sendSteerPrompt）。此前回合在跑时把发送按钮文案切成「插话」、与停止按钮并排，
+// 等于给同一件事两个入口——撤掉按钮，只用占位文案说明回车当下的语义。
 function syncComposerState() {
   const stream = chatState.streams[chatState.activeThreadId];
   const sendBtn = document.getElementById("chat-send");
   const stopBtn = document.getElementById("chat-stop");
   sendBtn.disabled = false;
-  sendBtn.hidden = false;
-  const key = stream ? "chat.steer_send" : "chat.send";
-  sendBtn.dataset.i18n = key;
-  sendBtn.textContent = t(key);
+  sendBtn.hidden = Boolean(stream);
+  sendBtn.dataset.i18n = "chat.send";
+  sendBtn.textContent = t("chat.send");
   stopBtn.hidden = !stream;
+  updateComposerPlaceholder();
 }
 
 function renderSteerQueue() {
