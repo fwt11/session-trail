@@ -215,6 +215,12 @@ impl Store {
         let _ = connection.execute("ALTER TABLE chat_threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
         // 助手回合耗时（毫秒）：回合收束时写入；NULL=旧消息
         let _ = connection.execute("ALTER TABLE chat_messages ADD COLUMN duration_ms INTEGER", []);
+        // 插话来源与送达状态：插话行落库后即带标记，消费/回退/撤回时更新，
+        // 让前端能如实显示「这条是插话、送没送到 agent、什么时候到的」。
+        // 三列均可空：NULL=普通提问（非插话）。
+        for column in ["steer_kind", "steer_state", "steer_consumed_at"] {
+            let _ = connection.execute(&format!("ALTER TABLE chat_messages ADD COLUMN {column} TEXT"), []);
+        }
         // 项目删除（从列表移除、对话归入收件箱的墓碑，可恢复；绝不删磁盘目录）
         let _ = connection.execute("ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         // 清理旧版重试逻辑误写的空会话引用（空串会被 load_session 当成有效 ID）
@@ -1239,6 +1245,37 @@ impl Store {
         Ok(())
     }
 
+    /// 写插话标记：kind=投递方式（queue_turn/native_steer/native_prompt）、
+    /// state=当前状态（queued/sending/consumed/dispatched）、consumed_at=送达时刻。
+    ///
+    /// 插话行在 send_steer 时先落库（此时 state=queued），随后随投递路径变化更新；
+    /// 被 agent 消费时写 consumed + consumed_at。撤回路径整行删除，无需清理。
+    ///
+    /// kind 传 None 表示「沿用已有值」（COALESCE）——消费时只改状态与时刻，
+    /// 不覆盖投递方式（投递方式在入队时已定，回退路径才改写）。
+    pub fn set_message_steer(
+        &self,
+        message_id: i64,
+        kind: Option<&str>,
+        state: &str,
+        consumed_at: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "UPDATE chat_messages \
+             SET steer_kind=COALESCE(?, steer_kind), steer_state=?, \
+             steer_consumed_at=COALESCE(?, steer_consumed_at) \
+             WHERE id=?",
+            params_from_iter([
+                SqlValue::from(kind.map(|value| value.to_string())),
+                SqlValue::from(state.to_string()),
+                SqlValue::from(consumed_at.map(|value| value.to_string())),
+                SqlValue::from(message_id),
+            ]),
+        )?;
+        Ok(())
+    }
+
     /// store.thread_messages：attachments/blocks_json 反序列化为 JSON。
     pub fn thread_messages(
         &self,
@@ -1247,7 +1284,8 @@ impl Store {
     ) -> Result<Vec<crate::models::ChatMessage>, rusqlite::Error> {
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare(
-            "SELECT id, thread_id, role, text, created_at, attachments_json, thinking, blocks_json, duration_ms \
+            "SELECT id, thread_id, role, text, created_at, attachments_json, thinking, blocks_json, duration_ms, \
+             steer_kind, steer_state, steer_consumed_at \
              FROM chat_messages WHERE thread_id=? ORDER BY id LIMIT ?",
         )?;
         let rows = statement.query_map(
@@ -1270,6 +1308,9 @@ impl Store {
                         .and_then(|raw| serde_json::from_str(&raw).ok())
                         .unwrap_or_default(),
                     duration_ms: row.get(8)?,
+                    steer_kind: row.get(9)?,
+                    steer_state: row.get(10)?,
+                    steer_consumed_at: row.get(11)?,
                 })
             },
         )?;
@@ -2039,6 +2080,95 @@ mod tests {
         let mut ungrouped = crate::models::SessionFilter::default();
         ungrouped.group = Some("none".to_string());
         assert_eq!(store.list_sessions(&ungrouped).unwrap().len(), 2);
+    }
+
+    /// 插话标记落库与透出：普通提问三列为空（None）；插话行带 kind/state/送达时刻。
+    /// 背景：插话消费后内存队列项被移除，若不落库这条消息在历史里就与普通提问同形——
+    /// 用户看不出它是否进入了 agent。
+    #[test]
+    fn steer_marker_is_persisted_and_exposed() {
+        let (_dir, store) = temp_store("index.sqlite");
+        let thread = crate::models::ChatThread {
+            id: "th-steer".to_string(),
+            source: "minimax-code".to_string(),
+            title: "插话标记".to_string(),
+            workdir: "/tmp".to_string(),
+            created_at: "2026-12-27T05:20:00+00:00".to_string(),
+            updated_at: "2026-12-27T05:20:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
+        };
+        store.create_thread(&thread).unwrap();
+        let plain = store
+            .append_chat_message("th-steer", "user", "普通提问", "t0", None, "", None)
+            .unwrap();
+        let steered = store
+            .append_chat_message("th-steer", "user", "插话内容", "t1", None, "", None)
+            .unwrap();
+
+        // 未标记时三列均为空：前端按「普通提问」渲染
+        let rows = store.thread_messages("th-steer", 100).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].steer_kind.is_none() && rows[0].steer_state.is_none());
+        assert!(rows[0].steer_consumed_at.is_none());
+
+        // 落库：投递方式 + 状态
+        store
+            .set_message_steer(steered, Some("native_prompt"), "sending", None)
+            .unwrap();
+        let rows = store.thread_messages("th-steer", 100).unwrap();
+        assert_eq!(rows[1].steer_kind.as_deref(), Some("native_prompt"));
+        assert_eq!(rows[1].steer_state.as_deref(), Some("sending"));
+        assert!(rows[1].steer_consumed_at.is_none());
+
+        // 消费：kind 沿用（COALESCE），只改状态与送达时刻
+        store
+            .set_message_steer(steered, None, "consumed", Some("2026-12-27T06:12:30+00:00"))
+            .unwrap();
+        let rows = store.thread_messages("th-steer", 100).unwrap();
+        assert_eq!(rows[1].steer_kind.as_deref(), Some("native_prompt"));
+        assert_eq!(rows[1].steer_state.as_deref(), Some("consumed"));
+        assert_eq!(
+            rows[1].steer_consumed_at.as_deref(),
+            Some("2026-12-27T06:12:30+00:00")
+        );
+        // 普通提问不受影响
+        assert_eq!(plain, rows[0].id);
+        assert!(rows[0].steer_kind.is_none());
+    }
+
+    /// 迁移幂等：老库（无 steer_* 列）打开时补列，重复打开不报错。
+    #[test]
+    fn steer_columns_migration_is_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("index.sqlite");
+        {
+            let store = Store::open(&path).expect("open store");
+            store
+                .append_chat_message("th-mig", "user", "迁移前就有的行", "t", None, "", None)
+                .unwrap();
+        }
+        // 第二次打开会再跑一遍迁移（ALTER 重复执行必须静默失败）
+        let store = Store::open(&path).expect("reopen store");
+        let rows = store.thread_messages("th-mig", 10).unwrap();
+        assert_eq!(rows.len(), 1, "迁移不得丢旧行");
+        assert!(rows[0].steer_kind.is_none());
+        // 补列后仍可写入插话标记
+        store
+            .set_message_steer(rows[0].id, Some("queue_turn"), "queued", None)
+            .unwrap();
+        assert_eq!(
+            store.thread_messages("th-mig", 10).unwrap()[0].steer_state.as_deref(),
+            Some("queued")
+        );
     }
 
     #[test]

@@ -573,6 +573,9 @@ mod tests {
             thinking: String::new(),
             blocks: Vec::new(),
             duration_ms: None,
+            steer_kind: None,
+            steer_state: None,
+            steer_consumed_at: None,
         }
     }
 

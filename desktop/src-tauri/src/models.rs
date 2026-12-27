@@ -183,6 +183,15 @@ pub struct ChatMessage {
     /// 助手回合耗时（毫秒；收束时写入；旧消息/null → 前端省略耗时）
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// 插话投递方式（queue_turn/native_steer/native_prompt）；None=普通提问
+    #[serde(default)]
+    pub steer_kind: Option<String>,
+    /// 插话状态（queued/sending/consumed/dispatched）；None=普通提问
+    #[serde(default)]
+    pub steer_state: Option<String>,
+    /// 插话被 agent 接收的时刻（ISO）；None=尚未送达
+    #[serde(default)]
+    pub steer_consumed_at: Option<String>,
 }
 
 /// models.SessionFilter

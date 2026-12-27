@@ -2637,11 +2637,40 @@ impl ChatManager {
     }
 
     fn mark_steer_consumed(&self, thread_id: &str, steer_id: &str) {
+        // 取出队列项（remove 之后内存里就没了）：落库「已被 agent 接收」+ 接收时刻。
+        // 消费后队列卡消失，若不落库这条插话就彻底无痕——用户看不出它是否进入 agent。
+        let consumed = {
+            let map = self.steers.lock().unwrap();
+            map.get(thread_id)
+                .and_then(|list| list.iter().find(|item| item.id == steer_id))
+                .cloned()
+        };
         if self.remove_steer_item(thread_id, steer_id) {
+            if let Some(item) = consumed.as_ref() {
+                self.persist_steer_state(item, "consumed", Some(&crate::store::utc_now()));
+            }
             crate::logging::info(&format!(
                 "chat steer consumed: thread={thread_id} steer={steer_id}"
             ));
             self.emit_steer_update(thread_id);
+        }
+    }
+
+    /// 把插话状态落库（前端据此显示「插话」徽标、投递方式与送达时间）。
+    fn persist_steer_state(&self, item: &SteerItem, state: &str, consumed_at: Option<&str>) {
+        let Some(message_id) = item.message_id else {
+            return;
+        };
+        if let Err(error) = self.store.set_message_steer(
+            message_id,
+            Some(item.kind.as_str()),
+            state,
+            consumed_at,
+        ) {
+            crate::logging::warn(&format!(
+                "chat steer state persist failed: thread={} steer={} err={error}",
+                item.thread_id, item.id
+            ));
         }
     }
 
@@ -2750,6 +2779,8 @@ impl ChatManager {
             message_id: Some(message_id),
         };
         self.put_steer_item(item.clone());
+        // 落库插话标记（此刻只是排队，尚未确定投递方式）
+        self.persist_steer_state(&item, "queued", None);
 
         let busy = self.active_turn_for(thread_id).is_some();
         let mut client = self
@@ -2781,7 +2812,8 @@ impl ChatManager {
                         let mut updated = item.clone();
                         updated.kind = "native_steer".to_string();
                         updated.state = "sending".to_string();
-                        self.put_steer_item(updated);
+                        self.put_steer_item(updated.clone());
+                        self.persist_steer_state(&updated, "sending", None);
                         let manager = self.arc();
                         tokio::spawn(async move {
                             manager.run_codebuddy_steer(client, item).await;
@@ -2791,7 +2823,8 @@ impl ChatManager {
                         let mut updated = item.clone();
                         updated.kind = "native_prompt".to_string();
                         updated.state = "sending".to_string();
-                        self.put_steer_item(updated);
+                        self.put_steer_item(updated.clone());
+                        self.persist_steer_state(&updated, "sending", None);
                         let manager = self.arc();
                         tokio::spawn(async move {
                             manager.run_concurrent_prompt_steer(client, item).await;
@@ -2890,7 +2923,9 @@ impl ChatManager {
         let mut fallback = item.clone();
         fallback.kind = "queue_turn".to_string();
         fallback.state = "queued".to_string();
-        self.put_steer_item(fallback);
+        self.put_steer_item(fallback.clone());
+        // 回退到本地排队：落库状态随之回退（不谎称已发给 agent）
+        self.persist_steer_state(&fallback, "queued", None);
         self.emit_steer_update(&item.thread_id);
         self.drain_local_steers(&item.thread_id);
     }
@@ -2961,6 +2996,8 @@ impl ChatManager {
             for mut item in items {
                 item.kind = "queue_turn".to_string();
                 item.state = "queued".to_string();
+                // 回退为排队：落库状态同步回退
+                self.persist_steer_state(&item, "queued", None);
                 self.put_steer_item(item);
             }
             self.emit_steer_update(thread_id);
@@ -2987,6 +3024,11 @@ impl ChatManager {
         }
         let prompt = texts.join("\n\n");
         let task_id = self.start_turn_with_options(thread_id, &prompt, &atts, false)?;
+        // 回合确实起动了才落库 dispatched（前端据此显示「已作为下一轮发出」）；
+        // 起失败会走 drain_local_steers 的回退分支把状态写回 queued，不谎报已发出。
+        for item in items {
+            self.persist_steer_state(item, "dispatched", None);
+        }
         crate::logging::info(&format!(
             "chat steer queue dispatched: thread={thread_id} count={} task={task_id}",
             items.len()
@@ -5143,6 +5185,138 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// 插话标记落库（manager 级）：send_steer 落 queued，消费后落 consumed + 送达时刻。
+    /// 这条链路对应用户的真实困惑「插话到底有没有进 agent」——没有落库标记就无从判断。
+    #[tokio::test]
+    async fn steer_state_is_persisted_from_queue_to_consumed() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let thread = crate::models::ChatThread {
+            id: "th-steer".to_string(),
+            source: "minimax-code".to_string(),
+            title: "插话落库".to_string(),
+            workdir: "/tmp".to_string(),
+            created_at: "2026-12-27T05:20:00+00:00".to_string(),
+            updated_at: "2026-12-27T05:20:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
+        };
+        manager.store.create_thread(&thread).unwrap();
+
+        manager
+            .send_steer(&thread.id, "插话内容", &[])
+            .await
+            .expect("send_steer");
+
+        // 插话行落库即带标记：投递方式 queue_turn；状态取决于是否立刻被发出
+        // （线程空闲时直接作为新回合发出 → dispatched；忙碌时留在队列 → queued）
+        let rows = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let row = rows
+            .iter()
+            .find(|m| m.role == "user" && m.text == "插话内容")
+            .expect("插话应已落库");
+        let message_id = row.id;
+        assert_eq!(row.steer_kind.as_deref(), Some("queue_turn"));
+        assert!(
+            matches!(row.steer_state.as_deref(), Some("queued") | Some("dispatched")),
+            "插话状态应为 queued/dispatched，实际 {:?}",
+            row.steer_state
+        );
+        assert!(row.steer_consumed_at.is_none(), "尚未送达，不应有送达时刻");
+
+        // 模拟 agent 消费回执：状态落 consumed + 送达时刻（队列项同时从内存移除）
+        let item = SteerItem {
+            id: "steer-consume-probe".to_string(),
+            thread_id: thread.id.clone(),
+            text: "插话内容".to_string(),
+            attachments: Vec::new(),
+            state: "sending".to_string(),
+            kind: "native_prompt".to_string(),
+            created_at: "2026-12-27T05:20:40+00:00".to_string(),
+            message_id: Some(message_id),
+        };
+        manager.put_steer_item(item);
+        manager.mark_steer_consumed(&thread.id, "steer-consume-probe");
+        let rows = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let row = rows.iter().find(|m| m.id == message_id).expect("插话行");
+        assert_eq!(row.steer_state.as_deref(), Some("consumed"));
+        assert!(
+            row.steer_consumed_at.is_some(),
+            "消费后必须落送达时刻，否则前端无从显示「已送达」"
+        );
+        assert!(manager.steers_for(&thread.id).is_empty(), "消费后队列应清空");
+    }
+
+    /// 回退路径：agent 不接受插话时退回本地排队，落库状态必须跟着回退（不谎称已发出）。
+    #[tokio::test]
+    async fn steer_fallback_resets_persisted_state_to_queued() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let thread = crate::models::ChatThread {
+            id: "th-fallback".to_string(),
+            source: "codebuddy".to_string(),
+            title: "插话回退".to_string(),
+            workdir: "/tmp".to_string(),
+            created_at: "2026-12-27T05:20:00+00:00".to_string(),
+            updated_at: "2026-12-27T05:20:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+            pinned: false,
+            emoji: None,
+        };
+        manager.store.create_thread(&thread).unwrap();
+        manager
+            .send_steer(&thread.id, "回退插话", &[])
+            .await
+            .expect("send_steer");
+        let rows = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let message_id = rows
+            .iter()
+            .find(|m| m.role == "user" && m.text == "回退插话")
+            .expect("插话应已落库")
+            .id;
+        // 模拟「已切到 native 投递方式」
+        manager
+            .store
+            .set_message_steer(message_id, Some("native_steer"), "sending", None)
+            .unwrap();
+        // agent 不接受 → 回退本地排队
+        let native = SteerItem {
+            id: "steer-fallback-probe".to_string(),
+            thread_id: thread.id.clone(),
+            text: "回退插话".to_string(),
+            attachments: Vec::new(),
+            state: "sending".to_string(),
+            kind: "native_steer".to_string(),
+            created_at: "2026-12-27T05:21:00+00:00".to_string(),
+            message_id: Some(message_id),
+        };
+        manager.enqueue_fallback_steer(&native);
+
+        let rows = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let row = rows.iter().find(|m| m.id == message_id).expect("插话行");
+        assert_eq!(row.steer_kind.as_deref(), Some("queue_turn"));
+        assert_eq!(row.steer_state.as_deref(), Some("queued"));
     }
 
     #[tokio::test]
