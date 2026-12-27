@@ -6501,7 +6501,38 @@ function renderSteerQueue() {
     const stateLabel = item.state === "queued" ? t("chat.steer_state_queued") : t("chat.steer_state_sending");
     card.append(element("span", "steer-state-chip", stateLabel));
     card.append(element("span", "steer-item-text", item.text || ""));
+    // 只有还没下发给 agent 的本地排队项才能撤回：已发出去了再"撤回"是撒谎。
+    if (item.kind === "queue_turn" && item.state === "queued") {
+      const recall = element("button", "steer-recall-btn");
+      recall.type = "button";
+      recall.title = t("chat.steer_recall_title");
+      recall.setAttribute("aria-label", t("chat.steer_recall_title"));
+      recall.append(iconNode("x"));
+      recall.addEventListener("click", () => recallSteer(item.id));
+      card.append(recall);
+    }
     host.append(card);
+  }
+}
+
+async function recallSteer(steerId) {
+  const threadId = chatState.activeThreadId;
+  if (!threadId) return;
+  try {
+    const result = await api("/api/chat/steer/recall", {
+      method: "POST",
+      body: JSON.stringify({ thread_id: threadId, steer_id: steerId }),
+    });
+    if (!chatState.steers) chatState.steers = {};
+    chatState.steers[threadId] = Array.isArray(result.steers) ? result.steers : [];
+    if (chatState.activeThreadId === threadId) renderSteerQueue();
+    // 撤回连带删掉了已落库的用户行：消息流要重拉，否则那条"说过但没发"的话还留在历史里
+    if (chatState.activeThreadId === threadId && chatState.mode === "thread") {
+      selectThread(threadId).catch(() => {});
+    }
+    showToast(t("chat.steer_recalled"));
+  } catch (error) {
+    showToast(error.payload?.message ? tb(error.payload.message) : t("chat.steer_recall_failed"));
   }
 }
 

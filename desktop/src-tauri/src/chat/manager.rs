@@ -2558,6 +2558,55 @@ impl ChatManager {
 
     // ---- ACP 更新 / 审批 ----
 
+    /// 撤回插话队列里的一条消息（只限还没下发给 agent 的本地排队项）。
+    ///
+    /// kind 判定很关键：
+    /// - "queue_turn"：还在本地排队，没交给 agent —— 可以撤回。
+    /// - "native_steer" / "native_prompt"：已经发给 agent 了 —— 撤回是撒谎，拒。
+    ///
+    /// 撤回时连带删掉 send_steer 早已落库的 user 行：那条消息若留在历史里，
+    /// 用户会看到"我说了这句话"，但 agent 根本没收到过。
+    pub fn recall_steer(
+        &self,
+        thread_id: &str,
+        steer_id: &str,
+    ) -> Result<Vec<SteerItem>, ChatError> {
+        self.get_thread(thread_id)?;
+        let recalled = {
+            let mut map = self.steers.lock().unwrap();
+            let Some(list) = map.get_mut(thread_id) else {
+                return Err(ChatError("steer not found".to_string()));
+            };
+            let Some(index) = list.iter().position(|item| item.id == steer_id) else {
+                return Err(ChatError("steer not found".to_string()));
+            };
+            if list[index].kind != "queue_turn" {
+                return Err(ChatError("steer already sent".to_string()));
+            }
+            let item = list.remove(index);
+            if list.is_empty() {
+                map.remove(thread_id);
+            }
+            item
+        };
+        if let Some(message_id) = recalled.message_id {
+            let deleted = self
+                .store
+                .delete_message(thread_id, message_id, &crate::store::utc_now())
+                .map_err(|error| ChatError(error.to_string()))?;
+            if deleted == 0 {
+                crate::logging::warn(&format!(
+                    "chat steer recall: user message row already gone: thread={thread_id} steer={steer_id} message={message_id}"
+                ));
+            }
+        }
+        crate::logging::info(&format!(
+            "chat steer recalled: thread={thread_id} steer={steer_id}"
+        ));
+        self.emit_steer_update(thread_id);
+        Ok(self.steers_for(thread_id))
+    }
+
     pub fn steers_for(&self, thread_id: &str) -> Vec<SteerItem> {
         self.steers
             .lock()

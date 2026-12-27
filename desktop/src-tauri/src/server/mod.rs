@@ -213,6 +213,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/projects/worktree/remove", post(projects_api::remove_worktree))
         .route("/api/chat/steer", post(chat_api::chat_steer))
         .route("/api/chat/steers", get(chat_api::chat_steers))
+        .route("/api/chat/steer/recall", post(chat_api::chat_steer_recall))
         .route("/", get(embed::index))
         .route("/styles.css", get(embed::styles_css))
         .route("/app.js", get(embed::app_js))
@@ -2271,6 +2272,133 @@ for line in sys.stdin:
         assert!(s_k2["active_task_id"].is_null(), "kimi 排队续回合应真正完成收束");
         let (_, s_k) = c.get(&format!("/api/chat/steers?thread_id={tid_k}")).await;
         assert_eq!(s_k["steers"].as_array().unwrap().len(), 0);
+    }
+
+    /// 撤回插话队列里的一条消息：队列少一条、已落库的用户行也跟着删掉，
+    /// 且已发给 agent 的（kind=native_steer）不允许撤回。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_recall_removes_queued_item_and_its_persisted_user_row() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let script = write_steer_fake_agent(base.path());
+        let bin = base.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["kimi", "claude", "codebuddy", "claude-agent-acp"] {
+            std::fs::copy(&script, bin.join(name)).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        rt.chat.as_ref().unwrap().test_acp_override.lock().unwrap().replace(vec![script.to_string_lossy().into_owned()]);
+
+        // kimi-code 不支持并发 prompt → 插话走本地排队（kind=queue_turn），可撤回
+        let proj = base.path().join("proj-recall");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tid = start_steer_thread(&c, "kimi-code", &proj, "CASE_KIMI_SLOW").await;
+
+        // 排两条，主回合未结束 → 都留在本地队列
+        c.post("/api/chat/steer", serde_json::json!({ "thread_id": tid, "prompt": "RECALL_ME_A" })).await;
+        let (status, body) = c.post("/api/chat/steer", serde_json::json!({ "thread_id": tid, "prompt": "KEEP_ME_B" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["steers"].as_array().unwrap().len(), 2, "两条都应排队中");
+        let items = body["steers"].as_array().unwrap();
+        assert_eq!(items[0]["kind"], "queue_turn", "kimi 走本地排队: {body}");
+        let target_id = items[0]["id"].as_str().unwrap().to_string();
+        let target_message_id = items[0]["message_id"].as_i64().unwrap();
+
+        // 撤回第一条
+        let (status, recalled) = c
+            .post(
+                "/api/chat/steer/recall",
+                serde_json::json!({ "thread_id": tid, "steer_id": target_id }),
+            )
+            .await;
+        assert_eq!(status, 200, "{recalled}");
+        let left = recalled["steers"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "撤回后队列应只剩一条: {recalled}");
+        assert_eq!(left[0]["text"], "KEEP_ME_B", "撤回的应是指定那条: {recalled}");
+
+        // 已落库的用户行必须跟着删：否则历史里留着"说过但没发"的话
+        let (_, detail) = c.get(&format!("/api/chat/thread?id={tid}")).await;
+        let msgs = detail["messages"].as_array().unwrap();
+        assert!(
+            !msgs.iter().any(|m| m["id"].as_i64() == Some(target_message_id)),
+            "撤回后已落库的用户行必须删除: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m["text"] == "RECALL_ME_A"),
+            "撤回的消息不应残留在历史里: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["text"] == "KEEP_ME_B"),
+            "未撤回的那条用户行应保留: {msgs:?}"
+        );
+
+        // 撤回不存在的 steer → 409 + 稳定错误码
+        let (status, missing) = c
+            .post(
+                "/api/chat/steer/recall",
+                serde_json::json!({ "thread_id": tid, "steer_id": "no-such-steer" }),
+            )
+            .await;
+        assert_eq!(status, 409, "{missing}");
+        assert_eq!(missing["code"], "steer_not_found", "{missing}");
+    }
+
+    /// 已发给 agent 的插话（kind=native_steer）不允许撤回——撤回是撒谎。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_recall_rejects_already_sent_steer() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let script = write_steer_fake_agent(base.path());
+        let bin = base.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["kimi", "claude", "codebuddy", "claude-agent-acp"] {
+            std::fs::copy(&script, bin.join(name)).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        rt.chat.as_ref().unwrap().test_acp_override.lock().unwrap().replace(vec![script.to_string_lossy().into_owned()]);
+
+        // codebuddy 走原生 steer：插话已发给 agent
+        let proj = base.path().join("proj-recall-sent");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tid = start_steer_thread(&c, "codebuddy", &proj, "CASE_CB_SLOW").await;
+
+        let (status, body) = c
+            .post("/api/chat/steer", serde_json::json!({ "thread_id": tid, "prompt": "ALREADY_SENT" }))
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["steers"][0]["kind"], "native_steer", "codebuddy 走原生 steer: {body}");
+        let sent_id = body["steers"][0]["id"].as_str().unwrap().to_string();
+
+        let (status, refused) = c
+            .post(
+                "/api/chat/steer/recall",
+                serde_json::json!({ "thread_id": tid, "steer_id": sent_id }),
+            )
+            .await;
+        assert_eq!(status, 409, "已发给 agent 的插话不得撤回: {refused}");
+        assert_eq!(refused["code"], "steer_already_sent", "{refused}");
     }
 
     #[cfg(unix)]

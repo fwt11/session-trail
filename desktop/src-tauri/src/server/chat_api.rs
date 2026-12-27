@@ -39,6 +39,8 @@ pub(super) fn chat_error(message: &str) -> Response {
 fn error_code_for(message: &str) -> Option<&'static str> {
     match message {
         "thread not found" => Some("thread_not_found"),
+        "steer not found" => Some("steer_not_found"),
+        "steer already sent" => Some("steer_already_sent"),
         "attachment not found" => Some("attachment_not_found"),
         "workdir does not exist" => Some("workdir_missing"),
         "session not found" => Some("session_not_found"),
@@ -653,6 +655,33 @@ pub async fn chat_steers(
     let mut response = Json(serde_json::json!({ "steers": value, "active_task_id": active_task_id })).into_response();
     super::embed::apply_security_headers(response.headers_mut());
     response
+}
+
+/// POST /api/chat/steer/recall {thread_id, steer_id}：撤回插话队列里的一条消息。
+/// 只允许撤回还没下发给 agent 的本地排队项；已发出的返回 409（steer already sent）。
+pub async fn chat_steer_recall(
+    State(state): State<SharedState>,
+    body: axum::extract::Json<Value>,
+) -> Response {
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return chat_unavailable();
+    };
+    let Ok(payload) = payload_object(&body) else {
+        return invalid_request();
+    };
+    let Ok(thread_id) = str_field(payload, "thread_id", 128) else {
+        return invalid_request();
+    };
+    let Ok(steer_id) = str_field(payload, "steer_id", 128) else {
+        return invalid_request();
+    };
+    match chat.recall_steer(&thread_id, &steer_id) {
+        Ok(steers) => {
+            let value = serde_json::to_value(steers).unwrap_or(Value::Array(Vec::new()));
+            json_response(serde_json::json!({ "steers": value }))
+        }
+        Err(error) => chat_error(&error.to_string()),
+    }
 }
 
 /// POST /api/chat/cancel

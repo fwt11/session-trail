@@ -1440,6 +1440,34 @@ impl Store {
         Ok(())
     }
 
+    /// 删除单条消息（撤回插话队列用）：只删这一行，不动其后的消息。
+    /// 与 delete_messages_from 的区别：后者是"回滚重问"，会连带清掉后续回答。
+    pub fn delete_message(
+        &self,
+        thread_id: &str,
+        message_id: i64,
+        updated_at: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        let deleted = transaction.execute(
+            "DELETE FROM chat_messages WHERE thread_id=? AND id=?",
+            params_from_iter([
+                SqlValue::from(thread_id.to_string()),
+                SqlValue::from(message_id),
+            ]),
+        )?;
+        transaction.execute(
+            "UPDATE chat_threads SET updated_at=? WHERE id=?",
+            params_from_iter([
+                SqlValue::from(updated_at.to_string()),
+                SqlValue::from(thread_id.to_string()),
+            ]),
+        )?;
+        transaction.commit()?;
+        Ok(deleted)
+    }
+
     /// store.delete_messages_from：删除该消息及其后全部消息
     pub fn delete_messages_from(
         &self,
