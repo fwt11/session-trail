@@ -6942,7 +6942,127 @@ async function openSettings() {
   await refreshMaintenance();
   const settings = await api("/api/settings").catch(() => ({}));
   document.getElementById("settings-interval").value = settings.scan_interval_secs || 300;
+  renderFontSettings();
 }
+
+
+// ---- 字体四路分离 + 字号档位（P1-4）----
+// UI / 正文 / 代码 / 等宽 各自独立，全局字号五档。
+// 属纯展示偏好 → 存前端 localStorage（与主题/语言同一取舍，见 settings.rs 头部约定），
+// 不动 /api/settings 契约，Python 版零改动天然同构。
+const FONT_KEY = "session-trail.fonts";
+const FONT_STACKS = {
+  system: 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+  sans: '"Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif',
+  serif: '"Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", serif',
+  mono: '"JetBrains Mono", "Cascadia Mono", "SFMono-Regular", monospace',
+};
+const FONT_SCALES = [
+  { value: 0.9, key: "settings.font_scale_xs" },
+  { value: 0.95, key: "settings.font_scale_sm" },
+  { value: 1, key: "settings.font_scale_md" },
+  { value: 1.1, key: "settings.font_scale_lg" },
+  { value: 1.25, key: "settings.font_scale_xl" },
+];
+const DEFAULT_FONTS = { ui: "sans", body: "sans", code: "mono", mono: "mono", scale: 1 };
+
+function loadFonts() {
+  const fallback = { ...DEFAULT_FONTS };
+  try {
+    const raw = localStorage.getItem(FONT_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) || {};
+    const pick = (key) => (Object.prototype.hasOwnProperty.call(FONT_STACKS, parsed[key]) ? parsed[key] : fallback[key]);
+    const scale = Number(parsed.scale);
+    return {
+      ui: pick("ui"),
+      body: pick("body"),
+      code: pick("code"),
+      mono: pick("mono"),
+      scale: FONT_SCALES.some((step) => step.value === scale) ? scale : fallback.scale,
+    };
+  } catch (error) {
+    return fallback;
+  }
+}
+
+function applyFonts(fonts) {
+  const root = document.documentElement;
+  root.style.setProperty("--font-ui", FONT_STACKS[fonts.ui] || FONT_STACKS.sans);
+  root.style.setProperty("--font-body", FONT_STACKS[fonts.body] || FONT_STACKS.sans);
+  root.style.setProperty("--font-code", FONT_STACKS[fonts.code] || FONT_STACKS.mono);
+  root.style.setProperty("--font-mono", FONT_STACKS[fonts.mono] || FONT_STACKS.mono);
+  root.style.setProperty("--font-scale", String(fonts.scale));
+}
+
+function saveFonts(fonts) {
+  try {
+    localStorage.setItem(FONT_KEY, JSON.stringify(fonts));
+  } catch (error) { /* 隐私模式：仅本次会话生效 */ }
+}
+
+// 设置弹窗里的四路字族下拉 + 五档字号
+function renderFontSettings() {
+  const fonts = loadFonts();
+  const routes = [
+    ["settings-font-ui", "ui"],
+    ["settings-font-body", "body"],
+    ["settings-font-code", "code"],
+    ["settings-font-mono", "mono"],
+  ];
+  for (const [id, route] of routes) {
+    const select = document.getElementById(id);
+    if (!select) continue;
+    if (!select.options.length) {
+      for (const key of Object.keys(FONT_STACKS)) {
+        const option = element("option", "", t("settings.font_opt_" + key));
+        option.value = key;
+        select.append(option);
+      }
+    }
+    select.value = fonts[route];
+  }
+  const scaleHost = document.getElementById("settings-font-scale");
+  if (scaleHost) {
+    scaleHost.replaceChildren();
+    for (const step of FONT_SCALES) {
+      const button = element("button", "font-scale-option", t(step.key));
+      button.type = "button";
+      button.dataset.scale = String(step.value);
+      button.setAttribute("role", "radio");
+      button.setAttribute("aria-checked", String(step.value === fonts.scale));
+      button.classList.toggle("is-active", step.value === fonts.scale);
+      button.addEventListener("click", () => {
+        const next = loadFonts();
+        next.scale = step.value;
+        applyFonts(next);
+        saveFonts(next);
+        renderFontSettings();
+      });
+      scaleHost.append(button);
+    }
+  }
+}
+
+function bindFontSettings() {
+  const routes = [
+    ["settings-font-ui", "ui"],
+    ["settings-font-body", "body"],
+    ["settings-font-code", "code"],
+    ["settings-font-mono", "mono"],
+  ];
+  for (const [id, route] of routes) {
+    const select = document.getElementById(id);
+    if (!select) continue;
+    select.addEventListener("change", () => {
+      const next = loadFonts();
+      next[route] = select.value;
+      applyFonts(next);
+      saveFonts(next);
+    });
+  }
+}
+
 
 async function openPath(target) {
   try {
@@ -6985,6 +7105,8 @@ function cycleTheme() {
 }
 
 async function initialize() {
+  // 字体与字号（P1-4）：尽早套用，避免首帧用默认字族闪一下
+  applyFonts(loadFonts());
   const params = new URLSearchParams(window.location.search);
   const urlKey = params.get("key");
   if (urlKey) sessionStorage.setItem("session-trail-key", urlKey);
@@ -7001,6 +7123,7 @@ async function initialize() {
   bindControls();
   // 设置页（阶段 2）
   document.getElementById("settings-button").addEventListener("click", openSettings);
+  bindFontSettings();
   document.getElementById("settings-close").addEventListener("click", () => {
     document.getElementById("settings-dialog").close();
   });

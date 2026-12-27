@@ -399,6 +399,25 @@
       </label>
       <button id="settings-save" class="button button-dark" type="button" data-i18n="settings.save">保存设置</button>
     </section>
+    <section class="settings-section" id="settings-fonts-section">
+      <h3 class="section-title" data-i18n="settings.fonts">字体与字号</h3>
+      <label class="field"><span data-i18n="settings.font_ui">界面字体</span>
+        <select id="settings-font-ui" class="font-select"></select>
+      </label>
+      <label class="field"><span data-i18n="settings.font_body">正文字体</span>
+        <select id="settings-font-body" class="font-select"></select>
+      </label>
+      <label class="field"><span data-i18n="settings.font_code">代码字体</span>
+        <select id="settings-font-code" class="font-select"></select>
+      </label>
+      <label class="field"><span data-i18n="settings.font_mono">等宽字体</span>
+        <select id="settings-font-mono" class="font-select"></select>
+      </label>
+      <div class="field">
+        <span data-i18n="settings.font_scale">字号</span>
+        <div id="settings-font-scale" class="font-scale" role="radiogroup" aria-label="字号"></div>
+      </div>
+    </section>
     <section class="settings-section">
       <h3 class="section-title" data-i18n="settings.maintenance">索引维护</h3>
       <p id="maintenance-stats" class="settings-stats"></p>
