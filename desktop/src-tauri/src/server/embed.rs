@@ -46,7 +46,10 @@ pub async fn i18n_js() -> Response {
 /// `script-src 'self'` 拦死（2026-12-27 修复）；哈希按字节计算，改动那段脚本
 /// 必须同步更新本常量与 `src/session_trail/server.py` 的同名字面量——
 /// `server/mod.rs` 的守卫单测会在漂移时变红。
-pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'sha256-Jcywm8jb8fj097iNiiuPXDTj/5GbjGqImBngS0fdkAE='; base-uri 'none'; frame-ancestors 'none'";
+///
+/// `img-src` 含 `blob:`：附件缩略图（object URL）与消息里的图片（带 key 头取回后
+/// 转 blob）都要用它——不放行的话图片会被 CSP 拦掉、只留一个碎图标。
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self' 'sha256-Jcywm8jb8fj097iNiiuPXDTj/5GbjGqImBngS0fdkAE='; base-uri 'none'; frame-ancestors 'none'";
 
 pub async fn favicon_png() -> Response {
     serve_file("favicon.png", "image/png", false)

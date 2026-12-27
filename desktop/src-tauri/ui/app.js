@@ -2420,6 +2420,7 @@ function setChatMode(mode) {
     document.getElementById("chat-title").textContent = t("chat.title");
     document.getElementById("chat-context").textContent = "";
     document.getElementById("chat-messages").replaceChildren();
+    releaseMessageImageUrls(); // 旧消息的图片 blob URL 回收
     document.getElementById("chat-messages").dataset.threadId = "";
     for (const item of document.querySelectorAll(".thread-item")) item.classList.remove("is-active");
     chatState.thoughtNode = null;
@@ -5718,14 +5719,18 @@ function renderAttachList() {
   wrap.hidden = !chatState.attachments.length;
   chatState.attachments.forEach((att, index) => {
     const chip = element("span", "attach-chip");
-    chip.append(
-      iconSpan(att.kind === "path" ? "link" : "file", "attach-icon"),
-      element("span", "attach-name", att.name),
-    );
+    const thumb = attachmentThumbnail(att);
+    if (thumb) {
+      chip.append(thumb);
+    } else {
+      chip.append(iconSpan(att.kind === "path" ? "link" : "file", "attach-icon"));
+    }
+    chip.append(element("span", "attach-name", att.name));
     const remove = element("button", "attach-remove", "×");
     remove.type = "button";
     remove.title = t("chat.attach_remove");
     remove.addEventListener("click", () => {
+      releaseAttachment(att);
       chatState.attachments.splice(index, 1);
       renderAttachList();
     });
@@ -5733,6 +5738,30 @@ function renderAttachList() {
     wrap.append(chip);
   });
   saveComposerDraft();
+}
+
+// 图片附件给缩略图（拖入与粘贴一视同仁）；非图片仍用文件图标。
+// 缩略图走 object URL：不复制整张图进内存，附件移除时回收。
+function attachmentThumbnail(att) {
+  if (att.kind !== "upload" || !att.file) return null;
+  if (!String(att.mime || "").startsWith("image/")) return null;
+  if (!att.objectUrl) att.objectUrl = URL.createObjectURL(att.file);
+  const img = document.createElement("img");
+  img.className = "attach-thumb";
+  img.alt = att.name;
+  img.src = att.objectUrl;
+  return img;
+}
+
+function releaseAttachment(att) {
+  if (att && att.objectUrl) {
+    URL.revokeObjectURL(att.objectUrl);
+    att.objectUrl = null;
+  }
+}
+
+function releaseAttachments(list) {
+  (list || []).forEach(releaseAttachment);
 }
 
 function addPathAttachment(path, name) {
@@ -5746,6 +5775,7 @@ function addPathAttachment(path, name) {
 }
 
 function addContentAttachments(files) {
+  const accepted = [];
   for (const file of files) {
     if (chatState.attachments.length >= 8) {
       showToast(t("chat.attach_too_many"));
@@ -5756,8 +5786,47 @@ function addContentAttachments(files) {
       continue;
     }
     chatState.attachments.push({ kind: "upload", name: file.name, mime: file.type || "", file });
+    accepted.push(file);
   }
   renderAttachList();
+  return accepted;
+}
+
+// 剪贴板图片 → File[]。
+// Chromium 粘贴剪贴板里的图片时 clipboardData.files 通常是空的，
+// 只有 items 里带 image/* 项（getAsFile 才有内容）—— 两条路都试。
+function collectClipboardImages(clipboardData) {
+  const out = [];
+  for (const item of Array.from(clipboardData?.items || [])) {
+    if (item.kind !== "file") continue;
+    if (!String(item.type || "").startsWith("image/")) continue;
+    const file = item.getAsFile ? item.getAsFile() : null;
+    if (file) out.push(file);
+  }
+  if (!out.length) {
+    for (const file of Array.from(clipboardData?.files || [])) {
+      if (String(file.type || "").startsWith("image/")) out.push(file);
+    }
+  }
+  return out;
+}
+
+// 剪贴板图片没有真实文件名（多半叫 image.png）：给个能认出来的名字，
+// 否则 agent 那边看到的是一排同名的 image.png，分不清哪张是哪张。
+let clipboardImageSeq = 0;
+function nameClipboardImage(file) {
+  const subtype = String(file.type || "").split("/")[1] || "png";
+  const ext = subtype.replace(/[^A-Za-z0-9]/g, "").slice(0, 5) || "png";
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  clipboardImageSeq += 1;
+  const name = `pasted-${stamp}-${clipboardImageSeq}.${ext}`;
+  try {
+    return new File([file], name, { type: file.type, lastModified: now.getTime() });
+  } catch (error) {
+    return file;
+  }
 }
 
 // file:// 地址 → 本机绝对路径；其他 scheme 或无路径返回 null。
@@ -5814,10 +5883,18 @@ function collectDroppedItems(dataTransfer) {
 }
 
 function addDroppedItems({ files, paths, folders }) {
-  for (const path of paths) addPathAttachment(path);
-  addContentAttachments(files);
+  const accepted = addContentAttachments(files);
+  // Chrome 拖入文件时，同一批文件既在 items(File) 里、也在 uri-list(file:// 路径) 里，
+  // 两边都收会变成「一个文件两个附件」。图片我们已经收下内容（还能出缩略图），
+  // 就不再重复收路径引用；超大文件被拒收时仍保留路径引用，避免附件凭空消失。
+  const uploadedNames = new Set(accepted.map((file) => file.name));
+  const keptPaths = paths.filter((path) => {
+    const base = path.split("/").pop() || "";
+    return !uploadedNames.has(base);
+  });
+  for (const path of keptPaths) addPathAttachment(path);
   if (folders) showToast(t("chat.attach_folder_unsupported"));
-  else if (!files.length && !paths.length && !window.__sessionTrailNativeDnd) {
+  else if (!accepted.length && !keptPaths.length && !window.__sessionTrailNativeDnd) {
     showToast(t("chat.attach_drop_unreadable"));
   }
 }
@@ -5842,6 +5919,43 @@ function readUploadAttachment(att) {
   });
 }
 
+// 消息里的图片：/api/chat/file 走鉴权，而 <img> 标签带不了 key 头
+// （直连 src 永远是 403，图片一直是坏图）→ 带 key 取回后转 blob URL。
+// 按 rel 缓存，避免消息流重绘时反复下载；超出上限就回收最旧的。
+const messageImageUrls = new Map();
+const MESSAGE_IMAGE_CACHE_MAX = 60;
+
+async function loadAttachmentImage(rel, img) {
+  const cached = messageImageUrls.get(rel);
+  if (cached) {
+    img.src = cached;
+    return;
+  }
+  try {
+    const response = await fetch(`/api/chat/file?name=${encodeURIComponent(rel)}`, {
+      headers: { "X-Session-Trail-Key": apiKey },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    messageImageUrls.set(rel, url);
+    while (messageImageUrls.size > MESSAGE_IMAGE_CACHE_MAX) {
+      const oldest = messageImageUrls.keys().next().value;
+      URL.revokeObjectURL(messageImageUrls.get(oldest));
+      messageImageUrls.delete(oldest);
+    }
+    img.src = url;
+  } catch (error) {
+    img.classList.add("is-broken");
+    img.title = t("chat.attachment_failed");
+  }
+}
+
+function releaseMessageImageUrls() {
+  for (const url of messageImageUrls.values()) URL.revokeObjectURL(url);
+  messageImageUrls.clear();
+}
+
 function renderMessageAttachments(parent, attachments, { previewByUrl = false } = {}) {
   if (!attachments || !attachments.length) return;
   const box = element("div", "chat-msg-attachments");
@@ -5850,7 +5964,11 @@ function renderMessageAttachments(parent, attachments, { previewByUrl = false } 
       const img = document.createElement("img");
       img.className = "chat-msg-image";
       img.alt = att.name;
-      img.src = previewByUrl ? `/api/chat/file?name=${encodeURIComponent(att.rel || "")}` : att.preview || "";
+      if (previewByUrl && att.rel) {
+        loadAttachmentImage(att.rel, img);
+      } else {
+        img.src = att.preview || "";
+      }
       box.append(img);
     } else {
       const chip = element("span", "attach-chip");
@@ -6021,6 +6139,7 @@ function restoreComposerDraft() {
   if (!input) return;
   const draft = chatState.activeThreadId ? chatState.drafts[chatState.activeThreadId] : null;
   input.value = draft ? draft.text : "";
+  releaseAttachments(chatState.attachments);
   chatState.attachments = draft ? draft.attachments.slice() : [];
   renderAttachList();
 }
@@ -6771,6 +6890,7 @@ async function sendSteerPrompt(prompt) {
   }
   const savedAtt = chatState.attachments.slice();
   input.value = "";
+  releaseAttachments(chatState.attachments);
   chatState.attachments = [];
   renderAttachList();
   try {
@@ -6836,6 +6956,7 @@ async function sendPrompt() {
   container.append(bubble);
   container.scrollTop = container.scrollHeight;
   input.value = "";
+  releaseAttachments(chatState.attachments);
   chatState.attachments = [];
   renderAttachList();
   showTypingIndicator();
@@ -7339,6 +7460,16 @@ function bindControls() {
   });
   const input = document.getElementById("chat-input");
   input.addEventListener("paste", (event) => {
+    // 剪贴板里的图片（截屏、网页图片复制）只出现在 clipboardData.items 里，
+    // clipboardData.files 往往是空的 —— 只读 files 会让粘贴静默失败。
+    const images = collectClipboardImages(event.clipboardData);
+    if (images.length) {
+      event.preventDefault();
+      const named = images.map(nameClipboardImage);
+      addContentAttachments(named);
+      showToast(t("chat.paste_image_added", { n: String(named.length) }));
+      return;
+    }
     const files = [...(event.clipboardData?.files || [])];
     if (files.length) {
       event.preventDefault();
