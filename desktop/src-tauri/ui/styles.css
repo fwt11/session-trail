@@ -2030,7 +2030,6 @@ div.hidden-main { cursor: default; }
 .onboard-note { margin: 14px 0 0; color: var(--muted); font-size: calc(12px * var(--font-scale)); line-height: 1.7; }
 
 /* ---- 项目中心工作台（P0 项目列表 + 项目主页 + 记忆/任务）---- */
-.project-scope-hint { margin: 6px 4px 8px; color: var(--muted); font-size: calc(11px * var(--font-scale)); line-height: 1.5; }
 .project-add-button { margin-bottom: 8px; border-color: var(--forest); background: var(--forest); color: var(--accent-ink); }
 .project-add-button:hover:not(:disabled) { background: var(--forest-hover); color: var(--accent-ink); }
 .project-add-button .chat-new-plus { color: var(--accent-ink); }
@@ -2045,6 +2044,7 @@ div.hidden-main { cursor: default; }
 .project-item.is-active .project-mark { background: var(--forest); color: var(--accent-ink); }
 .project-item.is-inbox .project-mark { background: transparent; border: 1px dashed var(--line); color: var(--muted); }
 .project-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+
 .project-title-row .thread-title { flex: 0 1 auto; }
 .project-branch {
   flex: none; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
