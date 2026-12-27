@@ -10,7 +10,7 @@
 //! 更新/权限/关闭经 mpsc 通道交 ChatManager 分发；权限决策经
 //! `reply_permission` 回写 stdin（绝不能阻塞读循环）。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,12 +42,27 @@ pub enum AcpPhase {
     Running,
     RequiresAction,
     Idle,
+    /// agent 明确报告「已无法再观察这项工作」（ACP v2 unknown 态）。
+    /// 它既不是 idle（工作可能还在跑），也不是 Unreported（agent 是主动说的）。
+    Unknown,
     Unreported,
 }
 
 impl Default for AcpPhase {
     fn default() -> Self {
         AcpPhase::Unreported
+    }
+}
+
+/// 协议态名称 → 相位。未知名字一律 None（由调用方决定是「未上报」还是别的）。
+/// unknown 是 v2 的显式态：必须单独认出来，不能混进 Unreported。
+fn phase_from_name(name: &str) -> Option<AcpPhase> {
+    match name {
+        "running" | "Running" => Some(AcpPhase::Running),
+        "requires_action" | "RequiresAction" => Some(AcpPhase::RequiresAction),
+        "idle" | "Idle" => Some(AcpPhase::Idle),
+        "unknown" | "Unknown" => Some(AcpPhase::Unknown),
+        _ => None,
     }
 }
 
@@ -154,23 +169,13 @@ fn parse_state_update(update: &Value) -> Option<(AcpPhase, Option<String>, Optio
     let state = update.get("state")?;
     let (phase, payload) = match state {
         Value::String(name) => (
-            match name.as_str() {
-                "running" => AcpPhase::Running,
-                "requires_action" => AcpPhase::RequiresAction,
-                "idle" => AcpPhase::Idle,
-                _ => AcpPhase::Unreported,
-            },
+            phase_from_name(name.as_str()).unwrap_or(AcpPhase::Unreported),
             update.clone(),
         ),
         Value::Object(map) => {
             // serde 外部标记枚举：{"Idle": {"stopReason": ..., "background": [...]}}
             let (name, body) = map.iter().next()?;
-            let phase = match name.as_str() {
-                "Running" | "running" => AcpPhase::Running,
-                "RequiresAction" | "requires_action" => AcpPhase::RequiresAction,
-                "Idle" | "idle" => AcpPhase::Idle,
-                _ => AcpPhase::Unreported,
-            };
+            let phase = phase_from_name(name.as_str()).unwrap_or(AcpPhase::Unreported);
             let mut body = body.clone();
             if !body.is_object() {
                 body = Value::Object(serde_json::Map::new());
@@ -262,6 +267,290 @@ fn parse_background_items(value: &Value) -> Option<Vec<AcpBackgroundItem>> {
         });
     }
     Some(items)
+}
+
+/// agent 登记的子会话（ACP v2 subagent_update）。
+///
+/// 子会话是「有自己 sessionId 的会话」：它的更新、工具调用、计划都是它自己的，
+/// 不能记到父会话头上——父子的 toolCallId 是各自作用域内的（规范：同名的
+/// `call_001` 在父会话和子会话里是两个不同的工具调用）。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AcpSubagent {
+    /// 子会话自己的 sessionId（连接内唯一）
+    pub session_id: String,
+    /// 直属父会话（外层 params.sessionId）；嵌套时是子会话的子会话
+    pub parent_session_id: String,
+    /// 父给子起的显示名（null = 清空，之后由客户端自己取兜底名）
+    pub title: Option<String>,
+    /// 父对子角色的描述
+    pub description: Option<String>,
+    /// 子会话的前台态：None = 没有已确认的状态（**不代表 idle**）
+    pub phase: Option<AcpPhase>,
+    pub stop_reason: Option<String>,
+    /// 子会话的工作目录（null = 继承父会话的）
+    pub cwd: Option<String>,
+    /// 附加目录（null = 继承父会话的；[] = 明确没有）
+    pub additional_directories: Option<Vec<String>>,
+    /// capabilities.cancel 是否为对象——规范里子会话唯一的能力
+    pub can_cancel: bool,
+    /// 子会话未收束的工具调用
+    pub tools: Vec<AcpBackgroundItem>,
+    /// 子会话自己上报的后台工作
+    pub background: Option<Vec<AcpBackgroundItem>>,
+    /// 子会话的助手正文（节选预览）
+    pub preview: String,
+    /// 子会话收到的会话间消息（父子互发）
+    pub messages: Vec<String>,
+    /// 子会话当前模式
+    pub current_mode_id: Option<String>,
+    /// 子会话上报的执行计划
+    pub plans: Vec<AcpPlan>,
+    /// 子会话上报的配置列表
+    pub config_options: Vec<Value>,
+    /// 子会话上报的上下文用量
+    pub usage: Option<AcpUsage>,
+    /// 子会话是否上报过状态（区分「没报过」与「报过 unknown」）
+    pub state_reported: bool,
+    /// 最近一次状态上报时刻
+    pub last_state_at: Option<String>,
+}
+
+/// subagent_update 的补丁：除 sessionId 外，**每个字段都是补丁**
+/// ——省略 = 不变，null = 清空，有值 = 整体替换（规范明写，不是增量合并）。
+#[derive(Clone, Debug, Default)]
+pub struct AcpSubagentPatch {
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub title: Option<Value>,
+    pub description: Option<Value>,
+    pub state: Option<Value>,
+    pub cwd: Option<Value>,
+    pub additional_directories: Option<Value>,
+    pub capabilities: Option<Value>,
+}
+
+/// 补丁里的字符串字段：null 清空，字符串整体替换，其它类型不动。
+fn patch_string(current: &mut Option<String>, value: &Value) {
+    match value {
+        Value::Null => *current = None,
+        Value::String(text) => *current = Some(text.clone()),
+        _ => {}
+    }
+}
+
+/// 补丁里的目录列表：null 清空（回到继承父会话），数组整体替换（不合并）。
+fn patch_directories(current: &mut Option<Vec<String>>, value: &Value) {
+    match value {
+        Value::Null => *current = None,
+        Value::Array(items) => {
+            *current = Some(
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(String::from))
+                    .collect(),
+            )
+        }
+        _ => {}
+    }
+}
+
+impl AcpSubagent {
+    /// 把 subagent_update 的补丁落到登记记录上。
+    pub fn apply_patch(&mut self, patch: &AcpSubagentPatch) {
+        if !patch.session_id.is_empty() {
+            self.session_id = patch.session_id.clone();
+        }
+        if !patch.parent_session_id.is_empty() {
+            self.parent_session_id = patch.parent_session_id.clone();
+        }
+        if let Some(value) = &patch.title {
+            patch_string(&mut self.title, value);
+        }
+        if let Some(value) = &patch.description {
+            patch_string(&mut self.description, value);
+        }
+        if let Some(value) = &patch.state {
+            self.apply_state_patch(value);
+        }
+        if let Some(value) = &patch.cwd {
+            patch_string(&mut self.cwd, value);
+        }
+        if let Some(value) = &patch.additional_directories {
+            patch_directories(&mut self.additional_directories, value);
+        }
+        if let Some(value) = &patch.capabilities {
+            self.apply_capabilities(value);
+        }
+    }
+
+    /// state 整体替换：字段内容是子会话 state_update 的同一份快照（去掉 sessionUpdate）。
+    /// 清空 = 「没有已确认的状态」，**不是** idle。
+    fn apply_state_patch(&mut self, value: &Value) {
+        match value {
+            Value::Null => {
+                self.phase = None;
+                self.stop_reason = None;
+            }
+            Value::String(name) => {
+                self.phase = phase_from_name(name);
+                self.stop_reason = None;
+            }
+            Value::Object(_) => {
+                self.phase = value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .and_then(phase_from_name);
+                self.stop_reason = value
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .map(|reason| reason.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+
+    /// capabilities 整体替换、**不合并**：省略或 null 的 cancel = 不支持。
+    /// 从未上报过 capabilities 的子会话：什么都不允许。
+    fn apply_capabilities(&mut self, value: &Value) {
+        match value {
+            Value::Null => self.can_cancel = false,
+            Value::Object(obj) => {
+                self.can_cancel = obj.get("cancel").is_some_and(|item| item.is_object());
+            }
+            _ => {}
+        }
+    }
+
+    /// 子会话的可读名字：父给的名字 → 会话 id。
+    pub fn display_name(&self) -> String {
+        self.title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| self.session_id.clone())
+    }
+}
+
+/// 解析 subagent_update：外层 sessionId 是父，update.sessionId 是子。
+/// 子会话 id 必填——没有它就无从登记。
+pub fn parse_subagent_update(
+    update: &Value,
+    parent_session_id: Option<&str>,
+) -> Option<AcpSubagentPatch> {
+    let session_id = update
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let mut patch = AcpSubagentPatch {
+        session_id,
+        parent_session_id: parent_session_id.unwrap_or_default().to_string(),
+        ..Default::default()
+    };
+    let Some(obj) = update.as_object() else {
+        return Some(patch);
+    };
+    patch.title = obj.get("title").cloned();
+    patch.description = obj.get("description").cloned();
+    patch.state = obj.get("state").cloned();
+    patch.cwd = obj.get("cwd").cloned();
+    patch.additional_directories = obj.get("additionalDirectories").cloned();
+    patch.capabilities = obj.get("capabilities").cloned();
+    Some(patch)
+}
+
+/// 会话间消息（ACP v2 session_message / session_message_chunk）。
+/// 父子互发消息靠 senderSessionId / recipientSessionId 归属；
+/// messageId 与 senderMessageId 让两个视图能互相引用。
+#[derive(Clone, Debug, Default)]
+pub struct AcpSessionMessage {
+    pub message_id: Option<String>,
+    pub sender_session_id: Option<String>,
+    pub recipient_session_id: Option<String>,
+    pub sender_message_id: Option<String>,
+    pub content: Vec<Value>,
+}
+
+impl AcpSessionMessage {
+    /// 消息正文（只取文本块）
+    pub fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| {
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        block
+                            .get("content")
+                            .and_then(|inner| inner.get("text"))
+                            .and_then(Value::as_str)
+                    })
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// 解析 session_message / session_message_chunk。
+pub fn parse_session_message(update: &Value) -> Option<AcpSessionMessage> {
+    let content = match update.get("content") {
+        Some(Value::Array(items)) => items.clone(),
+        Some(other) if !other.is_null() => vec![other.clone()],
+        _ => Vec::new(),
+    };
+    let message_id = update
+        .get("messageId")
+        .and_then(Value::as_str)
+        .map(String::from);
+    if content.is_empty() && message_id.is_none() {
+        return None;
+    }
+    Some(AcpSessionMessage {
+        message_id,
+        sender_session_id: update
+            .get("senderSessionId")
+            .and_then(Value::as_str)
+            .map(String::from),
+        recipient_session_id: update
+            .get("recipientSessionId")
+            .and_then(Value::as_str)
+            .map(String::from),
+        sender_message_id: update
+            .get("senderMessageId")
+            .and_then(Value::as_str)
+            .map(String::from),
+        content,
+    })
+}
+
+/// 会话归属：根会话（前台）还是子会话
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionScope {
+    Root,
+    Child(String),
+}
+
+/// 工具调用的收束：终态移除，未收束的登记 / 改名
+fn apply_tool_call(
+    items: &mut Vec<AcpBackgroundItem>,
+    id: &str,
+    status: &str,
+    title: Option<String>,
+) {
+    if matches!(status, "completed" | "cancelled" | "failed") {
+        items.retain(|item| item.id != id);
+    } else if let Some(existing) = items.iter_mut().find(|item| item.id == id) {
+        if title.is_some() {
+            existing.label = title;
+        }
+    } else {
+        items.push(AcpBackgroundItem {
+            kind: "tool_call".to_string(),
+            id: id.to_string(),
+            label: title,
+        });
+    }
 }
 
 /// agent 上报的执行计划（ACP v2 plan_update / plan_removed）
@@ -364,7 +653,10 @@ pub enum AcpEvent {
 
 pub struct AcpClient(Arc<Inner>);
 
-pub type UpdateCallback = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+/// 更新回调：(thread 标签, 会话 id, 更新体)
+/// 会话 id 是外层 params.sessionId——**必须带着它**，否则子会话的更新会被
+/// 算到父会话头上（规范要求「携带子 sessionId 的通知归属该子会话」）。
+pub type UpdateCallback = Arc<dyn Fn(&str, Option<&str>, &Value) + Send + Sync>;
 
 /// Agent 上报的上下文用量（P0-2）。
 /// 只记录 agent 明确给出的数字：没有上限就不显示上限，绝不估算、绝不臆造。
@@ -493,6 +785,9 @@ struct Inner {
     capabilities: Mutex<AcpCapabilities>,
     /// 协议级会话状态（由 state_update + tool/terminal 终态驱动）
     state: Mutex<AcpSessionState>,
+    /// 子会话登记（subagent_update）：子会话的元数据与它自己的状态都按 sessionId 存，
+    /// 不与父会话混在一起
+    children: Mutex<BTreeMap<String, AcpSubagent>>,
     /// Agent 最近一次上报的上下文用量（usage_update；只存 agent 明确给出的数字）
     usage: Mutex<Option<AcpUsage>>,
     /// 最近 wire 摘要与 stderr 尾部（排障用，不进聊天消息）
@@ -564,6 +859,7 @@ impl AcpClient {
             on_update_label: Mutex::new(String::new()),
             capabilities: Mutex::new(AcpCapabilities::default()),
             state: Mutex::new(AcpSessionState::default()),
+            children: Mutex::new(BTreeMap::new()),
             usage: Mutex::new(None),
             wire_log: Mutex::new(VecDeque::new()),
             stderr_tail: Mutex::new(VecDeque::new()),
@@ -1257,6 +1553,82 @@ impl AcpClient {
     }
 
     #[allow(dead_code)] // 能力探测：统计 agent 上报 state_update 的频率
+    /// 子会话快照（按 sessionId 排序）
+    pub fn subagents(&self) -> Vec<AcpSubagent> {
+        self.0.children.lock().unwrap().values().cloned().collect()
+    }
+
+    /// 单个子会话
+    pub fn subagent(&self, session_id: &str) -> Option<AcpSubagent> {
+        self.0.children.lock().unwrap().get(session_id).cloned()
+    }
+
+    /// 登记 / 更新子会话（subagent_update 的补丁语义）
+    pub fn apply_subagent_update(&self, patch: &AcpSubagentPatch) {
+        let mut children = self.0.children.lock().unwrap();
+        let child = children
+            .entry(patch.session_id.clone())
+            .or_insert_with(|| AcpSubagent {
+                session_id: patch.session_id.clone(),
+                ..Default::default()
+            });
+        child.apply_patch(patch);
+    }
+
+    /// 子会话的计划（按 planId 整体替换）
+    pub fn apply_subagent_plan(&self, session_id: &str, plan: AcpPlan) {
+        let mut children = self.0.children.lock().unwrap();
+        let child = children.entry(session_id.to_string()).or_default();
+        child.session_id = session_id.to_string();
+        match child.plans.iter_mut().find(|item| item.plan_id == plan.plan_id) {
+            Some(slot) => *slot = plan,
+            None => child.plans.push(plan),
+        }
+    }
+
+    /// 子会话的计划删除（未知 planId 忽略——规范明写）
+    pub fn remove_subagent_plan(&self, session_id: &str, plan_id: &str) {
+        let mut children = self.0.children.lock().unwrap();
+        let Some(child) = children.get_mut(session_id) else {
+            return;
+        };
+        child.plans.retain(|item| item.plan_id != plan_id);
+    }
+
+    /// 子会话的配置（整体替换——每次通知带的是完整列表）
+    pub fn apply_subagent_config(&self, session_id: &str, options: Vec<Value>) {
+        let mut children = self.0.children.lock().unwrap();
+        let child = children.entry(session_id.to_string()).or_default();
+        child.session_id = session_id.to_string();
+        child.config_options = options;
+    }
+
+    /// 子会话的模式（current_mode_update）
+    pub fn apply_subagent_current_mode(&self, session_id: &str, mode_id: &str) {
+        let mut children = self.0.children.lock().unwrap();
+        let child = children.entry(session_id.to_string()).or_default();
+        child.session_id = session_id.to_string();
+        child.current_mode_id = Some(mode_id.to_string());
+        for option in child.config_options.iter_mut() {
+            if option.get("id").and_then(Value::as_str) == Some("mode") {
+                option["currentValue"] = Value::from(mode_id);
+            }
+        }
+    }
+
+    /// 子会话收到的会话间消息（记在子会话上，不进父会话正文）
+    pub fn append_subagent_message(&self, session_id: &str, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut children = self.0.children.lock().unwrap();
+        let child = children.entry(session_id.to_string()).or_default();
+        child.session_id = session_id.to_string();
+        if child.messages.len() < 50 {
+            child.messages.push(text.to_string());
+        }
+    }
+
     pub fn state_tick(&self) -> u64 {
         self.0.state_tick.load(Ordering::SeqCst)
     }
@@ -1332,16 +1704,20 @@ fn dispatch(inner: &Arc<Inner>, message: Value) {
         // 读线程内联调用 on_update 的行为），否则竞态丢失流式事件。
         Some("session/update") | Some("session/development/update") => {
             inner.update_tick.fetch_add(1, Ordering::SeqCst);
-            if let Some(update) = message
-                .get("params")
-                .and_then(|params| params.get("update"))
-                .cloned()
-            {
-                inner.observe_update(&update);
+            // 外层 sessionId 必须一起带上去：子会话的更新带着它才能归属到子会话
+            let params = message.get("params");
+            let session_id = params
+                .and_then(|params| params.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(String::from);
+            if let Some(update) = params.and_then(|params| params.get("update")).cloned() {
+                inner.observe_update(&update, session_id.as_deref());
                 let callback = inner.on_update.lock().unwrap().clone();
                 if let Some(callback) = callback {
                     let label = inner.on_update_label.lock().unwrap().clone();
-                    callback(&label, &update);
+                    callback(&label, session_id.as_deref(), &update);
                 }
             }
         }
@@ -1432,24 +1808,43 @@ impl Inner {
 
     /// 按证据类型更新会话状态：协议 state_update / 工具终态 / 内容事件分别计数，
     /// 控制态（usage_update 等）不再冒充「流式内容」。
-    fn observe_update(&self, update: &Value) {
+    ///
+    /// 关键：**状态是会话级的**。子会话的 state_update 不能落到父会话头上；
+    /// 工具调用 id 也只在各自会话作用域内有效（父子可以各有各的 call_001）。
+    fn observe_update(&self, update: &Value, session_id: Option<&str>) {
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+        let scope = self.session_scope(session_id);
         match kind {
             "state_update" => {
                 self.state_tick.fetch_add(1, Ordering::SeqCst);
                 if let Some((phase, stop_reason, background)) = parse_state_update(update) {
                     crate::logging::info(&format!(
-                        "chat acp state_update: phase={phase:?} stop_reason={stop_reason:?} \
-                         background={:?}",
+                        "chat acp state_update: session={session_id:?} phase={phase:?} \
+                         stop_reason={stop_reason:?} background={:?}",
                         background.as_ref().map(Vec::len)
                     ));
-                    let mut state = self.state.lock().unwrap();
-                    state.phase = phase;
-                    state.stop_reason = stop_reason;
-                    // 快照语义：本次没带 background 就算「未上报」，不是「没有后台工作」
-                    state.background = background;
-                    state.state_reported = true;
-                    state.last_state_at = Some(crate::store::utc_now());
+                    let now = Some(crate::store::utc_now());
+                    match &scope {
+                        SessionScope::Root => {
+                            let mut state = self.state.lock().unwrap();
+                            state.phase = phase;
+                            state.stop_reason = stop_reason;
+                            // 快照语义：本次没带 background 就算「未上报」，不是「没有后台工作」
+                            state.background = background;
+                            state.state_reported = true;
+                            state.last_state_at = now;
+                        }
+                        SessionScope::Child(sid) => {
+                            let mut children = self.children.lock().unwrap();
+                            let child = children.entry(sid.clone()).or_default();
+                            child.session_id = sid.clone();
+                            child.phase = Some(phase);
+                            child.stop_reason = stop_reason;
+                            child.background = background;
+                            child.state_reported = true;
+                            child.last_state_at = now;
+                        }
+                    }
                 }
                 // 状态更新是元数据而非内容，不递增 content_tick
             }
@@ -1465,21 +1860,17 @@ impl Inner {
                     .and_then(Value::as_str)
                     .map(String::from);
                 if !id.is_empty() {
-                    let mut state = self.state.lock().unwrap();
-                    if matches!(status, "completed" | "cancelled" | "failed") {
-                        state.unfinished_tools.retain(|item| item.id != id);
-                    } else if let Some(existing) =
-                        state.unfinished_tools.iter_mut().find(|item| item.id == id)
-                    {
-                        if title.is_some() {
-                            existing.label = title;
+                    match &scope {
+                        SessionScope::Root => {
+                            let mut state = self.state.lock().unwrap();
+                            apply_tool_call(&mut state.unfinished_tools, &id, status, title);
                         }
-                    } else {
-                        state.unfinished_tools.push(AcpBackgroundItem {
-                            kind: "tool_call".to_string(),
-                            id: id.clone(),
-                            label: title,
-                        });
+                        SessionScope::Child(sid) => {
+                            let mut children = self.children.lock().unwrap();
+                            let child = children.entry(sid.clone()).or_default();
+                            child.session_id = sid.clone();
+                            apply_tool_call(&mut child.tools, &id, status, title);
+                        }
                     }
                 }
                 self.content_tick.fetch_add(1, Ordering::SeqCst);
@@ -1495,12 +1886,39 @@ impl Inner {
             | "agent_message"
             | "agent_thought"
             | "session_message_chunk" => {
+                // 子会话的正文不并进父会话的正文——那等于把子会话说的话
+                // 当成父会话说的。子会话正文单独记在子会话登记里。
+                if let SessionScope::Child(sid) = &scope {
+                    if matches!(kind, "agent_message_chunk" | "agent_message") {
+                        let text = update
+                            .get("content")
+                            .and_then(|content| content.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !text.is_empty() {
+                            let mut children = self.children.lock().unwrap();
+                            let child = children.entry(sid.clone()).or_default();
+                            child.session_id = sid.clone();
+                            if child.preview.len() < 4000 {
+                                child.preview.push_str(text);
+                            }
+                        }
+                    }
+                }
                 self.content_tick.fetch_add(1, Ordering::SeqCst);
             }
             "usage_update" => {
                 // 上下文用量：只做记录（用户可见的容量条由此而来），不算内容进展
                 if let Some(usage) = parse_usage(update) {
-                    *self.usage.lock().unwrap() = Some(usage);
+                    match &scope {
+                        SessionScope::Root => *self.usage.lock().unwrap() = Some(usage),
+                        SessionScope::Child(sid) => {
+                            let mut children = self.children.lock().unwrap();
+                            let child = children.entry(sid.clone()).or_default();
+                            child.session_id = sid.clone();
+                            child.usage = Some(usage);
+                        }
+                    }
                 }
             }
             // usage_update / config_options_update / available_commands_update /
@@ -1508,6 +1926,22 @@ impl Inner {
             // 但不算内容进展，不重置停滞观察计时。
             _ => {}
         }
+    }
+
+    /// 会话归属：这条更新说的是根会话还是子会话。
+    ///
+    /// 判据是「**已登记的子会话**」，不是「id 不等于根会话 id」：
+    /// 规范要求 agent 先发 subagent_update 登记子会话，再发带子 sessionId 的更新，
+    /// 所以登记过就是子会话；没登记过的 id 一律当根会话处理——宁可内容混在父会话里，
+    /// 也不要凭空吞掉 agent 明明发了的东西（现实中就有 agent 用另一个 id 回报更新）。
+    fn session_scope(&self, session_id: Option<&str>) -> SessionScope {
+        let Some(sid) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return SessionScope::Root;
+        };
+        if self.children.lock().unwrap().contains_key(sid) {
+            return SessionScope::Child(sid.to_string());
+        }
+        SessionScope::Root
     }
 }
 
@@ -1538,6 +1972,7 @@ mod tests {
             on_update_label: Mutex::new(String::new()),
             capabilities: Mutex::new(AcpCapabilities::default()),
             state: Mutex::new(AcpSessionState::default()),
+            children: Mutex::new(BTreeMap::new()),
             usage: Mutex::new(None),
             wire_log: Mutex::new(VecDeque::new()),
             stderr_tail: Mutex::new(VecDeque::new()),
@@ -1730,14 +2165,20 @@ mod tests {
         assert_eq!(client.session_state().phase, AcpPhase::Unreported);
         assert_eq!(client.session_state().state_reported, false);
 
-        client.0.observe_update(&serde_json::json!({
-            "sessionUpdate": "usage_update", "usage": {"totalTokens": 10}
-        }));
+        client.0.observe_update(
+            &serde_json::json!({
+                "sessionUpdate": "usage_update", "usage": {"totalTokens": 10}
+            }),
+            None,
+        );
         assert_eq!(client.content_tick(), 0, "usage_update 不算内容进展");
 
-        client.0.observe_update(&serde_json::json!({
-            "sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Bash"
-        }));
+        client.0.observe_update(
+            &serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Bash"
+            }),
+            None,
+        );
         assert_eq!(client.content_tick(), 1);
         assert_eq!(client.session_state().unfinished_tools.len(), 1);
         assert_eq!(
@@ -1745,15 +2186,21 @@ mod tests {
             Some("Bash")
         );
 
-        client.0.observe_update(&serde_json::json!({
-            "sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"
-        }));
+        client.0.observe_update(
+            &serde_json::json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"
+            }),
+            None,
+        );
         assert!(client.session_state().unfinished_tools.is_empty(), "终态应移除未完成工具");
 
-        client.0.observe_update(&serde_json::json!({
-            "sessionUpdate": "state_update",
-            "state": {"Idle": {"background": []}}
-        }));
+        client.0.observe_update(
+            &serde_json::json!({
+                "sessionUpdate": "state_update",
+                "state": {"Idle": {"background": []}}
+            }),
+            None,
+        );
         assert_eq!(client.content_tick(), 2, "state_update 不算内容进展");
         assert_eq!(client.state_tick(), 1);
         let state = client.session_state();
@@ -1840,5 +2287,154 @@ mod tests {
         .is_empty());
         assert!(parse_available_commands(&serde_json::json!({})).is_empty());
         assert!(parse_available_commands(&serde_json::json!({"availableCommands": "不是数组"})).is_empty());
+    }
+
+    #[test]
+    fn unknown_state_is_its_own_phase() {
+        let update = serde_json::json!({
+            "sessionUpdate": "state_update",
+            "state": "unknown"
+        });
+        let (phase, stop_reason, background) = parse_state_update(&update).expect("应解析出状态");
+        assert_eq!(
+            phase,
+            AcpPhase::Unknown,
+            "unknown 是显式态：既不是 idle，也不是从未上报"
+        );
+        assert_eq!(stop_reason, None);
+        assert_eq!(background, None);
+        assert_ne!(AcpPhase::Unknown, AcpPhase::Idle);
+        assert_ne!(AcpPhase::Unknown, AcpPhase::Unreported);
+    }
+
+    #[test]
+    fn subagent_update_patch_semantics() {
+        let announce = serde_json::json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "sess_child_1",
+            "title": "Test investigator",
+            "description": "查平台差异",
+            "cwd": "/tmp/worktree",
+            "additionalDirectories": [],
+            "capabilities": {"cancel": {}}
+        });
+        let patch = parse_subagent_update(&announce, Some("sess_parent")).expect("应解析出子会话");
+        let mut child = AcpSubagent::default();
+        child.apply_patch(&patch);
+        assert_eq!(child.session_id, "sess_child_1");
+        assert_eq!(child.parent_session_id, "sess_parent");
+        assert_eq!(child.title.as_deref(), Some("Test investigator"));
+        assert_eq!(child.description.as_deref(), Some("查平台差异"));
+        assert_eq!(child.cwd.as_deref(), Some("/tmp/worktree"));
+        assert_eq!(child.additional_directories, Some(Vec::new()));
+        assert!(child.can_cancel, "capabilities.cancel 是对象才允许取消");
+
+        // 省略的字段 = 不变
+        let patch = parse_subagent_update(
+            &serde_json::json!({"sessionUpdate": "subagent_update", "sessionId": "sess_child_1"}),
+            Some("sess_parent"),
+        )
+        .unwrap();
+        child.apply_patch(&patch);
+        assert_eq!(
+            child.title.as_deref(),
+            Some("Test investigator"),
+            "省略字段应保持原值不变"
+        );
+        assert!(child.can_cancel, "省略 capabilities 不等于清空能力");
+
+        // null = 清空
+        let patch = parse_subagent_update(
+            &serde_json::json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "sess_child_1",
+                "title": null,
+                "description": null,
+                "cwd": null,
+                "additionalDirectories": null,
+                "capabilities": null,
+                "state": null
+            }),
+            Some("sess_parent"),
+        )
+        .unwrap();
+        child.apply_patch(&patch);
+        assert_eq!(child.title, None, "null 清空标题");
+        assert_eq!(child.description, None);
+        assert_eq!(child.cwd, None, "清空后回到继承父会话");
+        assert_eq!(child.additional_directories, None);
+        assert!(!child.can_cancel, "capabilities: null 表示什么都不允许");
+        assert_eq!(child.phase, None, "state 清空 = 没有已确认状态（不是 idle）");
+
+        // capabilities 整体替换、不合并
+        let patch = parse_subagent_update(
+            &serde_json::json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "sess_child_1",
+                "capabilities": {}
+            }),
+            Some("sess_parent"),
+        )
+        .unwrap();
+        child.apply_patch(&patch);
+        assert!(!child.can_cancel, "capabilities 整体替换：空对象里没有 cancel");
+
+        // 没有 sessionId 就无从登记
+        assert!(
+            parse_subagent_update(
+                &serde_json::json!({"sessionUpdate": "subagent_update"}),
+                Some("sess_parent")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn subagent_state_mirror_is_replaced_as_a_whole() {
+        let patch = parse_subagent_update(
+            &serde_json::json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "sess_child_1",
+                "state": {"state": "idle", "stopReason": "end_turn"}
+            }),
+            Some("sess_parent"),
+        )
+        .unwrap();
+        let mut child = AcpSubagent::default();
+        child.apply_patch(&patch);
+        assert_eq!(child.phase, Some(AcpPhase::Idle));
+        assert_eq!(child.stop_reason.as_deref(), Some("end_turn"));
+
+        // 整体替换：新的快照把 stopReason 一起换掉
+        let patch = parse_subagent_update(
+            &serde_json::json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "sess_child_1",
+                "state": {"state": "running"}
+            }),
+            Some("sess_parent"),
+        )
+        .unwrap();
+        child.apply_patch(&patch);
+        assert_eq!(child.phase, Some(AcpPhase::Running));
+        assert_eq!(child.stop_reason, None, "state 整体替换，旧快照的 stopReason 不该留着");
+    }
+
+    #[test]
+    fn session_message_parses_sender_and_recipient() {
+        let update = serde_json::json!({
+            "sessionUpdate": "session_message",
+            "messageId": "msg_from_parent_1",
+            "senderSessionId": "sess_parent",
+            "recipientSessionId": "sess_child_1",
+            "senderMessageId": "msg_to_child_1",
+            "content": [{"type": "text", "text": "查一下 Windows 上的失败原因"}]
+        });
+        let message = parse_session_message(&update).expect("应解析出会话间消息");
+        assert_eq!(message.message_id.as_deref(), Some("msg_from_parent_1"));
+        assert_eq!(message.sender_session_id.as_deref(), Some("sess_parent"));
+        assert_eq!(message.recipient_session_id.as_deref(), Some("sess_child_1"));
+        assert_eq!(message.sender_message_id.as_deref(), Some("msg_to_child_1"));
+        assert_eq!(message.text(), "查一下 Windows 上的失败原因");
     }
 }

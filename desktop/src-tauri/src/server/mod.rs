@@ -153,6 +153,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/chat/approvals", get(chat_api::chat_approvals))
         .route("/api/chat/activity", get(chat_api::chat_activity))
         .route("/api/chat/plan", get(chat_api::chat_plan))
+        .route("/api/chat/subagents", get(chat_api::chat_subagents))
         .route("/api/chat/threads/pin", post(chat_api::chat_thread_pin))
         .route("/api/chat/threads/emoji", post(chat_api::chat_thread_emoji))
         .route("/api/chat/approvals/decision", post(chat_api::chat_approval_decision))

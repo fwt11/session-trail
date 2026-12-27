@@ -420,6 +420,14 @@ pub async fn chat_thread(
         if !plans.is_empty() {
             object.insert("plan".to_string(), serde_json::to_value(plans).unwrap_or(Value::Null));
         }
+        // agent 登记的子会话（ACP v2 subagent_update）：右侧「子会话」页的数据源
+        let subagents = chat.subagents_for(&thread_id);
+        if !subagents.is_empty() {
+            object.insert(
+                "subagents".to_string(),
+                serde_json::to_value(subagents).unwrap_or(Value::Null),
+            );
+        }
     }
     json_response(serde_json::json!({
         "thread": thread_value,
@@ -884,6 +892,22 @@ pub async fn chat_plan(
     };
     let plans = chat.plans_for(&thread_id);
     json_response(serde_json::json!({ "plans": plans }))
+}
+
+/// GET /api/chat/subagents?thread_id= —— agent 登记的子会话（ACP v2 subagent_update）
+pub async fn chat_subagents(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return chat_unavailable();
+    };
+    let query = super::api::parse_query(raw.as_deref());
+    let Some(thread_id) = one(&query, "thread_id").ok().flatten() else {
+        return invalid_request();
+    };
+    let subagents = chat.subagents_for(&thread_id);
+    json_response(serde_json::json!({ "subagents": subagents }))
 }
 
 /// POST /api/chat/approvals/decision

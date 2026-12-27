@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::sync::{oneshot, Notify};
 
-use crate::chat::acp::{AcpClient, AcpError, AcpEvent, AcpPhase, AcpSessionState};
+use crate::chat::acp::{AcpClient, AcpError, AcpEvent, AcpPhase, AcpSessionState, SessionScope};
 use crate::chat::parsers::{chat_backends, resolve_executable, ChatBackend, PromptVia};
 use crate::models::ChatThread;
 use crate::store::Store;
@@ -517,6 +517,9 @@ fn state_signature(state: &AcpSessionState) -> String {
         AcpPhase::Running => format!("running:{background}"),
         AcpPhase::RequiresAction => format!("requires_action:{background}"),
         AcpPhase::Unreported => "unreported".to_string(),
+        // unknown 与 unreported 必须落在不同的签名上：一个是 agent 明说
+        // 「观察不到了」，一个是它压根没说过
+        AcpPhase::Unknown => format!("unknown:{background}"),
         AcpPhase::Idle => format!(
             "idle:{}:{background}",
             state.stop_reason.as_deref().unwrap_or("")
@@ -560,6 +563,19 @@ fn factual_state_text(state: &AcpSessionState) -> Option<String> {
             }
         }
         AcpPhase::Unreported => None,
+        // agent 明说「已无法观察这项工作」：不能继续把旧的 running
+        // 当成确认中的活动，但也别替它说「已完成」
+        AcpPhase::Unknown => {
+            if names.is_empty() {
+                Some("agent 已无法再观察这项工作（状态未知）".to_string())
+            } else {
+                Some(format!(
+                    "agent 已无法再观察这项工作（状态未知）；此前报告的后台有 {} 项工作：{}",
+                    names.len(),
+                    names.join("、")
+                ))
+            }
+        }
         AcpPhase::RequiresAction => {
             let base = "agent 正在等待审批或输入".to_string();
             if names.is_empty() {
@@ -900,6 +916,11 @@ impl PostTurnActivity {
 
     /// 记一条协议态事实（system 块）：回合外的事实也要落库，刷新后仍在
     fn record_state_fact(&mut self, text: &str) {
+        self.record_system_fact("session_state", text);
+    }
+
+    /// 记一条系统事实（system 块）：回合外的事实也要落库，刷新后仍在
+    fn record_system_fact(&mut self, code: &str, text: &str) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -913,7 +934,7 @@ impl PostTurnActivity {
         }
         self.blocks.push(json!({
             "type": "system",
-            "code": "session_state",
+            "code": code,
             "title": Value::Null,
             "n": Value::Null,
             "text": text,
@@ -2440,6 +2461,16 @@ impl ChatManager {
             .lock()
             .unwrap()
             .insert(thread.id.clone(), (client.clone(), Instant::now()));
+        // 复用的预建会话**也必须**挂上更新回调：预建阶段「更新即弃」是因为那时
+        // 还没有线程；一旦绑定到线程，这条通道的更新就得归到这个线程。
+        // 漏挂的后果是整个回合的 session/update 被静默丢弃（正文、工具、计划全没有）。
+        let thread_id_sync = thread.id.clone();
+        let manager_sync = self.arc();
+        let callback: crate::chat::acp::UpdateCallback =
+            Arc::new(move |thread_id: &str, session_id: Option<&str>, update: &Value| {
+                manager_sync.handle_acp_update_sync(thread_id, session_id, update);
+            });
+        client.set_update_callback(callback, &thread_id_sync);
     }
 
     /// 把会话绑定到线程：持久化 session 引用 + 启动事件泵
@@ -2468,8 +2499,8 @@ impl ChatManager {
         let thread_id_sync = thread.id.clone();
         let manager_sync = self.arc();
         let callback: crate::chat::acp::UpdateCallback =
-            Arc::new(move |thread_id: &str, update: &Value| {
-                manager_sync.handle_acp_update_sync(thread_id, update);
+            Arc::new(move |thread_id: &str, session_id: Option<&str>, update: &Value| {
+                manager_sync.handle_acp_update_sync(thread_id, session_id, update);
             });
         client.set_update_callback(callback, &thread_id_sync);
         let manager = self.arc();
@@ -3112,42 +3143,77 @@ impl ChatManager {
     }
 
     /// 同步更新处理（读循环内联调用，先于响应处理）
-    fn handle_acp_update_sync(&self, thread_id: &str, update: &Value) {
+    ///
+    /// **先判归属**：外层 sessionId 决定这条更新说的是根会话还是子会话。
+    /// 子会话的计划、配置、正文、工具调用都不是父会话的——记到父会话头上
+    /// 就是撒谎（规范：携带子 sessionId 的通知归属该子会话）。
+    fn handle_acp_update_sync(
+        &self,
+        thread_id: &str,
+        session_id: Option<&str>,
+        update: &Value,
+    ) {
         self.touch_acp(thread_id);
-        // 上下文用量：agent 明确上报才记（没有就缺省，界面据此隐藏容量条）
-        self.record_usage(thread_id, update);
-        // 斜杠命令：agent 广播才记（没有就缺省，界面据此隐藏菜单）
-        self.record_available_commands(thread_id, update);
-        if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk") {
-            self.handle_steer_user_chunk(thread_id, update);
+        let scope = self.session_scope(thread_id, session_id);
+        let is_child = matches!(scope, SessionScope::Child(_));
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !is_child {
+            // 上下文用量：agent 明确上报才记（没有就缺省，界面据此隐藏容量条）
+            self.record_usage(thread_id, update);
+            // 斜杠命令：agent 广播才记（没有就缺省，界面据此隐藏菜单）
+            self.record_available_commands(thread_id, update);
+            if kind == "user_message_chunk" {
+                self.handle_steer_user_chunk(thread_id, update);
+            }
+        }
+        // 子会话登记：agent 宣布的子会话要被认下来（规范：不能当未知更新忽略）
+        if kind == "subagent_update" {
+            self.apply_subagent_update(thread_id, session_id, update);
+        }
+        // 会话间消息：父子互发消息按归属处理（不能显示成用户消息）
+        if matches!(kind, "session_message" | "session_message_chunk") {
+            self.apply_session_message(thread_id, &scope, update);
         }
         // 协议态事实：收到 state_update 立刻按协议态陈述（不等 15s 巡检——
         // 巡检在 agent 终态与 prompt 响应之间几乎必然错过那个窗口）
-        if update.get("sessionUpdate").and_then(Value::as_str) == Some("state_update") {
-            self.report_protocol_state(thread_id);
-        }
-        // 执行计划：agent 上报的计划要能被界面看见（plan_update 整体替换，plan_removed 删除）
-        match update.get("sessionUpdate").and_then(Value::as_str) {
-            Some("plan_update") => {
-                if let Some(plan) = crate::chat::acp::parse_plan_update(update) {
-                    self.apply_plan_update(thread_id, plan);
+        if kind == "state_update" {
+            match &scope {
+                SessionScope::Root => self.report_protocol_state(thread_id),
+                SessionScope::Child(_) => {
+                    self.emit_thread_event(thread_id, json!({"type": "subagents"}))
                 }
             }
-            Some("plan_removed") => {
+        }
+        // 执行计划：agent 上报的计划要能被界面看见（plan_update 整体替换，plan_removed 删除）
+        match kind {
+            "plan_update" => {
+                if let Some(plan) = crate::chat::acp::parse_plan_update(update) {
+                    self.apply_plan_update(thread_id, &scope, plan);
+                }
+            }
+            "plan_removed" => {
                 if let Some(plan_id) = crate::chat::acp::parse_plan_removed(update) {
-                    self.remove_plan(thread_id, &plan_id);
+                    self.remove_plan(thread_id, &scope, &plan_id);
                 }
             }
             // 配置变更：agent 改了模型/模式等，胶囊必须跟着变（否则显示的是过期值）
-            Some("config_option_update") => {
-                self.apply_config_options(thread_id, update);
+            "config_option_update" => {
+                self.apply_config_options(thread_id, &scope, update);
             }
-            Some("current_mode_update") => {
+            "current_mode_update" => {
                 if let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str) {
-                    self.apply_current_mode(thread_id, mode_id);
+                    self.apply_current_mode(thread_id, &scope, mode_id);
                 }
             }
             _ => {}
+        }
+        if is_child {
+            // 子会话的正文与工具调用不进父会话的消息流，也不进父会话的回合外活动：
+            // 那是子会话自己的记录（客户端已按会话分开存放）。
+            return;
         }
         let Some(turn) = self.active_turn_for(thread_id) else {
             // 无活动回合 ≠ agent 没在干活。2026-12-23 现场（kimi）：长跑命令被放进
@@ -3159,9 +3225,8 @@ impl ChatManager {
             self.record_post_turn_update(thread_id, update);
             return;
         };
-        let kind = update.get("sessionUpdate").and_then(Value::as_str);
         match kind {
-            Some("agent_message_chunk") => {
+            "agent_message_chunk" => {
                 let text = update
                     .get("content")
                     .and_then(|content| content.get("text"))
@@ -3172,7 +3237,7 @@ impl ChatManager {
                     turn.emit_text(text, false, true);
                 }
             }
-            Some("agent_thought_chunk") => {
+            "agent_thought_chunk" => {
                 let text = update
                     .get("content")
                     .and_then(|content| content.get("text"))
@@ -3183,7 +3248,7 @@ impl ChatManager {
                     turn.emit(json!({"type": "thought", "text": text, "delta": true}));
                 }
             }
-            Some("tool_call") | Some("tool_call_update") => {
+            "tool_call" | "tool_call_update" => {
                 turn.emit(json!({
                     "type": "tool",
                     "tool": {
@@ -3194,7 +3259,7 @@ impl ChatManager {
                     },
                 }));
             }
-            Some("session_info_update") => {
+            "session_info_update" => {
                 if let Some(title) = update.get("title").and_then(Value::as_str) {
                     if should_apply_session_info_title(title) {
                         let truncated: String = title.chars().take(TITLE_MAX_CHARS).collect();
@@ -3217,10 +3282,130 @@ impl ChatManager {
         }
     }
 
+    /// 会话归属：根会话（前台）还是子会话。
+    ///
+    /// 判据是「**已登记的子会话**」：规范要求 agent 先发 subagent_update 登记子会话，
+    /// 再发带子 sessionId 的更新，所以登记过就是子会话。没登记过的 id 一律当根会话
+    /// 处理——宁可内容混在父会话里，也不要凭空吞掉 agent 明明发了的东西。
+    fn session_scope(&self, thread_id: &str, session_id: Option<&str>) -> SessionScope {
+        let Some(sid) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return SessionScope::Root;
+        };
+        let Some(client) = self.acp_client(thread_id) else {
+            return SessionScope::Root;
+        };
+        if client.subagent(sid).is_some() {
+            return SessionScope::Child(sid.to_string());
+        }
+        SessionScope::Root
+    }
+
+    /// 子会话登记：agent 在父会话上宣布的子会话要被认下来。
+    /// 补丁语义（省略不变 / null 清空 / 有值整体替换）由客户端负责。
+    fn apply_subagent_update(
+        &self,
+        thread_id: &str,
+        parent_session_id: Option<&str>,
+        update: &Value,
+    ) {
+        let Some(client) = self.acp_client(thread_id) else {
+            return;
+        };
+        let Some(patch) = crate::chat::acp::parse_subagent_update(update, parent_session_id) else {
+            return;
+        };
+        client.apply_subagent_update(&patch);
+        crate::logging::info(&format!(
+            "chat acp subagent registered: thread={thread_id} child={} parent={}",
+            patch.session_id, patch.parent_session_id
+        ));
+        self.emit_thread_event(thread_id, json!({"type": "subagents"}));
+    }
+
+    /// 会话间消息（ACP v2 session_message / session_message_chunk）。
+    ///
+    /// 归属看外层 sessionId：那是这条消息所属的会话记录。落在根会话上的，
+    /// 标出发送方/接收方后如实进对话流——**不能显示成用户消息**
+    /// （那是发给子会话的消息，用户并没有说过这些话）。
+    fn apply_session_message(&self, thread_id: &str, scope: &SessionScope, update: &Value) {
+        let Some(message) = crate::chat::acp::parse_session_message(update) else {
+            return;
+        };
+        let body = message.text();
+        match scope {
+            SessionScope::Root => {
+                if body.trim().is_empty() {
+                    return;
+                }
+                let sender = message
+                    .sender_session_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| "未知会话".to_string());
+                let recipient = message
+                    .recipient_session_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| "未知会话".to_string());
+                let mut text = format!("会话间消息 · {sender} → {recipient}：{body}");
+                // messageId 让「父里的出向视图」和「子里的入向视图」能互相引用
+                if let Some(message_id) = message
+                    .message_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                {
+                    text.push_str(&format!("（{message_id}）"));
+                }
+                if let Some(turn) = self.active_turn_for(thread_id) {
+                    turn.emit(json!({
+                        "type": "system",
+                        "code": "session_message",
+                        "text": text,
+                    }));
+                } else {
+                    self.record_post_turn_system_fact(thread_id, "session_message", &text);
+                }
+            }
+            SessionScope::Child(sid) => {
+                // 子会话的消息记在子会话上，不进父会话的正文
+                if let Some(client) = self.acp_client(thread_id) {
+                    client.append_subagent_message(sid, &body);
+                }
+                self.emit_thread_event(thread_id, json!({"type": "subagents"}));
+            }
+        }
+    }
+
+    /// 回合外到达的系统事实（会话间消息等）：落进回合外活动，刷新后仍在
+    fn record_post_turn_system_fact(&self, thread_id: &str, code: &str, text: &str) {
+        let mut activities = self.post_turn.lock().unwrap();
+        let Some(activity) = activities.get_mut(thread_id) else {
+            return;
+        };
+        activity.record_system_fact(code, text);
+    }
+
     /// 协议上报的执行计划：整体替换该 planId 的计划。
     /// 规范：每次 plan_update 换的是**整份**计划（哪怕 type 从 items 变成 markdown），
     /// 空 entries 就是把这个计划清空。
-    fn apply_plan_update(&self, thread_id: &str, plan: crate::chat::acp::AcpPlan) {
+    ///
+    /// 子会话的计划记在子会话自己身上——父会话的待办不能被子会话的计划顶替。
+    fn apply_plan_update(
+        &self,
+        thread_id: &str,
+        scope: &SessionScope,
+        plan: crate::chat::acp::AcpPlan,
+    ) {
+        match scope {
+            SessionScope::Child(sid) => {
+                if let Some(client) = self.acp_client(thread_id) {
+                    client.apply_subagent_plan(sid, plan);
+                }
+                self.emit_thread_event(thread_id, json!({"type": "subagents"}));
+                return;
+            }
+            SessionScope::Root => {}
+        }
         {
             let mut plans = self.plans.lock().unwrap();
             let list = plans.entry(thread_id.to_string()).or_default();
@@ -3233,7 +3418,17 @@ impl ChatManager {
     }
 
     /// plan_removed：只认 planId；未知的 planId 必须忽略（规范明写）
-    fn remove_plan(&self, thread_id: &str, plan_id: &str) {
+    fn remove_plan(&self, thread_id: &str, scope: &SessionScope, plan_id: &str) {
+        match scope {
+            SessionScope::Child(sid) => {
+                if let Some(client) = self.acp_client(thread_id) {
+                    client.remove_subagent_plan(sid, plan_id);
+                }
+                self.emit_thread_event(thread_id, json!({"type": "subagents"}));
+                return;
+            }
+            SessionScope::Root => {}
+        }
         {
             let mut plans = self.plans.lock().unwrap();
             let Some(list) = plans.get_mut(thread_id) else {
@@ -3253,9 +3448,20 @@ impl ChatManager {
         self.plans.lock().unwrap().get(thread_id).cloned().unwrap_or_default()
     }
 
+    /// 线程登记的子会话（ACP v2 subagent_update 宣布的子 session）
+    pub fn subagents_for(&self, thread_id: &str) -> Vec<crate::chat::acp::AcpSubagent> {
+        let Some(client) = self.acp_client(thread_id) else {
+            return Vec::new();
+        };
+        client.subagents()
+    }
+
     /// agent 改了配置（config_option_update）：整份列表替换 + 缓存刷新 + 通知界面。
     /// 规范：每次通知携带**完整列表**，整体替换——不是增量补丁。
-    fn apply_config_options(&self, thread_id: &str, update: &Value) {
+    ///
+    /// 子会话的配置是子会话自己的：不能覆盖父会话的模型/模式胶囊
+    /// （那会让用户看到「模型被换成了子 agent 的模型」这种假事实）。
+    fn apply_config_options(&self, thread_id: &str, scope: &SessionScope, update: &Value) {
         let Some(options) = update.get("configOptions").and_then(Value::as_array) else {
             return;
         };
@@ -3263,6 +3469,11 @@ impl ChatManager {
         let Some(client) = self.acp_client(thread_id) else {
             return;
         };
+        if let SessionScope::Child(sid) = scope {
+            client.apply_subagent_config(sid, options);
+            self.emit_thread_event(thread_id, json!({"type": "subagents"}));
+            return;
+        }
         client.replace_config_options(options.clone());
         // 起始页按 source 取缓存：agent 运行中改配置后，胶囊要跟着变
         if let Some(source) = self.thread_source(thread_id) {
@@ -3272,10 +3483,15 @@ impl ChatManager {
     }
 
     /// agent 自己换了模式（current_mode_update）：mode 胶囊要跟着变
-    fn apply_current_mode(&self, thread_id: &str, mode_id: &str) {
+    fn apply_current_mode(&self, thread_id: &str, scope: &SessionScope, mode_id: &str) {
         let Some(client) = self.acp_client(thread_id) else {
             return;
         };
+        if let SessionScope::Child(sid) = scope {
+            client.apply_subagent_current_mode(sid, mode_id);
+            self.emit_thread_event(thread_id, json!({"type": "subagents"}));
+            return;
+        }
         client.set_current_mode(mode_id);
         let options = client.config_options();
         if let Some(source) = self.thread_source(thread_id) {
@@ -3837,6 +4053,15 @@ impl ChatManager {
             .unwrap_or("")
             .to_string();
         let detail = approval_detail(&tool_call);
+        // 子会话的权限请求留在子会话上：卡片标题写清是谁在问，
+        // 否则用户看到的是「父会话要授权」，实际是子 agent 在要
+        let title = match params.get("sessionId").and_then(Value::as_str).and_then(|sid| {
+            self.acp_client(thread_id)
+                .and_then(|client| client.subagent(sid))
+        }) {
+            Some(child) => format!("子会话「{}」：{}", child.display_name(), title),
+            None => title,
+        };
         let _ = self.store.create_approval(
             &approval_id,
             thread_id,
@@ -7415,13 +7640,13 @@ for line in sys.stdin:
         }
         assert_eq!(manager.plans_for(&thread.id).len(), 1);
         // 未知的 planId：必须忽略（规范明写），不能误删别的计划
-        manager.remove_plan(&thread.id, "plan-unknown");
+        manager.remove_plan(&thread.id, &SessionScope::Root, "plan-unknown");
         assert_eq!(
             manager.plans_for(&thread.id).len(),
             1,
             "未知 planId 应被忽略"
         );
-        manager.remove_plan(&thread.id, "plan-1");
+        manager.remove_plan(&thread.id, &SessionScope::Root, "plan-1");
         assert!(
             manager.plans_for(&thread.id).is_empty(),
             "plan_removed 应把计划删掉"
@@ -7690,6 +7915,170 @@ for line in sys.stdin:
         let client = manager.acp_clients.lock().unwrap().get(&thread.id).unwrap().0.clone();
         client.close().await;
         wait_turn(&manager, &task_id, 30).await;
+    }
+
+    #[tokio::test]
+    async fn subagent_updates_stay_on_the_child_session() {
+        // 子会话的更新必须留在子会话上：正文、工具调用、计划、配置都不能记到
+        // 父会话头上（父子可以各有各的 call_001、计划、模型）。
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method"); sid=(m.get("params") or {}).get("sessionId")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"parent-sess","configOptions":[{"id":"model","name":"Model","currentValue":"parent-model","options":[{"value":"parent-model","name":"Parent"}]}]}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"subagent_update","sessionId":"child-1","title":"测试调查员","description":"查平台差异","cwd":"/tmp/wt","capabilities":{"cancel":{}}}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"子会话在说话"}}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_001","title":"子工具","status":"pending"}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"child-plan","entries":[{"content":"子计划","status":"pending"}]}}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","currentValue":"child-model","options":[{"value":"child-model","name":"Child"}]}]}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"父会话在说话"}}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"session_message","messageId":"msg-1","senderSessionId":"child-1","recipientSessionId":sid,"content":[{"type":"text","text":"子会话回报"}]}}})
+        time.sleep(1)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager
+            .start_turn(&thread.id, "派个子会话去查", &[])
+            .unwrap();
+        for _ in 0..60 {
+            if !manager.subagents_for(&thread.id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let children = manager.subagents_for(&thread.id);
+        assert_eq!(children.len(), 1, "父会话宣布的子会话要被登记");
+        let child = &children[0];
+        assert_eq!(child.session_id, "child-1");
+        assert_eq!(child.title.as_deref(), Some("测试调查员"));
+        assert_eq!(child.parent_session_id, "parent-sess");
+        assert!(child.can_cancel, "capabilities.cancel 是对象才允许取消");
+
+        let turn = manager.active_turn_for(&thread.id).expect("回合仍在跑");
+        let parent_text: String = turn.assistant_text.lock().unwrap().join("");
+        assert!(
+            parent_text.contains("父会话在说话"),
+            "父会话的正文要进父会话: {parent_text}"
+        );
+        assert!(
+            !parent_text.contains("子会话在说话"),
+            "子会话的正文不能并进父会话: {parent_text}"
+        );
+        assert!(
+            child.preview.contains("子会话在说话"),
+            "子会话的正文记在子会话上: {}",
+            child.preview
+        );
+
+        let client = manager.acp_client(&thread.id).expect("连接还在");
+        assert!(
+            client.session_state().unfinished_tools.is_empty(),
+            "子会话的工具调用不能算到父会话头上"
+        );
+        assert!(
+            child.tools.iter().any(|tool| tool.id == "call_001"),
+            "子会话的工具调用记在子会话上: {:?}",
+            child.tools
+        );
+
+        assert!(
+            manager.plans_for(&thread.id).is_empty(),
+            "子会话的计划不是父会话的计划"
+        );
+        assert!(
+            child.plans.iter().any(|plan| plan.plan_id == "child-plan"),
+            "子会话的计划记在子会话上"
+        );
+        let options = client.config_options();
+        assert_eq!(
+            options[0].get("currentValue").and_then(|v| v.as_str()),
+            Some("parent-model"),
+            "子会话的配置不能覆盖父会话的模型胶囊"
+        );
+
+        let (events, _) = turn.snapshot_from(0);
+        let note = events
+            .iter()
+            .find(|event| event["code"] == "session_message")
+            .expect("会话间消息应进消息流");
+        let note_text = note["text"].as_str().unwrap();
+        assert!(note_text.contains("子会话回报"), "会话间消息要有正文: {note_text}");
+        assert!(note_text.contains("child-1"), "会话间消息要标出发送方: {note_text}");
+        assert!(
+            !events.iter().any(|event| event["type"] == "text"
+                && event["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("子会话回报")),
+            "会话间消息不能混进助手正文（更不能显示成用户消息）"
+        );
+        wait_turn(&manager, &task_id, 30).await;
+    }
+
+    #[tokio::test]
+    async fn reused_pending_session_still_streams_updates() {
+        // 起始页选中 agent 会预建会话；工作目录相同才复用。复用时那一回合的
+        // session/update 必须照样进消息流——漏挂更新回调的后果是整个回合的
+        // 正文/工具被静默丢弃（实测 blocks=0、界面一片空白）。
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        // 预建会话的 cwd 取自 HOME：设成临时目录才能命中「工作目录相同」的复用路径
+        let previous_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", home.path());
+        manager.prefetch_session("kimi-code");
+        let mut prefetched = false;
+        for _ in 0..80 {
+            if manager.pending_sessions.lock().unwrap().contains_key("kimi-code") {
+                prefetched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(prefetched, "预建会话应就绪");
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager
+            .start_turn(&thread.id, "复用的会话也要有正文", &[])
+            .unwrap();
+        wait_turn(&manager, &task_id, 30).await;
+        let messages = manager.store.thread_messages(&thread.id, 50).unwrap();
+        let assistant_text: String = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.clone())
+            .collect();
+        if let Some(value) = previous_home {
+            std::env::set_var("HOME", value);
+        }
+        assert!(
+            assistant_text.contains("复用的会话也要有正文"),
+            "复用的预建会话这一回合的正文必须进消息流: {assistant_text:?}"
+        );
     }
 }
 

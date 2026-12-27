@@ -2905,6 +2905,7 @@ function renderDock() {
   for (const [key, label] of [
     ["todos", t("dock.tab_todos")],
     ["plan", t("dock.tab_plan")],
+    ["subagents", t("dock.tab_subagents")],
     ["usage", t("dock.tab_usage")],
     ["activity", t("dock.tab_activity")],
   ]) {
@@ -2923,6 +2924,7 @@ function renderDock() {
   host.append(tabs, body);
   if (dockState.tab === "todos") renderDockTodos(body, thread);
   else if (dockState.tab === "plan") renderDockPlan(body, thread);
+  else if (dockState.tab === "subagents") renderDockSubagents(body, thread);
   else if (dockState.tab === "usage") renderDockUsage(body, thread);
   else renderDockActivity(body, thread);
 }
@@ -2997,6 +2999,87 @@ async function renderDockPlan(body, thread) {
     return;
   }
   for (const plan of plans) holder.append(renderPlanCard(plan));
+}
+
+// ---- agent 登记的子会话（ACP v2 subagent_update）----
+// 子会话是 agent 自己开的子 session：标题、状态、工作目录都是 agent 报的，
+// 我们只是如实显示——没登记就没有，不编。
+
+function subagentStateText(child) {
+  const phase = child?.phase;
+  if (!phase) return t("dock.subagent_state_unreported");
+  const key = `dock.subagent_state_${phase}`;
+  const translated = t(key);
+  return translated === key ? String(phase) : translated;
+}
+
+function renderSubagentCard(child) {
+  const card = element("div", "chat-dock-plan");
+  const head = element("div", "chat-dock-plan-head");
+  head.append(element("span", "chat-dock-plan-title", String(child?.title || child?.session_id || "")));
+  card.append(head);
+  const meta = [subagentStateText(child)];
+  if (child?.description) meta.push(String(child.description));
+  card.append(element("p", "chat-dock-hint", meta.join(" · ")));
+  if (child?.cwd) {
+    card.append(element("p", "chat-dock-hint", t("dock.subagent_cwd", { path: String(child.cwd) })));
+  }
+  const tools = Array.isArray(child?.tools) ? child.tools : [];
+  if (tools.length) {
+    const list = element("div", "chat-dock-list");
+    for (const tool of tools) {
+      list.append(element("div", "chat-dock-row", String(tool?.label || tool?.id || "")));
+    }
+    card.append(list);
+  }
+  const preview = String(child?.preview || "").trim();
+  if (preview) {
+    card.append(element("pre", "chat-dock-plan-md", preview.slice(0, 2000)));
+  }
+  // 子会话自己的计划：父会话的「计划」页是父的，子计划不能顶替它
+  const plans = Array.isArray(child?.plans) ? child.plans : [];
+  for (const plan of plans) {
+    const entries = Array.isArray(plan?.entries) ? plan.entries : [];
+    if (!entries.length) continue;
+    const list = element("div", "chat-dock-list");
+    for (const entry of entries) {
+      list.append(
+        element("div", "chat-dock-row", String(entry?.content || "")),
+      );
+    }
+    card.append(list);
+  }
+  // 子会话收到的会话间消息：记在子会话上，不混进父会话正文
+  const messages = Array.isArray(child?.messages) ? child.messages : [];
+  for (const message of messages) {
+    card.append(element("p", "chat-dock-hint", String(message)));
+  }
+  return card;
+}
+
+async function renderDockSubagents(body, thread) {
+  const threadId = thread?.id;
+  if (!threadId) {
+    body.append(element("p", "chat-dock-empty", t("dock.empty_subagents")));
+    return;
+  }
+  const holder = element("div", "chat-dock-list");
+  body.append(holder);
+  holder.append(element("p", "chat-dock-hint", t("dock.loading")));
+  let children = Array.isArray(thread.subagents) ? thread.subagents : [];
+  try {
+    const result = await api(`/api/chat/subagents?thread_id=${encodeURIComponent(threadId)}`);
+    if (Array.isArray(result.subagents)) children = result.subagents;
+  } catch (error) {
+    // 用线程载荷里的兜底（agent 没登记就是没有子会话，别编）
+  }
+  if (!holder.isConnected) return; // 期间用户切走了
+  holder.replaceChildren();
+  if (!children.length) {
+    holder.append(element("p", "chat-dock-empty", t("dock.empty_subagents")));
+    return;
+  }
+  for (const child of children) holder.append(renderSubagentCard(child));
 }
 
 // 待办：项目级 TASKS.md 的只读视图（写操作仍只在项目工作台，避免两处写同一文件）
@@ -6846,6 +6929,18 @@ function handleChatEvent(threadId, event) {
     // 胶囊要跟着变，否则显示的是过期值
     if (threadId && threadId === chatState.activeThreadId && chatState.activeThread) {
       loadThreadConfig(chatState.activeThread).catch(() => {});
+    }
+    return;
+  }
+  if (event.type === "subagents") {
+    // agent 登记/更新了子会话：右侧「子会话」页重拉（切到别的页签就不用动）
+    if (
+      threadId
+      && threadId === chatState.activeThreadId
+      && dockState.open
+      && dockState.tab === "subagents"
+    ) {
+      renderDock();
     }
     return;
   }
