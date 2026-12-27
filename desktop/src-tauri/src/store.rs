@@ -213,6 +213,12 @@ impl Store {
         let _ = connection.execute("ALTER TABLE chat_messages ADD COLUMN duration_ms INTEGER", []);
         // 项目删除（从列表移除、对话归入收件箱的墓碑，可恢复；绝不删磁盘目录）
         let _ = connection.execute("ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
+        // 清理旧版重试逻辑误写的空会话引用（空串会被 load_session 当成有效 ID）
+        connection.execute(
+            "UPDATE chat_threads SET acp_session_id = NULL \
+             WHERE TRIM(COALESCE(acp_session_id, '')) = ''",
+            [],
+        )?;
         self.fts_available = create_fts(&mut connection);
         Ok(())
     }
@@ -1033,7 +1039,9 @@ impl Store {
             mode: row.get(7)?,
             model: row.get(8)?,
             thinking: row.get(9)?,
-            acp_session_id: row.get(10)?,
+            acp_session_id: row
+                .get::<_, Option<String>>(10)?
+                .filter(|id| !id.trim().is_empty()),
             config,
             parent_ref: row.get(12)?,
             overlay_ref: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
@@ -1273,7 +1281,11 @@ impl Store {
         connection.execute(
             "UPDATE chat_threads SET acp_session_id=? WHERE id=?",
             params_from_iter([
-                SqlValue::from(acp_session_id.map(String::from)),
+                SqlValue::from(
+                    acp_session_id
+                        .filter(|id| !id.trim().is_empty())
+                        .map(String::from),
+                ),
                 SqlValue::from(thread_id.to_string()),
             ]),
         )?;
@@ -2403,5 +2415,73 @@ mod linked_filter_tests {
         let reopened = Store::open(&path).unwrap();
         let msgs = reopened.thread_messages("th-clean", 100).unwrap();
         assert_eq!(msgs.len(), 4, "纯空 assistant 行应在打开库时被清理，真实文本/工具块/用户/系统行保留: {msgs:?}");
+    }
+
+    #[test]
+    fn empty_acp_session_id_is_normalized_and_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let store = Store::open(&path).unwrap();
+        let thread = crate::models::ChatThread {
+            id: "th-empty-sess".to_string(),
+            source: "codebuddy".to_string(),
+            title: "t".to_string(),
+            workdir: "/tmp".to_string(),
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_string(),
+            session_ref: None,
+            mode: None,
+            model: None,
+            thinking: None,
+            acp_session_id: None,
+            config: Default::default(),
+            parent_ref: None,
+            overlay_ref: String::new(),
+        };
+        store.create_thread(&thread).unwrap();
+        store
+            .set_thread_acp_session("th-empty-sess", Some(""))
+            .unwrap();
+        assert!(
+            store
+                .get_thread("th-empty-sess")
+                .unwrap()
+                .unwrap()
+                .acp_session_id
+                .is_none(),
+            "空串会话引用不应写入/读回"
+        );
+        store
+            .set_thread_acp_session("th-empty-sess", Some("valid-sess"))
+            .unwrap();
+        assert_eq!(
+            store
+                .get_thread("th-empty-sess")
+                .unwrap()
+                .unwrap()
+                .acp_session_id
+                .as_deref(),
+            Some("valid-sess")
+        );
+        // 模拟老库残留的空串（绕过 setter 直接写库）
+        {
+            let conn = store.connection.lock().unwrap();
+            conn.execute(
+                "UPDATE chat_threads SET acp_session_id = '' WHERE id = 'th-empty-sess'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert!(
+            reopened
+                .get_thread("th-empty-sess")
+                .unwrap()
+                .unwrap()
+                .acp_session_id
+                .is_none(),
+            "打开老库时应清理残留的空 acp_session_id"
+        );
     }
 }

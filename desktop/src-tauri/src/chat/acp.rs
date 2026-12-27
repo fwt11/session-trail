@@ -10,12 +10,13 @@
 //! 更新/权限/关闭经 mpsc 通道交 ChatManager 分发；权限决策经
 //! `reply_permission` 回写 stdin（绝不能阻塞读循环）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -25,10 +26,231 @@ use tokio::sync::oneshot;
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PROTOCOL_VERSION: i64 = 1;
+/// 每个 ACP 连接保留的最近 wire 摘要条数（排障用，不落聊天消息）
+pub const WIRE_LOG_LIMIT: usize = 400;
+const STDERR_TAIL_LIMIT: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct AcpError(pub String);
+
+/// 协议级会话阶段：与 Zed 的 state_update 语义对齐，但只保留我们实际用到的四种。
+/// `Unreported` 表示 agent 未上报状态——绝不等同于「空闲」或「无后台任务」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpPhase {
+    Running,
+    RequiresAction,
+    Idle,
+    Unreported,
+}
+
+impl Default for AcpPhase {
+    fn default() -> Self {
+        AcpPhase::Unreported
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AcpBackgroundItem {
+    pub kind: String,
+    pub id: String,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AcpSessionState {
+    pub phase: AcpPhase,
+    pub stop_reason: Option<String>,
+    /// None = agent 未上报后台工作列表；Some(vec![]) = 明确报告没有后台工作
+    pub background: Option<Vec<AcpBackgroundItem>>,
+    pub state_reported: bool,
+    /// 客观事实：尚未收到终态的 tool_call（按 tool_call_update 终态实时移除）
+    pub unfinished_tools: Vec<AcpBackgroundItem>,
+}
+
+/// initialize 握手拿到的 agent 能力快照（阶段 0 取证 / 后续能力驱动的依据）
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AcpCapabilities {
+    pub protocol_version: Option<i64>,
+    pub agent_capabilities: Value,
+    pub session_capabilities: Value,
+    pub prompt_capabilities: Value,
+}
+
+#[allow(dead_code)] // wire 摘要留待调试视图/导出接入
+#[derive(Clone, Debug)]
+pub struct WireEvent {
+    pub direction: &'static str,
+    pub summary: String,
+}
+
+impl AcpError {
+    /// 把原始 JSON-RPC 错误转换为可展示、可分类的文案，不再把裸 JSON 塞进聊天气泡。
+    /// 借鉴 Zed 对 -32603 `data.details` 与取消引发 abort 的分类思路，独立实现。
+    pub fn from_rpc_error(error: &Value, cancel_requested: bool) -> Self {
+        let code = error.get("code").and_then(Value::as_i64);
+        let details = error
+            .get("data")
+            .and_then(|data| data.get("details"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let text = details.or(message).unwrap_or("unknown error");
+        let folded = text.to_ascii_lowercase();
+        if cancel_requested
+            && (folded.contains("abort")
+                || folded.contains("cancel")
+                || folded.contains("stop")
+                || code == Some(-32603))
+        {
+            return AcpError("已取消：agent 已中止当前回合".to_string());
+        }
+        if code == Some(-32002) || folded.contains("session not found") || folded.contains("resource not found") {
+            return AcpError("agent 报告会话不存在（Session not found），需重新建立会话".to_string());
+        }
+        if folded.contains("auth") || folded.contains("unauthorized") || folded.contains("401") {
+            return AcpError(format!("agent 认证失败：{}", truncate_chars(text, 160)));
+        }
+        match code {
+            Some(-32603) => AcpError(format!("agent 内部错误：{}", truncate_chars(text, 160))),
+            Some(code) => AcpError(format!(
+                "agent 返回错误（code={code}）：{}",
+                truncate_chars(text, 160)
+            )),
+            None => AcpError(format!("agent 返回错误：{}", truncate_chars(text, 160))),
+        }
+    }
+
+    /// 供上层按错误类别做状态决策，而不是解析错误文本
+    #[allow(dead_code)]
+    pub fn kind_hint(&self) -> Option<&'static str> {
+        let text = self.0.as_str();
+        if text.starts_with("已取消") {
+            Some("cancelled")
+        } else if text.contains("会话不存在") {
+            Some("session_not_found")
+        } else if text.contains("认证失败") {
+            Some("auth_required")
+        } else {
+            None
+        }
+    }
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+/// 解析 state_update 的 state 字段，兼容 v1 字符串态与 v2 结构化态
+fn parse_state_update(update: &Value) -> Option<(AcpPhase, Option<String>, Option<Vec<AcpBackgroundItem>>)> {
+    let state = update.get("state")?;
+    let (phase, payload) = match state {
+        Value::String(name) => (
+            match name.as_str() {
+                "running" => AcpPhase::Running,
+                "requires_action" => AcpPhase::RequiresAction,
+                "idle" => AcpPhase::Idle,
+                _ => AcpPhase::Unreported,
+            },
+            update.clone(),
+        ),
+        Value::Object(map) => {
+            // serde 外部标记枚举：{"Idle": {"stopReason": ..., "background": [...]}}
+            let (name, body) = map.iter().next()?;
+            let phase = match name.as_str() {
+                "Running" | "running" => AcpPhase::Running,
+                "RequiresAction" | "requires_action" => AcpPhase::RequiresAction,
+                "Idle" | "idle" => AcpPhase::Idle,
+                _ => AcpPhase::Unreported,
+            };
+            let mut body = body.clone();
+            if !body.is_object() {
+                body = Value::Object(serde_json::Map::new());
+            }
+            // 兼容把 stopReason/background 直接放在 state 对象里的方言
+            if body.get("stopReason").is_none() {
+                if let Some(reason) = map.get("stopReason") {
+                    body["stopReason"] = reason.clone();
+                }
+            }
+            if body.get("background").is_none() {
+                if let Some(bg) = map.get("background") {
+                    body["background"] = bg.clone();
+                }
+            }
+            (phase, body)
+        }
+        _ => return None,
+    };
+    let stop_reason = payload
+        .get("stopReason")
+        .and_then(|reason| {
+            reason.as_str().map(String::from).or_else(|| {
+                reason
+                    .as_object()
+                    .and_then(|obj| obj.keys().next())
+                    .cloned()
+            })
+        })
+        .map(|reason| reason.to_ascii_lowercase());
+    let background = payload.get("background").and_then(parse_background_items);
+    Some((phase, stop_reason, background))
+}
+
+fn parse_background_items(value: &Value) -> Option<Vec<AcpBackgroundItem>> {
+    let array = value.as_array()?;
+    let mut items = Vec::new();
+    for entry in array {
+        let (kind, body) = if let Some(obj) = entry.as_object() {
+            if obj.len() == 1 {
+                if let Some((key, body)) = obj.iter().next() {
+                    (key.as_str(), body)
+                } else {
+                    continue;
+                }
+            } else {
+                (
+                    obj.get("kind")
+                        .or_else(|| obj.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("other"),
+                    entry,
+                )
+            }
+        } else {
+            continue;
+        };
+        let id = body
+            .get("toolCallId")
+            .or_else(|| body.get("terminalId"))
+            .or_else(|| body.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let label = body
+            .get("title")
+            .or_else(|| body.get("name"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        items.push(AcpBackgroundItem {
+            kind: match kind {
+                "ToolCall" | "tool_call" => "tool_call",
+                "Terminal" | "terminal" => "terminal",
+                _ => "other",
+            }
+            .to_string(),
+            id,
+            label,
+        });
+    }
+    Some(items)
+}
 
 /// 读循环分发的事件：更新载荷 / 权限请求（需回复 outcome）/ 进程关闭。
 #[derive(Debug)]
@@ -68,6 +290,17 @@ struct Inner {
     content_tick: AtomicU64,
     /// bind_client 绑定线程后设置的 thread_id（读循环同步回调使用）
     on_update_label: Mutex<String>,
+    /// initialize 握手能力快照
+    capabilities: Mutex<AcpCapabilities>,
+    /// 协议级会话状态（由 state_update + tool/terminal 终态驱动）
+    state: Mutex<AcpSessionState>,
+    /// 最近 wire 摘要与 stderr 尾部（排障用，不进聊天消息）
+    wire_log: Mutex<VecDeque<WireEvent>>,
+    stderr_tail: Mutex<VecDeque<String>>,
+    /// 本回合是否已请求取消：用于把 agent 回的 abort 归类为 Cancelled
+    cancel_requested: AtomicBool,
+    /// 协议状态更新计数（探测 agent 是否上报 state_update 与状态变化频率）
+    state_tick: AtomicU64,
 }
 
 impl Clone for AcpClient {
@@ -93,7 +326,7 @@ impl AcpClient {
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .env_clear()
             .envs(env);
         #[cfg(unix)]
@@ -109,6 +342,10 @@ impl AcpClient {
             .stdout
             .take()
             .ok_or_else(|| AcpError("agent stdout unavailable".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AcpError("agent stderr unavailable".to_string()))?;
 
         let client = AcpClient(Arc::new(Inner {
             child: Mutex::new(Some(child)),
@@ -124,11 +361,45 @@ impl AcpClient {
             modes: Mutex::new(None),
             on_update: Mutex::new(None),
             on_update_label: Mutex::new(String::new()),
+            capabilities: Mutex::new(AcpCapabilities::default()),
+            state: Mutex::new(AcpSessionState::default()),
+            wire_log: Mutex::new(VecDeque::new()),
+            stderr_tail: Mutex::new(VecDeque::new()),
+            cancel_requested: AtomicBool::new(false),
+            state_tick: AtomicU64::new(0),
             update_tick: AtomicU64::new(0),
             content_tick: AtomicU64::new(0),
             permission_reply: reply_tx,
             cwd: cwd.to_string(),
         }));
+
+        // stderr 泵：Zed 同类做法——agent 崩溃/握手失败时不再只剩 "failed to start"，
+        // 可把真实 stderr 尾部带进错误与 wire 日志（不进聊天消息）
+        {
+            let stderr_inner = client.0.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let text = line.trim_end_matches(['\n', '\r']).to_string();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    crate::logging::warn(&format!("agent stderr: {}", truncate_chars(&text, 500)));
+                    let mut tail = stderr_inner.stderr_tail.lock().unwrap();
+                    if tail.len() >= STDERR_TAIL_LIMIT {
+                        tail.pop_front();
+                    }
+                    tail.push_back(text.clone());
+                    stderr_inner.record_wire("stderr", truncate_chars(&text, 500));
+                }
+            });
+        }
 
         // 读循环：响应配对 + 通知分发 + server 请求处理
         let reader_inner = client.0.clone();
@@ -161,6 +432,7 @@ impl AcpClient {
                 eprintln!("[dbg acp] read: method={:?} id={:?}", 
                     message.get("method").and_then(Value::as_str),
                     message.get("id").map(|v| v.to_string()));
+                reader_inner.record_wire("in", wire_summary(&message));
                 dispatch(&reader_inner, message);
             }
             reader_inner.closed.store(true, Ordering::SeqCst);
@@ -203,16 +475,41 @@ impl AcpClient {
                 Some(INITIALIZE_TIMEOUT),
             )
             .await?;
+        client.0.record_wire("in", wire_summary(&response));
         if response.get("error").is_some_and(|error| !error.is_null()) {
+            let detail = AcpError::from_rpc_error(
+                response.get("error").unwrap_or(&Value::Null),
+                false,
+            );
+            let stderr_tail = client.stderr_tail_text();
             client.close().await;
-            let detail = response
-                .get("error")
-                .map(|error| error.to_string())
-                .unwrap_or_default();
             return Err(AcpError(format!(
-                "agent initialize failed: {}",
-                detail.chars().take(200).collect::<String>()
+                "agent initialize failed: {}{}",
+                detail.0,
+                stderr_tail
+                    .map(|tail| format!(" | stderr: {tail}"))
+                    .unwrap_or_default()
             )));
+        }
+        {
+            let result = response.get("result").cloned().unwrap_or(Value::Null);
+            let mut capabilities = client.0.capabilities.lock().unwrap();
+            capabilities.protocol_version = result
+                .get("protocolVersion")
+                .and_then(Value::as_i64)
+                .or(Some(PROTOCOL_VERSION));
+            capabilities.agent_capabilities = result
+                .get("agentCapabilities")
+                .cloned()
+                .unwrap_or(Value::Null);
+            capabilities.session_capabilities = result
+                .get("sessionCapabilities")
+                .cloned()
+                .unwrap_or(Value::Null);
+            capabilities.prompt_capabilities = result
+                .get("promptCapabilities")
+                .cloned()
+                .unwrap_or(Value::Null);
         }
         #[cfg(test)]
         eprintln!("[dbg acp] initialize ok, response null={}", response.is_null());
@@ -239,6 +536,7 @@ impl AcpClient {
             "method": method,
             "params": params,
         });
+        self.0.record_wire("out", wire_summary(&payload));
         if let Err(error) = send_payload(&self.0, &payload).await {
             self.0.pending.lock().unwrap().remove(&request_id);
             return Err(AcpError(format!("agent pipe closed: {error}")));
@@ -271,6 +569,9 @@ impl AcpClient {
     /// session/load → adopt_session（sessionId 以入参兜底——不少 agent
     /// 响应体不再重复 sessionId，漏兜底会误触发 session/new 丢上下文）
     pub async fn load_session(&self, acp_session_id: &str, cwd: &str) -> Result<Value, AcpError> {
+        if acp_session_id.trim().is_empty() {
+            return Err(AcpError("load_session requires a non-empty sessionId".to_string()));
+        }
         let response = self
             .request(
                 "session/load",
@@ -309,13 +610,13 @@ impl AcpClient {
         let session_id = result
             .get("sessionId")
             .and_then(Value::as_str)
-            .map(String::from);
-        {
-            let mut current = self.0.session_id.lock().unwrap();
-            *current = session_id
-                .or_else(|| fallback_session_id.map(String::from))
-                .or_else(|| current.clone());
-        }
+            .filter(|id| !id.trim().is_empty());
+        let session_id = session_id
+            .map(String::from)
+            .or_else(|| fallback_session_id.filter(|id| !id.trim().is_empty()).map(String::from));
+        let session_id = session_id
+            .ok_or_else(|| AcpError(format!("{label} returned no valid sessionId")))?;
+        *self.0.session_id.lock().unwrap() = Some(session_id);
         let config_options = result
             .get("configOptions")
             .and_then(Value::as_array)
@@ -515,6 +816,13 @@ impl AcpClient {
         // 而它实际还挂着 pending 工具调用。
         const IDLE_LIMIT: Duration = Duration::from_secs(300);
         const TOTAL_LIMIT: Duration = Duration::from_secs(4 * 3600);
+        self.0.cancel_requested.store(false, Ordering::SeqCst);
+        // 新回合开始：上一回合遗留的未收束工具/状态不作为本回合证据
+        {
+            let mut state = self.0.state.lock().unwrap();
+            state.unfinished_tools.clear();
+            state.stop_reason = None;
+        }
         let request_id = self.0.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, mut receiver) = oneshot::channel();
         self.0.pending.lock().unwrap().insert(request_id, sender);
@@ -524,6 +832,7 @@ impl AcpClient {
             "method": "session/prompt",
             "params": {"sessionId": session_id, "prompt": blocks},
         });
+        self.0.record_wire("out", wire_summary(&payload));
         if let Err(error) = send_payload(&self.0, &payload).await {
             self.0.pending.lock().unwrap().remove(&request_id);
             return Err(AcpError(format!("agent pipe closed: {error}")));
@@ -569,12 +878,12 @@ impl AcpClient {
             return Err(AcpError("prompt timed out".to_string()));
         }
         if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
-            let detail = error.to_string();
-            return Err(AcpError(format!(
-                "prompt failed: {}",
-                detail.chars().take(200).collect::<String>()
-            )));
+            return Err(AcpError::from_rpc_error(
+                error,
+                self.0.cancel_requested.load(Ordering::SeqCst),
+            ));
         }
+        self.0.cancel_requested.store(false, Ordering::SeqCst);
         self.0.completed_turn.store(true, Ordering::SeqCst);
         Ok(response
             .get("result")
@@ -591,6 +900,7 @@ impl AcpClient {
 
     /// session/cancel 通知
     pub async fn cancel(&self) {
+        self.0.cancel_requested.store(true, Ordering::SeqCst);
         let session_id = self.0.session_id.lock().unwrap().clone();
         let Some(session_id) = session_id else {
             return;
@@ -603,6 +913,7 @@ impl AcpClient {
             "method": "session/cancel",
             "params": {"sessionId": session_id},
         });
+        self.0.record_wire("out", wire_summary(&payload));
         let _ = send_payload(&self.0, &payload).await;
     }
 
@@ -689,6 +1000,29 @@ impl AcpClient {
     pub fn has_completed_turn(&self) -> bool {
         self.0.completed_turn.load(Ordering::SeqCst)
     }
+
+    /// 协议级会话状态快照（phase=Unreported 表示 agent 未上报，不是「已完成」）
+    pub fn session_state(&self) -> AcpSessionState {
+        self.0.state.lock().unwrap().clone()
+    }
+
+    pub fn capabilities(&self) -> AcpCapabilities {
+        self.0.capabilities.lock().unwrap().clone()
+    }
+
+    #[allow(dead_code)] // 能力探测：统计 agent 上报 state_update 的频率
+    pub fn state_tick(&self) -> u64 {
+        self.0.state_tick.load(Ordering::SeqCst)
+    }
+
+    pub fn stderr_tail_text(&self) -> Option<String> {
+        self.0.stderr_tail_text()
+    }
+
+    #[allow(dead_code)]
+    pub fn wire_log(&self) -> Vec<WireEvent> {
+        self.0.wire_log.lock().unwrap().iter().cloned().collect()
+    }
 }
 
 async fn send_payload(inner: &Inner, payload: &Value) -> Result<(), std::io::Error> {
@@ -752,12 +1086,12 @@ fn dispatch(inner: &Arc<Inner>, message: Value) {
         // 读线程内联调用 on_update 的行为），否则竞态丢失流式事件。
         Some("session/update") | Some("session/development/update") => {
             inner.update_tick.fetch_add(1, Ordering::SeqCst);
-            inner.content_tick.fetch_add(1, Ordering::SeqCst);
             if let Some(update) = message
                 .get("params")
                 .and_then(|params| params.get("update"))
                 .cloned()
             {
+                inner.observe_update(&update);
                 let callback = inner.on_update.lock().unwrap().clone();
                 if let Some(callback) = callback {
                     let label = inner.on_update_label.lock().unwrap().clone();
@@ -782,5 +1116,298 @@ fn dispatch(inner: &Arc<Inner>, message: Value) {
         _ => {
             // 其他通知：忽略
         }
+    }
+}
+
+/// 把 JSON-RPC 帧压成单行摘要（wire 日志只留证据，不落聊天消息）
+fn wire_summary(message: &Value) -> String {
+    let method = message.get("method").and_then(Value::as_str);
+    let error = message.get("error");
+    let params = message.get("params");
+    let update = params.and_then(|p| p.get("update"));
+    let kind = update
+        .and_then(|u| u.get("sessionUpdate"))
+        .and_then(Value::as_str);
+    let mut summary = String::new();
+    if let Some(method) = method {
+        summary.push_str(method);
+        if let Some(id) = message.get("id") {
+            summary.push_str(&format!(" id={id}"));
+        }
+    } else if error.is_some_and(|e| !e.is_null()) {
+        let code = error.and_then(|e| e.get("code")).map(|c| c.to_string()).unwrap_or_default();
+        summary.push_str(&format!("error code={code}"));
+    } else {
+        summary.push_str("response");
+    }
+    if let Some(kind) = kind {
+        summary.push_str(&format!(" update={kind}"));
+        if kind == "state_update" {
+            if let Some(state) = update.and_then(|u| u.get("state")) {
+                summary.push_str(&format!(" state={state}"));
+            }
+        } else if let Some(status) = update.and_then(|u| u.get("status")) {
+            summary.push_str(&format!(" status={status}"));
+        }
+    }
+    if let Some(reason) = message
+        .get("result")
+        .and_then(|r| r.get("stopReason"))
+        .and_then(Value::as_str)
+    {
+        summary.push_str(&format!(" stopReason={reason}"));
+    }
+    if let Some(code) = error.and_then(|e| e.get("code")) {
+        summary.push_str(&format!(" code={code}"));
+    }
+    truncate_chars(&summary, 300)
+}
+
+impl Inner {
+    fn record_wire(&self, direction: &'static str, summary: String) {
+        if std::env::var_os("SESSION_TRAIL_ACP_WIRE_LOG").is_some() {
+            crate::logging::info(&format!("acp wire {direction}: {summary}"));
+        }
+        let mut log = self.wire_log.lock().unwrap();
+        if log.len() >= WIRE_LOG_LIMIT {
+            log.pop_front();
+        }
+        log.push_back(WireEvent { direction, summary });
+    }
+
+    fn stderr_tail_text(&self) -> Option<String> {
+        let tail = self.stderr_tail.lock().unwrap();
+        if tail.is_empty() {
+            None
+        } else {
+            Some(tail.iter().cloned().collect::<Vec<_>>().join(" | "))
+        }
+    }
+
+    /// 按证据类型更新会话状态：协议 state_update / 工具终态 / 内容事件分别计数，
+    /// 控制态（usage_update 等）不再冒充「流式内容」。
+    fn observe_update(&self, update: &Value) {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "state_update" => {
+                self.state_tick.fetch_add(1, Ordering::SeqCst);
+                if let Some((phase, stop_reason, background)) = parse_state_update(update) {
+                    crate::logging::info(&format!(
+                        "chat acp state_update: phase={phase:?} stop_reason={stop_reason:?} \
+                         background={:?}",
+                        background.as_ref().map(Vec::len)
+                    ));
+                    let mut state = self.state.lock().unwrap();
+                    state.phase = phase;
+                    state.stop_reason = stop_reason;
+                    state.background = background;
+                    state.state_reported = true;
+                }
+                // 状态更新是元数据而非内容，不递增 content_tick
+            }
+            "tool_call" | "tool_call_update" => {
+                let id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+                let title = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                if !id.is_empty() {
+                    let mut state = self.state.lock().unwrap();
+                    if matches!(status, "completed" | "cancelled" | "failed") {
+                        state.unfinished_tools.retain(|item| item.id != id);
+                    } else if let Some(existing) =
+                        state.unfinished_tools.iter_mut().find(|item| item.id == id)
+                    {
+                        if title.is_some() {
+                            existing.label = title;
+                        }
+                    } else {
+                        state.unfinished_tools.push(AcpBackgroundItem {
+                            kind: "tool_call".to_string(),
+                            id: id.clone(),
+                            label: title,
+                        });
+                    }
+                }
+                self.content_tick.fetch_add(1, Ordering::SeqCst);
+            }
+            "terminal_update" => {
+                if update.get("exitStatus").is_some() {
+                    self.content_tick.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            "agent_message_chunk"
+            | "agent_thought_chunk"
+            | "user_message_chunk"
+            | "agent_message"
+            | "agent_thought"
+            | "session_message_chunk" => {
+                self.content_tick.fetch_add(1, Ordering::SeqCst);
+            }
+            // usage_update / config_options_update / available_commands_update /
+            // session_info_update 等纯控制通知：update_tick 已在 dispatch 递增，
+            // 但不算内容进展，不重置停滞观察计时。
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_client() -> AcpClient {
+        let (events, _) = mpsc::unbounded_channel();
+        let (permission_reply, _) = mpsc::unbounded_channel();
+        AcpClient(Arc::new(Inner {
+            child: Mutex::new(None),
+            stdin: tokio::sync::Mutex::new(None),
+            closed: AtomicBool::new(false),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicI64::new(1),
+            events,
+            on_update: Mutex::new(None),
+            session_id: Mutex::new(None),
+            resumed_fallback: AtomicBool::new(false),
+            completed_turn: AtomicBool::new(false),
+            config_options: Mutex::new(vec![]),
+            modes: Mutex::new(None),
+            permission_reply,
+            cwd: String::new(),
+            update_tick: AtomicU64::new(0),
+            content_tick: AtomicU64::new(0),
+            on_update_label: Mutex::new(String::new()),
+            capabilities: Mutex::new(AcpCapabilities::default()),
+            state: Mutex::new(AcpSessionState::default()),
+            wire_log: Mutex::new(VecDeque::new()),
+            stderr_tail: Mutex::new(VecDeque::new()),
+            cancel_requested: AtomicBool::new(false),
+            state_tick: AtomicU64::new(0),
+        }))
+    }
+
+    #[tokio::test]
+    async fn adopt_session_rejects_empty_session_id() {
+        // CodeBuddy 的 session/load 回 ok 但不带 sessionId：空 fallback 不能被采纳为会话 ID
+        let client = stub_client();
+        assert!(client
+            .adopt_session(serde_json::json!({"result": {}}), "session/load", None)
+            .await
+            .is_err());
+        assert!(client.session_id().is_none());
+        assert!(client
+            .adopt_session(serde_json::json!({"result": {}}), "session/load", Some(""))
+            .await
+            .is_err());
+        assert!(client.session_id().is_none());
+
+        client
+            .adopt_session(serde_json::json!({"result": {}}), "session/load", Some("valid-id"))
+            .await
+            .unwrap();
+        assert_eq!(client.session_id().as_deref(), Some("valid-id"));
+    }
+
+    #[tokio::test]
+    async fn load_session_rejects_empty_id_without_rpc() {
+        let client = stub_client();
+        let error = client.load_session("", "/tmp").await.unwrap_err();
+        assert!(error.0.contains("sessionId"), "unexpected error: {error}");
+        assert!(client.0.pending.lock().unwrap().is_empty(), "不应发出 RPC");
+    }
+
+    #[test]
+    fn state_update_parses_v1_string_and_v2_background() {
+        let v1 = serde_json::json!({"sessionUpdate": "state_update", "state": "requires_action"});
+        assert_eq!(parse_state_update(&v1).unwrap().0, AcpPhase::RequiresAction);
+
+        let v2 = serde_json::json!({
+            "sessionUpdate": "state_update",
+            "state": {
+                "Idle": {
+                    "stopReason": "end_turn",
+                    "background": [
+                        {"ToolCall": {"toolCallId": "tc1", "title": "长跑命令"}},
+                        {"Terminal": {"terminalId": "term1"}}
+                    ]
+                }
+            }
+        });
+        let (phase, reason, background) = parse_state_update(&v2).unwrap();
+        assert_eq!(phase, AcpPhase::Idle);
+        assert_eq!(reason.as_deref(), Some("end_turn"));
+        let items = background.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, "tool_call");
+        assert_eq!(items[0].id, "tc1");
+        assert_eq!(items[0].label.as_deref(), Some("长跑命令"));
+        assert_eq!(items[1].kind, "terminal");
+        assert_eq!(items[1].id, "term1");
+    }
+
+    #[test]
+    fn rpc_error_is_classified_without_raw_json() {
+        let session_err = serde_json::json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": {"details": "Session not found: "}
+        });
+        let err = AcpError::from_rpc_error(&session_err, false);
+        assert_eq!(err.kind_hint(), Some("session_not_found"));
+        assert!(!err.0.contains('{'), "不应把裸 JSON 塞进气泡: {}", err.0);
+
+        let abort = serde_json::json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": {"details": "This operation was aborted"}
+        });
+        let err = AcpError::from_rpc_error(&abort, true);
+        assert_eq!(err.kind_hint(), Some("cancelled"));
+
+        let missing = serde_json::json!({"code": -32002, "message": "Resource not found"});
+        assert_eq!(AcpError::from_rpc_error(&missing, false).kind_hint(), Some("session_not_found"));
+    }
+
+    #[test]
+    fn observe_update_tracks_tools_and_distinguishes_control_from_content() {
+        let client = stub_client();
+        assert_eq!(client.session_state().phase, AcpPhase::Unreported);
+        assert_eq!(client.session_state().state_reported, false);
+
+        client.0.observe_update(&serde_json::json!({
+            "sessionUpdate": "usage_update", "usage": {"totalTokens": 10}
+        }));
+        assert_eq!(client.content_tick(), 0, "usage_update 不算内容进展");
+
+        client.0.observe_update(&serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Bash"
+        }));
+        assert_eq!(client.content_tick(), 1);
+        assert_eq!(client.session_state().unfinished_tools.len(), 1);
+        assert_eq!(
+            client.session_state().unfinished_tools[0].label.as_deref(),
+            Some("Bash")
+        );
+
+        client.0.observe_update(&serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"
+        }));
+        assert!(client.session_state().unfinished_tools.is_empty(), "终态应移除未完成工具");
+
+        client.0.observe_update(&serde_json::json!({
+            "sessionUpdate": "state_update",
+            "state": {"Idle": {"background": []}}
+        }));
+        assert_eq!(client.content_tick(), 2, "state_update 不算内容进展");
+        assert_eq!(client.state_tick(), 1);
+        let state = client.session_state();
+        assert!(state.state_reported);
+        assert_eq!(state.phase, AcpPhase::Idle);
+        assert_eq!(state.background, Some(vec![]), "明确空列表 ≠ 未上报");
     }
 }

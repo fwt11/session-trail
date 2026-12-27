@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::sync::{oneshot, Notify};
 
-use crate::chat::acp::{AcpClient, AcpError, AcpEvent};
+use crate::chat::acp::{AcpClient, AcpError, AcpEvent, AcpPhase, AcpSessionState};
 use crate::chat::parsers::{chat_backends, resolve_executable, ChatBackend, PromptVia};
 use crate::models::ChatThread;
 use crate::store::Store;
@@ -61,6 +61,15 @@ pub const POST_TURN_IDLE_SECONDS: u64 = 600;
 pub const STALL_SWEEP_INTERVAL: u64 = 15;
 pub const CONTENT_STALL_WARN_SECS: u64 = 60;
 pub const CONTENT_STALL_HINT_SECS: u64 = 120;
+
+/// 停滞/状态观察：区分协议上报态与客观观测，避免用二选一猜谜文案
+#[derive(Clone)]
+struct StallWatch {
+    tick: u64,
+    quiet_since: Instant,
+    level: u8,
+    reported_state: Option<String>,
+}
 /// 长会话治理：单线程消息超过该数量后打 compaction 触发点标记
 pub const HISTORY_COMPACTION_THRESHOLD: usize = 200;
 
@@ -492,6 +501,59 @@ pub(crate) fn is_meaningful_post_turn_update(update: &Value) -> bool {
     }
 }
 
+/// 协议态去重签名：同一状态只向对话流推送一次事实说明
+fn state_signature(state: &AcpSessionState) -> String {
+    match state.phase {
+        AcpPhase::Running => "running".to_string(),
+        AcpPhase::RequiresAction => "requires_action".to_string(),
+        AcpPhase::Unreported => "unreported".to_string(),
+        AcpPhase::Idle => {
+            let reason = state.stop_reason.as_deref().unwrap_or("");
+            match state.background.as_ref() {
+                Some(items) => format!(
+                    "idle:{}:{reason}",
+                    items
+                        .iter()
+                        .map(|item| format!("{}:{}", item.kind, item.id))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                None => format!("idle:unreported_bg:{reason}"),
+            }
+        }
+    }
+}
+
+/// 把 agent 明确上报的状态转成可核实的事实文案（不推测原因）
+fn factual_state_text(state: &AcpSessionState) -> Option<String> {
+    let reason = state
+        .stop_reason
+        .as_deref()
+        .map(|r| format!("（{r}）"))
+        .unwrap_or_default();
+    match state.phase {
+        AcpPhase::Running | AcpPhase::Unreported => None,
+        AcpPhase::RequiresAction => Some("agent 正在等待审批或输入".to_string()),
+        AcpPhase::Idle => match state.background.as_ref() {
+            Some(items) if !items.is_empty() => {
+                let names: Vec<String> = items
+                    .iter()
+                    .map(|item| item.label.clone().unwrap_or_else(|| item.id.clone()))
+                    .collect();
+                Some(format!(
+                    "agent 已报告回合结束{reason}，后台仍有 {} 项工作在运行：{}",
+                    items.len(),
+                    names.join("、")
+                ))
+            }
+            Some(_) => Some(format!("agent 已报告回合结束{reason}，无后台工作")),
+            None => Some(format!(
+                "agent 已报告回合结束{reason}（未报告后台工作列表）"
+            )),
+        },
+    }
+}
+
 #[derive(Clone)]
 pub struct PostTurnActivity {
     /// 助手正文（回合外说的话）
@@ -878,7 +940,7 @@ pub struct ChatManager {
     /// 审批待处理桌面通知钩子（runtime 装配真实通知；测试注入记录桩）
     approval_notify: Mutex<Option<NotifyHook>>,
     /// 内容流停滞巡检状态：thread → (上次 content_tick, 上次变化时刻, 已告警档位)
-    stall_state: Mutex<HashMap<String, (u64, Instant, u8)>>,
+    stall_state: Mutex<HashMap<String, StallWatch>>,
     /// 回合外活动：agent 在 ACP prompt 返回之后仍在继续工作的那段时间
     post_turn: Mutex<HashMap<String, PostTurnActivity>>,
     /// 回合外收到的 session/update 计数（排障留痕：这些更新此前整段被丢弃）
@@ -972,9 +1034,11 @@ impl ChatManager {
         self.prefetch_all_configs();
     }
 
-    /// 内容停滞巡检（每 STALL_SWEEP_INTERVAL 秒）：对每个「有 ACP 客户端且回合进行中」
-    /// 的线程比较 content_tick。60s 无内容更新 → desktop.log 告警；120s → 对话流内
-    /// 系统提示。控制活动（审批/心跳）不计入——那是这次断流不可见的根因。
+    /// 会话状态巡检（每 STALL_SWEEP_INTERVAL 秒）：
+    /// 1) agent 上报 state_update 时，直接按协议态（Running / RequiresAction /
+    ///    Idle + background）陈述事实，不再用计时器猜「后台任务还是挂起」；
+    /// 2) agent 未上报状态时，120s 仅给出客观观测（静默时长、未收束工具、进程存活），
+    ///    明确标注状态未知，绝不臆测原因。控制活动（usage_update 等）不算内容进展。
     fn sweep_stream_stalls(&self) {
         // 回合外活动的落库与收束（每 15s 一次）
         self.flush_post_turn_activities();
@@ -989,31 +1053,85 @@ impl ChatManager {
                 continue;
             }
             live_threads.insert(thread_id.clone());
-            let tick = client.content_tick();
-            let entry = state
-                .entry(thread_id.clone())
-                .or_insert((tick, Instant::now(), 0));
-            if entry.0 != tick {
-                *entry = (tick, Instant::now(), 0);
+            let session = client.session_state();
+            if session.state_reported {
+                let signature = state_signature(&session);
+                let entry = state.entry(thread_id.clone()).or_insert_with(|| StallWatch {
+                    tick: client.content_tick(),
+                    quiet_since: Instant::now(),
+                    level: 0,
+                    reported_state: None,
+                });
+                if entry.reported_state.as_deref() != Some(signature.as_str()) {
+                    entry.reported_state = Some(signature);
+                    entry.level = 0;
+                    if let Some(text) = factual_state_text(&session) {
+                        crate::logging::info(&format!(
+                            "chat acp reported state: thread={thread_id} {text}"
+                        ));
+                        turn.emit(json!({
+                            "type": "system",
+                            "code": "session_state",
+                            "text": text,
+                            "phase": session.phase,
+                            "background": session.background,
+                            "stop_reason": session.stop_reason,
+                        }));
+                    }
+                }
                 continue;
             }
-            let quiet_secs = entry.1.elapsed().as_secs();
-            if quiet_secs >= CONTENT_STALL_HINT_SECS && entry.2 < 2 {
-                entry.2 = 2;
+            let tick = client.content_tick();
+            let entry = state.entry(thread_id.clone()).or_insert_with(|| StallWatch {
+                tick,
+                quiet_since: Instant::now(),
+                level: 0,
+                reported_state: None,
+            });
+            if entry.tick != tick {
+                *entry = StallWatch {
+                    tick,
+                    quiet_since: Instant::now(),
+                    level: 0,
+                    reported_state: None,
+                };
+                continue;
+            }
+            let quiet_secs = entry.quiet_since.elapsed().as_secs();
+            if quiet_secs >= CONTENT_STALL_HINT_SECS && entry.level < 2 {
+                entry.level = 2;
+                let tools = &session.unfinished_tools;
+                let tool_names: Vec<String> = tools
+                    .iter()
+                    .map(|item| item.label.clone().unwrap_or_else(|| item.id.clone()))
+                    .collect();
+                let tools_text = if tool_names.is_empty() {
+                    "无未完成工具".to_string()
+                } else {
+                    format!("未完成工具 {} 项：{}", tool_names.len(), tool_names.join("、"))
+                };
+                let alive = client.alive();
+                let text = format!(
+                    "已 {quiet_secs} 秒无流式内容；{tools_text}；agent 进程{}；该 agent 未上报会话状态，当前状态未知",
+                    if alive { "存活" } else { "已退出" }
+                );
                 crate::logging::warn(&format!(
-                    "chat stream stall: thread={thread_id} no session/update for {quiet_secs}s \
-                     (turn alive; agent-side buffering suspected)"
+                    "chat stream observation: thread={thread_id} {text}"
                 ));
                 turn.emit(json!({
                     "type": "system",
                     "code": "stream_stall",
                     "n": quiet_secs,
-                    "text": format!("已 {quiet_secs} 秒无流式更新，agent 可能仍在后台执行长任务。"),
+                    "text": text,
+                    "unfinished_tools": tool_names,
+                    "process_alive": alive,
+                    "state_reported": false,
                 }));
-            } else if quiet_secs >= CONTENT_STALL_WARN_SECS && entry.2 < 1 {
-                entry.2 = 1;
+            } else if quiet_secs >= CONTENT_STALL_WARN_SECS && entry.level < 1 {
+                entry.level = 1;
                 crate::logging::warn(&format!(
-                    "chat stream stall warning: thread={thread_id} no session/update for {quiet_secs}s"
+                    "chat stream quiet: thread={thread_id} no content for {quiet_secs}s \
+                     (state unreported)"
                 ));
             }
         }
@@ -2088,9 +2206,13 @@ impl ChatManager {
             .ok()
             .flatten()
             .unwrap_or_else(|| thread.clone());
-        // 仅当线程尚无 acp_session_id（全新线程）时才复用起始页预建的空白
+        // 仅当线程尚无有效 acp_session_id（全新线程）时才复用起始页预建的空白
         // 会话——避免空白预建会话劫持旧线程、跳过 load_session 造成失忆。
-        if thread.acp_session_id.is_none() {
+        let previous_session_id = thread
+            .acp_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty());
+        if previous_session_id.is_none() {
             let pending = self
                 .pending_sessions
                 .lock()
@@ -2152,14 +2274,17 @@ impl ChatManager {
             error
         })?;
         let mut resumed = false;
-        let had_prev_session = thread.acp_session_id.is_some();
-        if let Some(acp_session_id) = &thread.acp_session_id {
-            if client
+        let had_prev_session = previous_session_id.is_some();
+        if let Some(acp_session_id) = previous_session_id {
+            match client
                 .load_session(acp_session_id, &thread.workdir)
                 .await
-                .is_ok()
             {
-                resumed = true;
+                Ok(_) => resumed = true,
+                Err(error) => crate::logging::warn(&format!(
+                    "chat acp session/load failed, creating fresh session: thread={} err={error}",
+                    thread.id
+                )),
             }
         }
         if !resumed {
@@ -2173,7 +2298,7 @@ impl ChatManager {
     }
 
     async fn bind_client_without_pump(&self, thread: &ChatThread, client: &AcpClient) {
-        if let Some(session_id) = client.session_id() {
+        if let Some(session_id) = client.session_id().filter(|id| !id.trim().is_empty()) {
             let _ = self
                 .store
                 .set_thread_acp_session(&thread.id, Some(&session_id));
@@ -2196,7 +2321,7 @@ impl ChatManager {
         client: &AcpClient,
         mut events: mpsc::UnboundedReceiver<AcpEvent>,
     ) {
-        if let Some(session_id) = client.session_id() {
+        if let Some(session_id) = client.session_id().filter(|id| !id.trim().is_empty()) {
             let _ = self
                 .store
                 .set_thread_acp_session(&thread.id, Some(&session_id));
@@ -2862,6 +2987,21 @@ impl ChatManager {
 
     fn flush_post_turn_activities_with_idle(&self, idle_limit: Duration) {
         let now = Instant::now();
+        // agent 明确上报 Idle 且 background 为空列表 → 无需再等 600s 静默窗口，
+        // 直接收束后台活动（未上报 background 时保持 Zed 式诚实：不把未知当完成）
+        let reported_idle_threads: HashSet<String> = self
+            .acp_clients
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (client, _))| {
+                let state = client.session_state();
+                state.state_reported
+                    && state.phase == AcpPhase::Idle
+                    && state.background.as_ref().is_some_and(Vec::is_empty)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         // 先在锁内收集快照，再在锁外落库（不持锁做 IO）。
         // 收束项不先删：终写落库成功后再移除，避免前端看到「已结束」时库里还是旧内容。
         let mut dirty: Vec<(String, PostTurnActivity)> = Vec::new();
@@ -2869,12 +3009,17 @@ impl ChatManager {
         {
             let mut activities = self.post_turn.lock().unwrap();
             for (thread_id, activity) in activities.iter() {
-                if now.duration_since(activity.last_update) >= idle_limit {
+                if now.duration_since(activity.last_update) >= idle_limit
+                    || reported_idle_threads.contains(thread_id)
+                {
                     settled.push((thread_id.clone(), activity.clone()));
                 }
             }
             for (thread_id, activity) in activities.iter_mut() {
-                if activity.blocks.is_empty() || now.duration_since(activity.last_update) >= idle_limit {
+                if activity.blocks.is_empty()
+                    || now.duration_since(activity.last_update) >= idle_limit
+                    || reported_idle_threads.contains(thread_id)
+                {
                     continue;
                 }
                 let signature = (activity.text.len(), activity.thinking.len(), activity.blocks.len());
@@ -3082,6 +3227,22 @@ impl ChatManager {
         }
     }
 
+    /// 当前 ACP 连接的协议级状态快照（供前端区分「协议上报」与「未知」）
+    fn session_state_snapshot(&self, thread_id: &str) -> Option<Value> {
+        let clients = self.acp_clients.lock().unwrap();
+        let (client, _) = clients.get(thread_id)?;
+        let state = client.session_state();
+        let capabilities = client.capabilities();
+        Some(json!({
+            "phase": state.phase,
+            "state_reported": state.state_reported,
+            "background": state.background,
+            "stop_reason": state.stop_reason,
+            "unfinished_tools": state.unfinished_tools,
+            "protocol_version": capabilities.protocol_version,
+        }))
+    }
+
     /// 回合外活动对外快照（前端「后台仍在运行」提示的数据源）
     pub fn post_turn_summaries(&self) -> Vec<Value> {
         let activities = self.post_turn.lock().unwrap();
@@ -3101,6 +3262,14 @@ impl ChatManager {
                 })
             })
             .collect();
+        drop(activities);
+        for item in &mut summaries {
+            if let Some(id) = item["id"].as_str() {
+                if let Some(snapshot) = self.session_state_snapshot(id) {
+                    item["session_state"] = snapshot;
+                }
+            }
+        }
         summaries.sort_by(|a, b| {
             a["updated_at"]
                 .as_str()
@@ -3112,21 +3281,27 @@ impl ChatManager {
 
     /// 单个线程的回合外活动快照
     pub fn post_turn_status(&self, thread_id: &str) -> Option<Value> {
-        let activities = self.post_turn.lock().unwrap();
-        let activity = activities.get(thread_id)?;
-        if activity.blocks.is_empty() {
-            return None;
+        let mut summary = {
+            let activities = self.post_turn.lock().unwrap();
+            let activity = activities.get(thread_id)?;
+            if activity.blocks.is_empty() {
+                return None;
+            }
+            json!({
+                "id": thread_id,
+                "active": true,
+                "updated_at": activity.last_update_at,
+                "tools": activity.unfinished_tools(),
+                "quiet_secs": activity.last_update.elapsed().as_secs(),
+                "preview": activity.preview(),
+                "message_id": activity.message_id,
+                "persisted_revision": activity.persisted_revision,
+            })
+        };
+        if let Some(snapshot) = self.session_state_snapshot(thread_id) {
+            summary["session_state"] = snapshot;
         }
-        Some(json!({
-            "id": thread_id,
-            "active": true,
-            "updated_at": activity.last_update_at,
-            "tools": activity.unfinished_tools(),
-            "quiet_secs": activity.last_update.elapsed().as_secs(),
-            "preview": activity.preview(),
-            "message_id": activity.message_id,
-            "persisted_revision": activity.persisted_revision,
-        }))
+        Some(summary)
     }
 
     /// ACP 权限请求：登记待审批项并阻塞等待 UI 决策（300s 超时按取消）
@@ -4087,7 +4262,9 @@ async fn run_acp_turn(
                 turn.finish();
                 return;
             }
-            let _ = manager.store.set_thread_acp_session(&thread_id, Some(""));
+            // 清空会话引用（空串会被当成有效 ID 触发 load_session("")，
+            // 使 agent 报 "Session not found: "），让 ensure_acp_client 走 session/new
+            let _ = manager.store.set_thread_acp_session(&thread_id, None);
             client.close().await;
             manager.drop_acp_client(&thread_id);
             let Ok(fresh) = manager.get_thread(&thread_id) else {
@@ -4142,7 +4319,7 @@ async fn run_acp_turn(
         turn.blocks.lock().unwrap().len(),
     ));
     turn.flush_persist(&manager.store, &thread_id, true, elapsed_ms());
-    if let Some(session_id) = client.session_id() {
+    if let Some(session_id) = client.session_id().filter(|id| !id.trim().is_empty()) {
         if thread
             .acp_session_id
             .as_ref()
@@ -5853,6 +6030,401 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             "点击后不应再被轮询加回"
         );
     }
+
+    #[tokio::test]
+    async fn prompt_retry_clears_session_ref_and_opens_fresh_session() {
+        // 现场回归：CodeBuddy 停滞触发看门狗取消后，首败重试曾把空串写进
+        // chat_threads.acp_session_id，导致后续 load_session("") / prompt("") 报
+        // "-32603 Session not found: "。重试必须真正清空引用并走 session/new。
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let log = home.path().join("acp-rpc.log");
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+def read_log():
+    try:
+        with open(LOG) as f: return [json.loads(l) for l in f if l.strip()]
+    except FileNotFoundError:
+        return []
+def record(entry):
+    with open(LOG, "a") as f: f.write(json.dumps(entry) + "\n")
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    msg=json.loads(line); rid=msg.get("id"); m=msg.get("method"); params=msg.get("params", {{}})
+    if m == "initialize": send({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":1}}}})
+    elif m == "session/load":
+        record({{"method":m,"sessionId":params.get("sessionId")}})
+        # 复刻 CodeBuddy：回 ok 但不带 sessionId
+        send({{"jsonrpc":"2.0","id":rid,"result":{{}}}})
+    elif m == "session/new":
+        record({{"method":m}})
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"sessionId":"retry-fresh-001"}}}})
+    elif m == "session/prompt":
+        record({{"method":m,"sessionId":params.get("sessionId")}})
+        # 首轮报错触发我方一次性重试；重试进程靠共享日志判断这是第二次 prompt
+        if sum(1 for e in read_log() if e.get("method") == "session/prompt") == 1:
+            send({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32603,"message":"Internal error","data":{{"details":"Session not found: "}}}}}})
+        else:
+            send({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"重试成功"}}}}}}}})
+            send({{"jsonrpc":"2.0","id":rid,"result":{{"stopReason":"end_turn"}}}})
+    elif rid is not None: send({{"jsonrpc":"2.0","id":rid,"result":{{}}}})
+"#,
+                log = log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+
+        let thread = create_kimi_thread(&manager, home.path());
+        manager
+            .store
+            .set_thread_acp_session(&thread.id, Some("stale-session"))
+            .unwrap();
+        let task_id = manager.start_turn(&thread.id, "复现 Session not found", &[]).unwrap();
+        wait_turn(&manager, &task_id, 30).await;
+
+        let entries: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            entries.iter().all(|e| e["sessionId"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)),
+            "任何 RPC 都不应携带空 sessionId: {entries:?}"
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e["method"] == "session/load").count(),
+            1,
+            "重试应清空会话引用、不再 load_session: {entries:?}"
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e["method"] == "session/new").count(),
+            1,
+            "重试应真正新开会话: {entries:?}"
+        );
+        let prompts: Vec<&str> = entries
+            .iter()
+            .filter(|e| e["method"] == "session/prompt")
+            .map(|e| e["sessionId"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(prompts, vec!["stale-session", "retry-fresh-001"]);
+        assert_eq!(
+            manager
+                .store
+                .get_thread(&thread.id)
+                .unwrap()
+                .unwrap()
+                .acp_session_id
+                .as_deref(),
+            Some("retry-fresh-001")
+        );
+        let messages = manager.store.thread_messages(&thread.id, 20).unwrap();
+        let assistant = messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(assistant.contains("重试成功"), "重试回复应落库: {assistant}");
+        assert!(!assistant.contains("Session not found"), "不应把 ACP 错误当最终回复: {assistant}");
+    }
+
+    #[tokio::test]
+    async fn state_update_replaces_stall_guess_with_factual_notice() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method"); sid=(m.get("params") or {}).get("sessionId")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"state-sess"}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-bg","title":"后台构建"}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"state_update","state":{"Idle":{"stopReason":"end_turn","background":[{"ToolCall":{"toolCallId":"tc-bg","title":"后台构建"}}]}}}}})
+        time.sleep(2)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager.start_turn(&thread.id, "长任务状态", &[]).unwrap();
+        for _ in 0..40 {
+            if manager
+                .session_state_snapshot(&thread.id)
+                .map(|s| s["phase"] == "idle")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let snapshot = manager.session_state_snapshot(&thread.id).expect("活动快照");
+        assert_eq!(snapshot["phase"], "idle");
+        assert_eq!(snapshot["state_reported"], true);
+        assert_eq!(snapshot["background"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["stop_reason"], "end_turn");
+
+        manager.sweep_stream_stalls();
+        let turn = manager.active_turn_for(&thread.id).expect("回合仍在跑");
+        let (events, _) = turn.snapshot_from(0);
+        let state_event = events
+            .iter()
+            .find(|event| event["code"] == "session_state")
+            .expect("应推送协议态事实而非停滞猜谜");
+        let text = state_event["text"].as_str().unwrap();
+        assert!(text.contains("后台仍有 1 项工作"), "应列出后台工作: {text}");
+        assert!(!text.contains("可能"), "不再用二选一猜谜: {text}");
+        assert!(
+            events.iter().all(|event| event["code"] != "stream_stall"),
+            "已上报协议态时不应再发无流式更新猜谜"
+        );
+        wait_turn(&manager, &task_id, 30).await;
+    }
+
+    async fn client_reporting_state(home: &Path, state: Value) -> AcpClient {
+        let script = home.join("bin").join("state_probe");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new":
+        raw=os.environ.get("FAKE_STATE_JSON","")
+        if raw:
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe-sess","update":{"sessionUpdate":"state_update","state":json.loads(raw)}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"probe-sess"}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":(m.get("params") or {}).get("sessionId"),"update":{"sessionUpdate":"tool_call","toolCallId":"tc-slow","title":"长时构建"}}})
+        time.sleep(20)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None: send({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut env = acp_env("kimi-code");
+        env.insert("FAKE_STATE_JSON".to_string(), state.to_string());
+        let (client, _events) = AcpClient::start(
+            &[script.to_string_lossy().into_owned()],
+            home.to_string_lossy().as_ref(),
+            &env,
+        )
+        .await
+        .unwrap();
+        client
+            .new_session(home.to_string_lossy().as_ref())
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if client.session_state().state_reported {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(client.session_state().state_reported, "假 agent 应上报协议态");
+        client
+    }
+
+    #[tokio::test]
+    async fn reported_idle_with_empty_background_settles_post_turn_activity() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let thread = create_kimi_thread(&manager, home.path());
+        let client = client_reporting_state(
+            home.path(),
+            json!({"Idle": {"stopReason": "end_turn", "background": []}}),
+        )
+        .await;
+        manager
+            .acp_clients
+            .lock()
+            .unwrap()
+            .insert(thread.id.clone(), (client.clone(), Instant::now()));
+        manager.record_post_turn_update(
+            &thread.id,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-done",
+                "title": "Running: sleep 1",
+                "status": "in_progress"
+            }),
+        );
+        assert!(manager.post_turn_status(&thread.id).is_some());
+
+        manager.flush_post_turn_activities_with_idle(Duration::from_secs(600));
+        assert!(
+            manager.post_turn_status(&thread.id).is_none(),
+            "已明确上报 Idle + 空 background 时应立即收束回合外活动，不必等 600s 静默"
+        );
+        let messages = manager.store.thread_messages(&thread.id, 20).unwrap();
+        assert!(
+            messages.iter().any(|m| m.role == "assistant" && m.duration_ms.is_some()),
+            "收束应终写回合外助手消息并落耗时"
+        );
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn idle_without_background_field_does_not_settle_post_turn_activity() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let thread = create_kimi_thread(&manager, home.path());
+        let client = client_reporting_state(
+            home.path(),
+            json!({"Idle": {"stopReason": "end_turn"}}),
+        )
+        .await;
+        manager
+            .acp_clients
+            .lock()
+            .unwrap()
+            .insert(thread.id.clone(), (client.clone(), Instant::now()));
+        manager.record_post_turn_update(
+            &thread.id,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-unknown",
+                "title": "Running: python3 worker.py",
+                "status": "in_progress"
+            }),
+        );
+        let snapshot = manager.session_state_snapshot(&thread.id).unwrap();
+        assert_eq!(snapshot["phase"], "idle");
+        assert!(snapshot["background"].is_null(), "未上报 background 列表应保持 None");
+
+        manager.flush_post_turn_activities_with_idle(Duration::from_secs(600));
+        assert!(
+            manager.post_turn_status(&thread.id).is_some(),
+            "未报告后台工作列表时不得把「未知」当成「已完成」而误收束"
+        );
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn unreported_state_observation_states_facts_without_guessing() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let script = home.path().join("bin").join("kimi");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+def send(p): sys.stdout.write(json.dumps(p, ensure_ascii=False)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); meth=m.get("method"); sid=(m.get("params") or {}).get("sessionId")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"quiet-sess"}})
+    elif meth=="session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-quiet","title":"长时构建"}}})
+        time.sleep(20)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None: send({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        manager
+            .test_acp_override
+            .lock()
+            .unwrap()
+            .replace(vec![script.to_string_lossy().into_owned()]);
+        let thread = create_kimi_thread(&manager, home.path());
+        let task_id = manager.start_turn(&thread.id, "静默观测", &[]).unwrap();
+        for _ in 0..40 {
+            if manager.stall_state.lock().unwrap().contains_key(&thread.id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // 先跑一次巡检同步 content_tick（首个 tool_call 会推进 tick），
+        // 再把静默起点回拨到 125s 前，模拟 120s 无流式内容。
+        manager.sweep_stream_stalls();
+        {
+            let mut state = manager.stall_state.lock().unwrap();
+            if let Some(watch) = state.get_mut(&thread.id) {
+                watch.quiet_since = Instant::now() - Duration::from_secs(125);
+            }
+        }
+        manager.sweep_stream_stalls();
+        let turn = manager.active_turn_for(&thread.id).expect("回合仍在跑");
+        let (events, _) = turn.snapshot_from(0);
+        let stall = events
+            .iter()
+            .find(|event| event["code"] == "stream_stall")
+            .expect("未上报状态时应给出客观观测");
+        let text = stall["text"].as_str().unwrap();
+        assert!(text.contains("无流式内容"), "应陈述静默事实: {text}");
+        assert!(text.contains("未完成工具 1 项：长时构建"), "应列出未完成工具: {text}");
+        assert!(text.contains("agent 进程存活"), "应陈述进程存活: {text}");
+        assert!(text.contains("当前状态未知"), "应明确状态未知: {text}");
+        assert!(!text.contains("可能"), "不得猜测后台任务或挂起: {text}");
+        assert_eq!(stall["process_alive"], true);
+        assert_eq!(stall["state_reported"], false);
+        assert_eq!(stall["unfinished_tools"], json!(["长时构建"]));
+
+        let client = manager.acp_clients.lock().unwrap().get(&thread.id).unwrap().0.clone();
+        client.close().await;
+        wait_turn(&manager, &task_id, 30).await;
+    }
 }
 
 #[cfg(unix)]
@@ -6480,4 +7052,5 @@ for line in sys.stdin:
         assert_eq!(blocks[0]["code"].as_str(), Some("stream_stall"));
         assert_eq!(blocks[0]["n"].as_u64(), Some(120), "落库块必须保留秒数，否则重渲染显示为「已 秒」");
     }
+
 }

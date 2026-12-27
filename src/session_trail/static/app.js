@@ -5001,6 +5001,8 @@ function normalizeMessageBlocks(item) {
 // 与后端 _record_block 同构：系统事件（审批超时/流停滞提示）落为独立块
 function systemNoteText(blk) {
   if (blk && blk.code) {
+    // 协议态/客观观测由后端给出完整事实文本时优先直出，避免前端再用含糊模板覆盖
+    if ((blk.code === "stream_stall" || blk.code === "session_state") && blk.text) return blk.text;
     const key = `chat.system.${blk.code}`;
     const translated = t(key, blk.code === "stream_stall"
       ? { n: String(blk.n || "") }
@@ -5754,11 +5756,26 @@ function buildConfigChip(option, choices, current, thread) {
   const menu = element("div", "config-chip-menu");
   menu.hidden = true;
 
+  // 有些 agent（CodeBuddy）会给不同 value 的选项起相同 name
+  // （hy4.1-flash 与 hy4.1-flash-paid 都叫 "Hy4.1 flash"）。
+  // 仅对同组内重名的候选用真实 value 消歧，value 本身仍原样提交。
+  const displayNameOf = (choice) => shortOptionName(choice.name || choice.value);
+  const nameCounts = new Map();
+  for (const choice of choices) {
+    const key = displayNameOf(choice).trim().toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+  }
+  const choiceLabel = (choice) => {
+    const name = displayNameOf(choice);
+    const key = name.trim().toLowerCase();
+    if (nameCounts.get(key) < 2 || !choice.value || name === choice.value) return name;
+    return `${name} (${choice.value})`;
+  };
   const labelOf = (value) => {
     if (!value) return t("chat.config_auto");
     const match = choices.find((choice) => choice.value === value);
     if (!match) return value;
-    return shortOptionName(match.name || match.value);
+    return choiceLabel(match);
   };
   const syncButton = (value) => {
     button.textContent = `${labelOf(value)} ▾`;
@@ -5796,8 +5813,8 @@ function buildConfigChip(option, choices, current, thread) {
     const item = element("button", "config-chip-item");
     item.type = "button";
     item.dataset.value = choice.value;
-    item.textContent = shortOptionName(choice.name || choice.value);
-    item.title = choice.name || choice.value;
+    item.textContent = choiceLabel(choice);
+    item.title = [choiceLabel(choice), choice.description].filter(Boolean).join(" · ");
     item.addEventListener("click", () => apply(choice.value));
     menu.append(item);
   }
