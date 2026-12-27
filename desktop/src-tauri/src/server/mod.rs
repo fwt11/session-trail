@@ -2805,11 +2805,11 @@ for line in sys.stdin:
     }
 
     /// CSP 守卫：index.html 里唯一那段内联脚本（首帧前解析主题/语言）必须被
-    /// 两端 CSP 的 sha256 白名单放行——否则暗色用户首帧闪白、html lang 首解析不正确
+    /// CSP 的 sha256 白名单放行——否则暗色用户首帧闪白、html lang 首解析不正确
     /// （该脚本自 0.2.9 起就被 'script-src self' 拦死，2026-12-27 才修）。
     ///
     /// 漂移即红：改动那段内联脚本后必须同步更新
-    /// desktop/src-tauri/src/server/embed.rs 与 src/session_trail/server.py 的哈希。
+    /// desktop/src-tauri/src/server/embed.rs 里的哈希。
     #[test]
     fn csp_whitelists_exactly_the_boot_inline_script() {
         use base64::Engine as _;
@@ -2827,10 +2827,7 @@ for line in sys.stdin:
             out
         }
 
-        let html_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../src/session_trail/static/index.html"
-        );
+        let html_path = concat!(env!("CARGO_MANIFEST_DIR"), "/ui/index.html");
         let html = std::fs::read_to_string(html_path).expect("读取 index.html");
         let scripts = inline_scripts(&html);
         assert_eq!(
@@ -2844,21 +2841,11 @@ for line in sys.stdin:
             base64::engine::general_purpose::STANDARD.encode(digest)
         );
 
-        // ① Rust 端 CSP 必须放行该哈希
+        // CSP 必须放行该哈希
         assert!(
             embed::CONTENT_SECURITY_POLICY.contains(&format!("'{hash}'")),
-            "Rust CSP 未放行首帧内联脚本 {hash}：{}",
+            "CSP 未放行首帧内联脚本 {hash}：{}",
             embed::CONTENT_SECURITY_POLICY
-        );
-        // ② Python 端 CSP 必须放行同一哈希（两端同构，不能只改一边）
-        let python_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../src/session_trail/server.py"
-        );
-        let python = std::fs::read_to_string(python_path).expect("读取 server.py");
-        assert!(
-            python.contains(&format!("'{hash}'")),
-            "Python CSP 未放行首帧内联脚本 {hash}——两端必须同步"
         );
     }
 
@@ -2877,11 +2864,9 @@ for line in sys.stdin:
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("读取 favicon 响应体");
-        let expected = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../src/session_trail/static/favicon.png"
-        ))
-        .expect("读取 static/favicon.png");
+        let expected =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/favicon.png"))
+                .expect("读取 ui/favicon.png");
         assert_eq!(bytes.as_ref(), expected.as_slice(), "favicon 内容须与静态资产一致");
         assert!(expected.starts_with(b"\x89PNG"), "favicon 必须是合法 PNG");
     }

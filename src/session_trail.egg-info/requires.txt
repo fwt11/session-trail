@@ -1,0 +1,5 @@
+
+[tray]
+pystray>=0.19
+Pillow>=9.0
+pywebview>=5.0

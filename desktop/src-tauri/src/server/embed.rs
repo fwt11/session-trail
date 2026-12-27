@@ -1,5 +1,5 @@
-//! 静态资源：rust-embed 内嵌 ui/（build.rs 从 Python 版 static/ 同步），
-//! 白名单路由 + 安全响应头逐条对齐 server.py 的 _respond/_static/_logo。
+//! 静态资源：rust-embed 内嵌 ui/（前端源目录已入版本库，build.rs 只做存在性校验
+//! 与内容哈希注入），白名单路由 + 安全响应头逐条对齐历史实现的行为。
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

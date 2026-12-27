@@ -1,12 +1,3 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
-.venv/
-venv/
-
 # 本地运行数据（session-trail 自己的索引，勿提交）
 .session-trail/
 
@@ -20,4 +11,3 @@ venv/
 desktop/src-tauri/target/
 desktop/src-tauri/target-check/
 desktop/src-tauri/target-v2/
-desktop/src-tauri/ui/
