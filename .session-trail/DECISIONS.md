@@ -252,6 +252,13 @@
   - **我们的实测短板**：左栏同列混着**四类视觉语言**——彩色 emoji（📄 🔗 📁）、几何块字符（▣ ▤ ▾ ▸ ●）、自造符号（⑂ ✦ ◈）、全角标点（＋）；线程行用彩色品牌 logo、项目行用单色字符块（`makeToolMark` `app.js:84` vs `app.js:2124`）；`▤` 一符两义（收件箱 / 「在项目中工作」`index.html:230`）；worktree 子节点用 `⑂` U+2442（`app.js:2159`）用户根本认不出；顶栏主题静态 `◐`（`index.html:50`）与动态三态 `◐ ☾ ☀`（`app.js:6303`）还不一致。所有字符绑定系统字体，跨 Linux/Windows/macOS 大小基线色彩都漂。
   - **决策**：①图标基座对齐 Kimi 做法（24×24 描边、currentColor、CSS 变量控尺寸与描边）；②**手写 path、零依赖、不引 CDN、不引第三方图标库**（对齐风格即可，**不抄 lucide 具体路径数据**）；③**会话条目的 agent 品牌 logo 保留**（跨 agent 足迹是我们的差异化资产），只统一 16px 尺寸与圆角，不参与字符图标替换；④图标 `aria-hidden="true"`，语义由 `title`/`aria-label` 承担；⑤正文标点类符号（`→ ≤ ≠ ∅ −`）属文字不是图标，**不动**。
   - **安全说明**：SVG 以 `innerHTML` 插入的内容是自写常量（`makeToolMark` 已有先例 `app.js:96`），与 P0-5 的"先转义再渲染"消毒约束不冲突，但需在代码注释写明，避免后人误当外部内容直插。
+- 2026-12-27 **P1-2 斜杠命令 + P1-4 字体四路的实施决策**（用户拍板 P1 本轮只做这两项，P1-1 右栏 dock 与 P1-3 会话生命周期另立）：
+  - **斜杠命令只认 agent 自己广播的**：ACP `available_commands_update` 的报文（kimi 实测：`{"sessionUpdate":"available_commands_update","availableCommands":[{name,description,input}]}`）由后端采集存 `ChatManager` 的 per-thread map（与 usage 同构，不落库），经 `GET /api/chat/commands?thread_id=` 透出；**agent 没广播就是空数组**，前端据此隐藏菜单并给一行"该 Agent 未提供斜杠命令"——绝不凭猜测补一份"通用命令表"。实施前先用真实 `kimi acp` 探过：确实广播（compact/status/usage/mcp/tasks/help + 技能命令），所以菜单不是死入口。
+  - **命令与提及都只是文本**：随 prompt 原文下发，不新增附件语义、不改后端 prompt 组装（避免破坏交接种子与 60KB 预算逻辑）。
+  - **@提及复用既有 `/api/fs/list`**（Python 版同构，无需新增后端），只插入**相对工作目录**的路径文本，不做路径转义/校验——含空格路径与 agent 解析口径的差异由 agent 承担。
+  - **P1-4 字体存 localStorage 而非 `/api/settings`**：`settings.rs` 头部已写明"主题/语言属纯展示偏好，存前端 localStorage；这里只放需要后端生效的项"——字体同属展示偏好；顺带避开 Python 版根本没有 `/api/settings` 端点的 parity 缺口。
+  - **字体四路的默认零变化**：`--font-ui`/`--font-body` 默认无衬线、`--font-code`/`--font-mono` 默认等宽，**默认值与改写前逐字一致** → 默认态渲染零变化；chrome 容器（顶栏/侧栏/输入区）走 `--font-ui` 的规则放在 body 之后、各具体规则之前，后写的等宽/标题规则照旧覆盖它。映射微调：原计划把"等宽标签"归 `--font-code`，实测会让 40+ 条小号标签跟着"代码字体"变；改为归 `--font-mono`（等宽/技术字路线），既保住零变化也让"等宽字体"这一档有实际作用、终端字体不成为死旋钮。
+  - **字号五档** 90%/95%/100%/110%/125%，实现为 `--font-scale` 乘子：244 处 `font-size: Npx` 机械改写为 `calc(Npx * var(--font-scale))`，小于 10px 的用 `max(9px, …)` 兜底（最小档也不至于不可读），两处 `clamp()` 两端同样缩放。改写前后声明数必须相等（244=244）。
 - 2026-12-27 **CSP 首帧内联脚本的修法：补 sha256 白名单，不外置脚本、不放开 unsafe-inline**（用户拍板）：
   - **问题**：`index.html` 里唯一那段内联脚本（首帧前解析 `session-trail.theme`/`session-trail.lang`）自 0.2.9（e9e21a8）起就被两端 CSP 的 `script-src 'self'` 拦死——暗色用户首帧闪白、`<html lang>` 首解析不正确。取证：Chromium 报出的 CSP 哈希与该脚本内容哈希**逐字节吻合**，确认被拦的就是它。
   - **决策**：两端 CSP 的 `script-src` 补该脚本的 `sha256-…`（Rust `server/embed.rs` 的 `CONTENT_SECURITY_POLICY` 与 Python `server.py` 字面量**必须逐字一致**），**不放 `unsafe-inline`**（削弱安全策略），**不外置脚本**（避免为一次本机请求增加阻塞链路）。
@@ -266,3 +273,39 @@
   - **Markdown 引擎重写为「单趟扫描 + 逐段转义」**：行内规则一趟扫描处理（代码/链接/图片/粗斜体/删除线），整段取出后只转义其内容，避免占位符与二次处理冲突；链接只放行 http/https/mailto，其余按纯文本渲染；代码块复制/折叠走**事件委托**（流式重绘会重建代码块 DOM，元素级监听器会丢）。
   - **图标基座**：24×24 描边、`fill:none`、`stroke:currentColor`、`stroke-width:2`、round cap/join，尺寸与描边走 CSS 变量；**手写 path，零依赖，不抄 lucide 路径数据**；SVG 以 `innerHTML` 插入的是自写常量（已在代码注释写明，与「先转义再渲染」消毒约束不冲突）。
   - **既有 CSP 缺陷的处置**：验收发现 `index.html` 的首帧主题/语言内联脚本自 0.2.9（e9e21a8）起就被 `script-src 'self'` 拦死（CSP 报出的 sha256 与该脚本内容哈希逐字节吻合，已实证）。属**既有缺陷、与本轮无关**，且改 CSP 涉及安全策略取舍，**本轮不擅自修改**，仅记录并留给用户拍板（可选方案：给 CSP 补该脚本的 sha256，或把主题解析移入外链 app.js）。
+- 2026-12-27 **P1-3 会话生命周期 + P1-1 右栏 dock 的实施决策**（用户拍板：P1-3 做「置顶分组 / emoji / 分页」三项，「复制链接 / fork / 已读未读」三项都不跟；P1-1 做精简三页签版「待办 / 用量 / 后台」，默认折叠不动主网格）：
+  - **置顶是「标记」不是「搬家」**：置顶线程仍留在原项目位置（行首带 pin 图标），左栏另设「置顶对话」分区做跨项目汇总。Kimi 是"移走"，我们选"标记+汇总"，避免会话凭空消失、也贴合"项目为中心"的 IA。列表排序 `pinned DESC, updated_at DESC`（置顶置前，组内仍按最近活动）。
+  - **emoji 是纯装饰**：固定 32 个 emoji 的自写网格（**不引 emoji-picker 库**），后端限长 ≤4 字符 + 拒控制字符（400），前端一律 `textContent` 渲染；对齐 Kimi `sidebar.setEmoji` 的取舍（唯一刻意用 emoji 的地方，且不影响功能识别）。
+  - **分页落在「项目工作台 → 对话」列表而非左栏**：左栏项目树需要全量线程做分组与标题搜索；工作台对话列表才是真正的 DOM 热点。两条路径**必须是两份独立 state**（`chatState.threads` 全量摘要 / `chatState.projectThreads` 分页明细）。踩坑：置顶菜单拿的是分页列表里的对象，只改它会让左栏「置顶对话」分区不出现（要刷新才对）——补 `applyThreadMeta()` 同步两份 state 才修好。
+  - **`project_root` 是派生值 ⇒ 分页只能在 API 层做**：它按 workdir 反查项目，SQL 侧不可直接过滤；`list_threads_page()` 先按 SQL 排序取全量再在内存切片，**收益在响应体积与 DOM 节点数，不是数据库层分页**，对外不得宣称后者。无参数请求保持与改前完全一致（全量 + 现有富化），左栏与搜索路径零回归。
+  - **新增能力开关 `status.thread_meta`**（Rust 端 true）统管置顶/emoji 两个 Rust 专属端点；Python 端**零改动**，走既有 `session_actions`/`thread_actions`/`project_actions` 的降级范式（见本文件 2026-12-05 条）。Python 端是否严格同构仍留待拍板。
+  - **线程不存在沿用同文件既有约定**：409 + 稳定 code `thread_not_found`（`error_code_for` 已映射），不新造 404 通道。
+  - **右栏 dock 不改 `.shell-chat` 网格**：dock 是 `.chat-area` 内的绝对定位右栏，展开时 `.chat-area.has-dock { padding-right: 300px }` 让位——**不包裹 `.chat-area` 子元素** ⇒ 折叠态像素级不变，0.2.7「两视图几何差值全部为 0」不变量不受威胁（实测差值全 0）。窄屏（≤1000px）改为对话区下方整宽面板。
+  - **dock 三页签只用现成数据**：待办＝项目级 TASKS.md **只读**（写操作仍只在项目工作台，避免两处写同一文件）、用量＝P0-2 的 `usage`、后台＝`/api/chat/activity` 的工具清单（复用 `bgToolIcon`/`bgToolStatusBadge`）。Kimi 的「计划 Plan」页签**不做**——ACP 无 plan 协议（`acp.rs` 内 grep `plan|todo|subagent` 零命中），无数据源不造。
+  - **进程纪律（新增）**：停隔离实例必须按精确 PID，禁止 `ps | grep <进程名> | xargs kill` 这类按进程名宽匹配——已安装桌面端二进制与测试实例同名，宽匹配会一并 SIGTERM 掉用户正在用的应用（本次已发生一次：uTools 2 秒后自动拉起，desktop.log 无 panic/segfault、只有干净的启动序列）。
+- 2026-12-27 **桌面通知署名规则（实测钉死，12 组探针对照）**：
+  - Deepin/DDE 通知服务由 **dde-shell** 持有（`org.deepin.dde.Notification1` + `org.freedesktop.Notifications`，`GetServerInformation` → `DeepinNotifications/Deepin/3.0/1.2`），**不是 uTools**；通知历史落 `~/.local/share/deepin/org.deepin.dde-shell/data.db` 的 `notifications2` 表，调查通知署名直接查这张表即可（表有 AppName/AppId/Icon 列）。
+  - **`app_name` 是唯一的署名决定字段**，必须等于**已安装 .desktop 文件的 basename**（我们的是 `session-trail-desktop`）。`app_icon` 只影响图标回退、`desktop-entry` hint **完全不参与署名判定**——两者都救不了错的 `app_name`。
+  - `app_name` 查不到时，dde-shell 回退到**发送进程所属的应用**（由应用管理器 AM 按 **cgroup** 反查，journal 有 `Identify from AM failed: can't find application:<unit>`）。我们整个进程树在 `app-DDE-utools@….service` 里，故回退目标恰好是 uTools。
+  - **决策：通知 app_id 与桌面项 id 绑定，不再各自硬编码。** `notify.rs` 用 `const APP_ID = "session-trail-desktop"`，并加测试从 `package.sh` 解析 .desktop 文件名断言一致——桌面项改名而通知没跟着改会静默把署名改回别的应用，这是本次事故的根因形态，必须被测试钉住。
+  - **推论（勿再误判）**：通知署名与「用 uTools 启动」**无因果关系**。uTools 启动只是让「查不到就回退」的落点恰好是 uTools；换任何启动方式，同样的错 `app_name` 都会回退成另一个应用名。修 `app_name` 才是根治。
+- 2026-12-27 **事实更正（append-only 更正旧表述）**：此前 PROJECT.md / DECISIONS.md 里写的「uTools 2 秒后自动拉起」**不准确**——用户 2026-12-27 明确澄清：桌面端是**他自己用 uTools 手动启动的**，并非被 uTools 自动拉起（当时的快速重启只是用户手动重开）。此前基于「自动拉起」的推断一律作废。
+- 2026-12-27 **插话队列撤回的语义边界（用户要求「撤回插话队列中的消息」）**：
+  - **只有尚未下发给 agent 的本地排队项（kind=queue_turn）可撤回**；已发给 agent 的（native_steer / native_prompt）一律拒（409 + `steer_already_sent`）。理由：撤回的语义是"这句话没发生过"，而消息进了 agent 手里后说没发生过是撒谎——宁可明确拒绝，不给假成功。
+  - **撤回必须连带删除已落库的用户消息行**：`send_steer` 入队时就把 user 消息写库了（前端靠 `pendingSteerMessageIds` 把它挡在历史外，只在队列卡里显示）。只删内存队列项会让历史里留下"说过但没发"的话——这与本项目"落库即事实"的既有纪律（2026-12-05「流式内容只存内存等于没存」）直接冲突。**新增 `store::delete_message` 单行删除**，**不复用 `delete_messages_from`**（后者是"回滚重问"语义，会连带清掉后续回答，误用会毁掉真实历史）。
+  - **状态芯片与撤回按钮的可见性用同一判据**（kind==queue_turn && state==queued）：已发出态不给按钮，避免用户点了才发现不能撤。
+  - **前端撤回后必须 `selectThread` 重拉消息流**：撤掉的是库里的一行，不重拉的话刷新前页面仍留着那条用户气泡。
+  - Python 端零改动（Python 版已停维护、无 steer 能力），前端按既有能力开关范式自然降级。
+- 2026-12-27 **插话不设独立按钮，回车即插话（用户拍板）**：
+  - 此前实现的真相：回车**一直就是**插话（`sendPrompt()` 按有无活动流分流到 `sendSteerPrompt()`），「插话」按钮只是把发送按钮文案切成 `chat.steer_send` 并与停止按钮并排——**同一件事两个入口**，且按钮位置随状态跳变。
+  - **决策：回合在跑时隐藏发送按钮，只留停止**；插话的唯一入口是输入框回车。**占位文案必须自己说清楚当下的语义**（跑时「回车插话给 {agent}…」，空闲时「发送消息到 {agent}…」）——撤掉按钮后，文案是用户唯一能知道"回车会干什么"的线索，缺了就等于把功能藏起来。
+  - **顺带删除已无引用的 i18n 键 `chat.steer_send`**（中英各一），不留死键。
+  - 与 P1-2 斜杠命令/@提及的 `bindSuggest()` 共存不冲突：建议菜单打开时其 Enter/Tab 分支先 `preventDefault()` 并 `return`，不会误触发发送。
+- 2026-12-27 **Python 版彻底退出交付范围（用户拍板）**：
+  - 用户原话：「python版我们不是不用了嘛，我们已经完全转到rust版本了」——此前待拍板的「Python 端是否严格同构」项**作废**，不再需要用户裁决。
+  - 已写好的 Python 端 P1-2 斜杠命令同构实现**保留并随该批次提交**（用户选择「保留已验证成果」），但后续 Rust 专属能力（置顶 / emoji / 分页 / dock / 撤回）**不再要求 Python 端跟进**。
+  - 推论：本项目后续发版与功能推进以 Rust 桌面版为唯一交付目标，Python 端视为遗留实现。
+- 2026-12-27 **提交与发版策略改为「分批提交 + 打 tag」（用户拍板）**：
+  - 此前多轮默认「不提交、不推送、不打 tag」的约定被用户明确推翻。
+  - 桌面版 tag 命名沿用既有约定 `desktop-vX.Y.Z`：`release.yml` 按 `desktop-v*` 触发 CI 构建 Linux deb + Windows NSIS + macOS DMG 并创建公开 Release；应用内更新检查只认 `desktop-` 前缀，Python 版裸 `vX.Y.Z` 不受影响。
+  - 本次 tag `desktop-v0.2.41`；同时推送 main（此前已领先 origin/main 3 个提交）。
