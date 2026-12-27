@@ -332,3 +332,10 @@
   - **缩略图走 object URL，不做内存副本**：34px 的缩略图没必要把整张图 base64 一遍；附件移除/切换/发送时回收 URL（重新渲染会按需重建，不漏）。
   - **消息里的图片要带 key 头取回**：`/api/chat/file` 走鉴权，而 `<img src>` 带不了 `X-Session-Trail-Key` 头 → 直连永远是 403，**图片一直是坏图**。改为 fetch + blob URL；**CSP 的 `img-src` 必须放行 `blob:`**（不放行则图片被 CSP 拦掉、只留碎图标）。
   - **取不到图时给占位**：`.chat-msg-image.is-broken` 用虚线边框占位，别在正文里留一个碎图标。
+- 2026-12-27 **图片本体内联给 agent，而不是只给路径（用户问「这个是不是这样调整下显示更合理些？」）**：
+  - **问题不是排版，是"我们只给了路径"**：agent 侧看到同一个图片两遍——「[附件文件] - /path/x.png」与「Referenced resource: x.png (file:///path/x.png)」。ACP 里图片走的是 `resource_link`，agent 手里只有一个引用，得自己再去打开文件才知道图里是什么；「[附件文件]」文本行又把同一个路径说了一遍，于是同一个文件两种表示、看起来像两个附件。
+  - **能力由 agent 自己声明，不靠猜**：ACP initialize 响应里的 `agentCapabilities.promptCapabilities.image` 为真才表示它能吃图片本体（真机探针：kimi / codebuddy / mimo / opencode 全为 true）。**不支持的 agent 收到 image 块可能直接忽略或报错**，所以内联必须按能力开关，不能一刀切。
+  - **内联后不再发同名 resource_link**：两份表示说的是同一个文件，说两遍只会让人误会；而**路径文本行必须保留**——agent 可能还要按路径去操作那个文件（改名、移动、引用它做别的）。
+  - **回退条件从严**：agent 不支持 / 附件不是图片 / 读不到文件 / 超过 4MB → 一律退回 `resource_link`，并补上 ACP 的可选字段 `mimeType`（原来不带，agent 只能从扩展名猜那是不是图）。
+  - **base64 只在构造 prompt 时生成一次**，不落库、不进消息流；超 4MB 直接不内联（免得几 MB 的 base64 塞进 session/prompt）。
+  - **codebuddy 的 steer 通道只收文本块** → 该通道传 `inline_images=false`，图片仍以路径行送达；不能因为主通道支持图片就给不支持的通道发 image 块。
