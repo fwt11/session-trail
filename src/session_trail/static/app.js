@@ -1738,6 +1738,8 @@ const chatState = {
   configCache: {},
   startSettings: {},
   attachments: [],
+  // 未发送草稿按线程隔离：threadId → { text, attachments }；起始页/新会话不共享旧草稿
+  drafts: {},
   handoffSource: null,
   activeThreadId: null,
   activeThread: null,
@@ -1760,6 +1762,7 @@ const chatState = {
 function setChatMode(mode) {
   const startMode = mode === "start";
   const projectMode = mode === "project";
+  if ((startMode || projectMode) && chatState.activeThreadId) saveComposerDraft();
   chatState.mode = mode;
   document.getElementById("chat-area").classList.toggle("is-start", startMode);
   document.getElementById("chat-area").classList.toggle("is-project", projectMode);
@@ -1779,6 +1782,8 @@ function setChatMode(mode) {
     if (projectMode) document.getElementById("workdir-history").hidden = true;
     chatState.activeThread = null;
     chatState.activeThreadId = null;
+    restoreComposerDraft();
+    renderSteerQueue(); // 旧线程的插话队列卡不能残留到起始页/新会话
     document.getElementById("chat-title").textContent = t("chat.title");
     document.getElementById("chat-context").textContent = "";
     document.getElementById("chat-messages").replaceChildren();
@@ -2980,9 +2985,11 @@ async function deleteProjectThread(thread, root) {
     }
     stopApprovalPolling(thread.id);
     if (chatState.steers) delete chatState.steers[thread.id];
+    delete chatState.drafts[thread.id];
     const wasActive = chatState.activeThreadId === thread.id;
     if (wasActive) {
       chatState.activeThreadId = null;
+      restoreComposerDraft();
       renderSteerQueue();
       syncComposerState();
     }
@@ -4125,7 +4132,9 @@ function renameThreadInline(item, thread, titleEl) {
 }
 
 async function selectThread(threadId) {
+  saveComposerDraft();
   chatState.activeThreadId = threadId;
+  restoreComposerDraft();
   renderBackgroundNotice();
   let result;
   try {
@@ -4524,6 +4533,7 @@ function renderAttachList() {
     chip.append(remove);
     wrap.append(chip);
   });
+  saveComposerDraft();
 }
 
 function addPathAttachment(path, name) {
@@ -4789,6 +4799,24 @@ function updateComposerPlaceholder() {
   input.placeholder = agent
     ? t("chat.input_placeholder_agent", { agent: sourceLabel(agent) })
     : t("chat.input_placeholder");
+}
+
+// 输入框与附件按会话隔离：切走时保存当前线程草稿，切回时恢复；起始页/新会话保持空白
+function saveComposerDraft() {
+  const tid = chatState.activeThreadId;
+  if (!tid) return;
+  const input = document.getElementById("chat-input");
+  if (!input) return;
+  chatState.drafts[tid] = { text: input.value, attachments: chatState.attachments.slice() };
+}
+
+function restoreComposerDraft() {
+  const input = document.getElementById("chat-input");
+  if (!input) return;
+  const draft = chatState.activeThreadId ? chatState.drafts[chatState.activeThreadId] : null;
+  input.value = draft ? draft.text : "";
+  chatState.attachments = draft ? draft.attachments.slice() : [];
+  renderAttachList();
 }
 
 // ---- 文件夹选择器（服务端目录浏览；浏览器拿不到绝对路径，由本机服务代劳）----
@@ -5973,6 +6001,7 @@ function bindControls() {
       sendPrompt();
     }
   });
+  document.getElementById("chat-input").addEventListener("input", saveComposerDraft);
   // 附件：+ 按钮走服务端文件浏览器（零拷贝路径引用）；文件输入/粘贴走内容上传。
   document.getElementById("chat-attach").addEventListener("click", () => {
     openFsDialog("file", (entry) => addPathAttachment(entry.path, entry.name));
