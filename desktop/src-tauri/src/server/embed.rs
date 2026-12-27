@@ -39,6 +39,19 @@ pub async fn i18n_js() -> Response {
     serve_file("i18n.js", "application/javascript; charset=utf-8", false)
 }
 
+/// 内容安全策略。
+///
+/// `script-src 'self' 'sha256-…'` 里的哈希对应 index.html 中**唯一**那段内联脚本
+/// （首帧前解析主题与语言，避免暗色用户闪白）。该脚本自 0.2.9 起就被
+/// `script-src 'self'` 拦死（2026-12-27 修复）；哈希按字节计算，改动那段脚本
+/// 必须同步更新本常量与 `src/session_trail/server.py` 的同名字面量——
+/// `server/mod.rs` 的守卫单测会在漂移时变红。
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'sha256-Jcywm8jb8fj097iNiiuPXDTj/5GbjGqImBngS0fdkAE='; base-uri 'none'; frame-ancestors 'none'";
+
+pub async fn favicon_png() -> Response {
+    serve_file("favicon.png", "image/png", false)
+}
+
 pub async fn logo(axum::extract::Path(source): axum::extract::Path<String>) -> Response {
     let file = LOGO_FILES
         .iter()
@@ -103,10 +116,7 @@ pub fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; connect-src 'self'; img-src 'self' data:; \
-             style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'",
-        ),
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
     );
 }
 

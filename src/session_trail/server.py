@@ -797,6 +797,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._static("app.js", "text/javascript; charset=utf-8")
             elif path == "/i18n.js":
                 self._static("i18n.js", "text/javascript; charset=utf-8")
+            elif path == "/favicon.png":
+                self._static("favicon.png", "image/png")
             elif path.startswith("/logos/"):
                 self._logo(path[len("/logos/"):])
             else:
@@ -963,7 +965,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self.send_header(
             "Content-Security-Policy",
             "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
-            "style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "style-src 'self'; script-src 'self' "
+            "'sha256-Jcywm8jb8fj097iNiiuPXDTj/5GbjGqImBngS0fdkAE='; "
+            "base-uri 'none'; frame-ancestors 'none'",
         )
         self.end_headers()
         self.wfile.write(content)

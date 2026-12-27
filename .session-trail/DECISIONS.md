@@ -240,3 +240,29 @@
   - 前端项目侧栏加范围说明 `project.scope_hint`（中英 507/507），收件箱提示同步去掉「时间线临时目录交接」旧措辞。
 
 - 2026-12-26 测试锁教训（实证根因）：`manager::e2e_tests::make_manager` 内部会调 `setup_env` 直接 `set_var("PATH", ...)` 改进程全局 PATH——**任何调用 `make_manager` / `setup_env` 的测试必须全程持有 `E2E_MUTEX`**。本次新写的 `per_thread_tmp_dir...` 单测没拿锁就调 `make_manager`，几毫秒结束释放 `TempDir` 删掉自己的 `<home>/bin` 后，全局 PATH 残留为已删除目录，把并行跑的 `switch_agent_seed...` 测试砸出 `pick_available_agent` 候选为空 `executable not found`（本地概率低、CI 上 3 次挂 2 次）。排查方法论：本机 2 核/最小 PATH 模拟均不复现时，用临时 draft PR 分支在真实 CI 环境打 `eprintln!` 探针（打印失败瞬间 PATH 与文件元数据），一轮即定位是「PATH 指向已不存在的临时目录」，避免盲目改锁顺序猜测。临时 PR 与分支已清理。
+- 2026-12-27 **界面借鉴决策：对标 Kimi Code 只取「表达层」，不引框架栈、不改 IA**（依据 `docs/kimi-code-ui-research.md`，清单见 `docs/kimi-code-ui-improvement-plan.md`）：
+  - **借什么**：①工作态与叙事分离（待办/计划/子代理/Bash 进右栏 dock，聊天流只留叙事）；②结构化工具摘要 chips（读/写文件数、改动行数、路径清单，替代现在的一行文字摘要）；③上下文容量与压缩点可见（我们目前把 `[compaction-point]` 静默跳过，用户对压缩完全无感知）；④会话状态芯片（等待回答/等待权限/已中止三态）；⑤面板可折叠、可调宽、可搬家；⑥字体按用途分离（UI/正文/代码/终端）+ 字号档位。
+  - **不借什么**：不引入 Vue/Tailwind/Radix/markstream/shiki（保持零依赖；代码高亮用轻量离线词法器，能力弱于 shiki 属自觉取舍）；不照搬 Kimi 的设置规模（`settings` 500 键）、插件市场、浏览器控制、电脑操作（属其 agent 能力，非本产品定位）；**不改「项目 / 时间线 / 技能」三视图结构，不动跨 agent 足迹主线**；不把 IA 改成 Kimi 的「工作区 + 会话」中心——我们是「项目 + agent + 会话」。
+  - **Markdown 换血硬约束**（若将来实施）：保持「先转义、再渲染」，**不得引入未消毒的 `innerHTML` 直插**；保住「落定块不重建 DOM、尾块增量更新」的既有语义（可选中/复制不丢）；`<pre>` 内代码保留自身横向滚动，不软折行（0.2.32 教训）；高亮器必须离线内置，不引 CDN。
+  - **diff 独立立项**：改动行数 / 统一 diff 需要文件内容级前后对比，当前后端只落工具标题与状态；要么从 ACP 侧补 `tool_call` 输入输出快照，要么后端对写文件类工具做前后比对——不塞进 P0-1。
+  - **诚实缺省原则**：上下文容量条按「有数据才显示、无数据整条隐藏」，绝不估算、绝不显示假上限（各家 agent 的 `usage_update` 上报不一致）。
+  - **本轮范围**：纯调查 + 文档，**零代码改动**；落地范围（只做 P0 还是连带 P1 三栏 dock）、排期、验收标准与后端数据契约（usage 透出、线程状态位）留到下一轮按用户拍板再排。
+- 2026-12-27 **左栏图标语言决策：改用一套手写内联 SVG 描边图标，替掉全部 Unicode 字符图标**（用户追加要求「左侧栏比如项目用文件夹图标等等也可以参考下」，调研与清单见 `docs/kimi-code-ui-research.md` §2.9/§3.6 与 `docs/kimi-code-ui-improvement-plan.md` P0-7）：
+  - **依据**：Kimi Code 的左栏图标是一套统一基座的描边式 SVG——`viewBox "0 0 24 24"`、`fill "none"`、`stroke "currentColor"`、`stroke-width "2"`、`stroke-linecap/linejoin "round"`，颜色继承文字色随主题变化，尺寸交给 CSS；图标名是 lucide 风格 kebab-case（folder / folder-open / folder-plus / chevron-right / chevron-down / pin / archive / inbox / terminal / files / list-todo / bot）。它的会话"表情"是唯一刻意用 emoji 的地方，且只是可选装饰。
+  - **我们的实测短板**：左栏同列混着**四类视觉语言**——彩色 emoji（📄 🔗 📁）、几何块字符（▣ ▤ ▾ ▸ ●）、自造符号（⑂ ✦ ◈）、全角标点（＋）；线程行用彩色品牌 logo、项目行用单色字符块（`makeToolMark` `app.js:84` vs `app.js:2124`）；`▤` 一符两义（收件箱 / 「在项目中工作」`index.html:230`）；worktree 子节点用 `⑂` U+2442（`app.js:2159`）用户根本认不出；顶栏主题静态 `◐`（`index.html:50`）与动态三态 `◐ ☾ ☀`（`app.js:6303`）还不一致。所有字符绑定系统字体，跨 Linux/Windows/macOS 大小基线色彩都漂。
+  - **决策**：①图标基座对齐 Kimi 做法（24×24 描边、currentColor、CSS 变量控尺寸与描边）；②**手写 path、零依赖、不引 CDN、不引第三方图标库**（对齐风格即可，**不抄 lucide 具体路径数据**）；③**会话条目的 agent 品牌 logo 保留**（跨 agent 足迹是我们的差异化资产），只统一 16px 尺寸与圆角，不参与字符图标替换；④图标 `aria-hidden="true"`，语义由 `title`/`aria-label` 承担；⑤正文标点类符号（`→ ≤ ≠ ∅ −`）属文字不是图标，**不动**。
+  - **安全说明**：SVG 以 `innerHTML` 插入的内容是自写常量（`makeToolMark` 已有先例 `app.js:96`），与 P0-5 的"先转义再渲染"消毒约束不冲突，但需在代码注释写明，避免后人误当外部内容直插。
+- 2026-12-27 **CSP 首帧内联脚本的修法：补 sha256 白名单，不外置脚本、不放开 unsafe-inline**（用户拍板）：
+  - **问题**：`index.html` 里唯一那段内联脚本（首帧前解析 `session-trail.theme`/`session-trail.lang`）自 0.2.9（e9e21a8）起就被两端 CSP 的 `script-src 'self'` 拦死——暗色用户首帧闪白、`<html lang>` 首解析不正确。取证：Chromium 报出的 CSP 哈希与该脚本内容哈希**逐字节吻合**，确认被拦的就是它。
+  - **决策**：两端 CSP 的 `script-src` 补该脚本的 `sha256-…`（Rust `server/embed.rs` 的 `CONTENT_SECURITY_POLICY` 与 Python `server.py` 字面量**必须逐字一致**），**不放 `unsafe-inline`**（削弱安全策略），**不外置脚本**（避免为一次本机请求增加阻塞链路）。
+  - **配套兜底**：①仓库根新增 `.gitattributes` 把 `static/*.html|js|css` 固定 LF——哈希按字节算，Windows 检出 CRLF 会让哈希失配、缺陷静默复发；②新增守卫单测：从 `index.html` 重算内联脚本 sha256，断言 Rust CSP、Python CSP 均放行该哈希、且内联脚本**恰好 1 段**（多了会让哈希表失效）——漂移即红。
+  - **favicon**：桌面应用/托盘图标 `desktop/src-tauri/icons/icon.png` 复制为 `static/favicon.png`（Python 版直读 `static/`，必须放那儿才两端同构），Rust 加 `/favicon.png` 路由、Python 加 `_static` 分支、`index.html` 补 `<link rel="icon">`——浏览器因此不再自动请求 `/favicon.ico`。
+- 2026-12-27 **P0 批次实施决策（Kimi Code 对照清单落地）**：
+  - **usage 字段契约**：`AcpUsage { used: Option<u64>, size: Option<u64> }`，由 `parse_usage()` 从 ACP `usage_update` 解析——已用量容错 `used` / `totalTokens` / `total_tokens` / `input+output+cache` 求和；上限取 `size` / `contextSize` / `maxTokens` / `max_tokens`。**只认 agent 明确上报的数字**：解析不出就整个字段缺省（不是 null、不是 0），前端据此整条隐藏容量条；只有 used 没有上限时显示用量但**不画条也不编上限**。
+  - **usage 只存进程内 per-thread map**（`ChatManager.usage: Mutex<HashMap<String, AcpUsage>>`），不写库——上下文用量是实时态，落库会带来「重启后显示陈旧用量」的谎报。
+  - **工具 chips 只用现有可得事实**（kind 计数 + 失败数）：改动行数与路径清单需要文件内容级前后对比，后端目前只落工具标题与状态，**独立立项**不塞进 P0-1。
+  - **会话状态芯片证据驱动**：只呈现有证据的四态（等待权限 / 后台运行 / 已中止 / 失败）；「等待回答」需后端新增线程状态字段，**当前不臆造**；回合结局由前端 `chatState.outcome` 依据 done 事件的 `cancelled` 字段与 error 记录。
+  - **目录信任**：只存本机 localStorage（`session-trail.trusted-dirs`），前缀继承（信任父目录则子目录免问），不上传不落库；`createThread()` 时触发确认。
+  - **Markdown 引擎重写为「单趟扫描 + 逐段转义」**：行内规则一趟扫描处理（代码/链接/图片/粗斜体/删除线），整段取出后只转义其内容，避免占位符与二次处理冲突；链接只放行 http/https/mailto，其余按纯文本渲染；代码块复制/折叠走**事件委托**（流式重绘会重建代码块 DOM，元素级监听器会丢）。
+  - **图标基座**：24×24 描边、`fill:none`、`stroke:currentColor`、`stroke-width:2`、round cap/join，尺寸与描边走 CSS 变量；**手写 path，零依赖，不抄 lucide 路径数据**；SVG 以 `innerHTML` 插入的是自写常量（已在代码注释写明，与「先转义再渲染」消毒约束不冲突）。
+  - **既有 CSP 缺陷的处置**：验收发现 `index.html` 的首帧主题/语言内联脚本自 0.2.9（e9e21a8）起就被 `script-src 'self'` 拦死（CSP 报出的 sha256 与该脚本内容哈希逐字节吻合，已实证）。属**既有缺陷、与本轮无关**，且改 CSP 涉及安全策略取舍，**本轮不擅自修改**，仅记录并留给用户拍板（可选方案：给 CSP 补该脚本的 sha256，或把主题解析移入外链 app.js）。

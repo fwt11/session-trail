@@ -76,6 +76,112 @@ const SOURCE_MARKS = Object.freeze({
 // 已落盘官方图标（static/logos/，经 /logos/<source> 白名单下发）：
 // codebuddy/zcode 来自本机安装包，minimax/kimi/opencode 来自官网。
 const FOLDER_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 4.5a1 1 0 0 1 1-1h3.2l1.5 1.8h6.3a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg>';
+// ---- 统一图标集（P0-7，借鉴 Kimi Code 的做法）----
+// 24×24 描边式内联 SVG：颜色继承 currentColor（随主题/语义色自动变化），
+// 尺寸与描边交给 CSS 变量控制。路径为手写几何，零依赖、不引 CDN、不引第三方图标库，
+// 也不使用任何外部图标库的路径数据——只对齐「24×24 描边」这一风格约定。
+const ICON_SVG_ATTRS = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"';
+const ICONS = Object.freeze({
+  folder: '<path d="M3.5 8.2c0-1 .8-1.7 1.7-1.7h3.3l1.9 2.4h9.9c1 0 1.7.8 1.7 1.7v7.6c0 1-.8 1.7-1.7 1.7H5.2c-1 0-1.7-.8-1.7-1.7z"/>',
+  "folder-open": '<path d="M3.5 8.2c0-1 .8-1.7 1.7-1.7h3.3l1.9 2.4h9.9c1 0 1.7.8 1.7 1.7v1.2H6.4c-.9 0-1.6.8-1.4 1.7l1.2 5.5c.2.8.9 1.3 1.7 1.3h10.9c.8 0 1.5-.6 1.7-1.4l1.2-5.4"/>',
+  "folder-plus": '<path d="M3.5 8.2c0-1 .8-1.7 1.7-1.7h3.3l1.9 2.4h9.9c1 0 1.7.8 1.7 1.7v7.6c0 1-.8 1.7-1.7 1.7H5.2c-1 0-1.7-.8-1.7-1.7z"/><path d="M12 11.4v4.8M9.6 13.8h4.8"/>',
+  inbox: '<path d="M4 13.2h4.1l1.4 2.3h5l1.4-2.3H20v4.6c0 1-.8 1.7-1.7 1.7H5.7c-1 0-1.7-.8-1.7-1.7z"/><path d="M6.6 6.4h10.8l2.6 6.8"/>',
+  "git-branch": '<path d="M7 5.6v9"/><circle cx="7" cy="17.8" r="2.1"/><circle cx="7" cy="5.7" r="2.1"/><circle cx="17" cy="8.6" r="2.1"/><path d="M17 10.7c0 3.4-2.6 5.3-6 5.9"/>',
+  file: '<path d="M7 3.8h6.1l4.4 4.4v11.9c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V4.8c0-.6.4-1 1-1z"/><path d="M13 3.8v4.6h4.4"/>',
+  pencil: '<path d="M4.2 19.8l4.3-1 9.9-9.9a2.1 2.1 0 0 0-3-3L5.5 15.8z"/><path d="M13.9 6.1l4 4"/>',
+  tool: '<path d="M15.2 3.6a5 5 0 0 0-4.7 7.7l-6.5 6.5a1.8 1.8 0 0 0 2.5 2.5l6.5-6.5a5 5 0 0 0 6.4-6.4l-3 3-2.6-2.6z"/>',
+  link: '<path d="M10.3 13.7a3.6 3.6 0 0 0 5.1 0l2.6-2.6a3.6 3.6 0 0 0-5.1-5.1l-1.2 1.2"/><path d="M13.7 10.3a3.6 3.6 0 0 0-5.1 0l-2.6 2.6a3.6 3.6 0 0 0 5.1 5.1l1.2-1.2"/>',
+  "chevron-right": '<path d="M9.5 5.8 16 12l-6.5 6.2"/>',
+  "chevron-down": '<path d="M5.8 9.5 12 16l6.2-6.5"/>',
+  plus: '<path d="M12 5.5v13M5.5 12h13"/>',
+  minus: '<path d="M5.5 12h13"/>',
+  check: '<path d="M5 12.6 9.7 17.3 19 7.6"/>',
+  x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  ellipsis: '<circle cx="6" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.5" fill="currentColor" stroke="none"/>',
+  archive: '<path d="M4 8.6h16v10c0 .9-.7 1.6-1.6 1.6H5.6c-.9 0-1.6-.7-1.6-1.6z"/><path d="M3.4 4.6h17.2v4H3.4z"/><path d="M10 12.6h4"/>',
+  trash: '<path d="M4.8 7h14.4"/><path d="M9.6 7V4.9h4.8V7"/><path d="M6.8 7l.9 11.6c0 .8.7 1.4 1.5 1.4h5.6c.8 0 1.4-.6 1.5-1.4L17.2 7"/>',
+  pin: '<path d="M9 4.6h6l-1 5.6 3.2 3.2H6.8L10 10.2z"/><path d="M12 13.4v6"/>',
+  sliders: '<path d="M4 7.4h8.5M17.2 7.4H20M4 16.6h3.3M12 16.6h8"/><circle cx="15" cy="7.4" r="2.2"/><circle cx="9.7" cy="16.6" r="2.2"/>',
+  refresh: '<path d="M19.4 12a7.4 7.4 0 1 1-2.2-5.2"/><path d="M19.8 4.6v4.2h-4.2"/>',
+  sun: '<circle cx="12" cy="12" r="4.2"/><path d="M12 3.2v2M12 18.8v2M3.2 12h2M18.8 12h2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4"/>',
+  moon: '<path d="M20 14.6A8.4 8.4 0 0 1 9.4 4a8.4 8.4 0 1 0 10.6 10.6z"/>',
+  monitor: '<path d="M4 5.8h16v9.6H4z"/><path d="M9.2 19h5.6M12 15.4V19"/>',
+  home: '<path d="M4 11.2 12 4.8l8 6.4"/><path d="M6.4 9.8v9.6h11.2V9.8"/>',
+  "arrow-up": '<path d="M12 19.6V5.4M6.6 10.8 12 5.4l5.4 5.4"/>',
+  "arrow-right": '<path d="M5 12h13M13 7l5 5-5 5"/>',
+  terminal: '<path d="M4 6.4h16v11.2H4z"/><path d="M7.6 10.2 10 12.6l-2.4 2.4M12.6 15h4"/>',
+  bot: '<path d="M5.4 9.4h13.2v8.2c0 .9-.7 1.6-1.6 1.6H7c-.9 0-1.6-.7-1.6-1.6z"/><path d="M12 5.4v4M9.4 13.2h.01M14.6 13.2h.01"/>',
+  layers: '<path d="M12 3.6 20.4 8 12 12.4 3.6 8z"/><path d="M4.4 12.6 12 16.8l7.6-4.2"/>',
+  dot: '<circle cx="12" cy="12" r="4.4" fill="currentColor" stroke="none"/>',
+  circle: '<circle cx="12" cy="12" r="7.6"/>',
+  "circle-half": '<circle cx="12" cy="12" r="7.6"/><path d="M12 4.4a7.6 7.6 0 0 1 0 15.2z" fill="currentColor" stroke="none"/>',
+  search: '<circle cx="11" cy="11" r="6.4"/><path d="M15.8 15.8 20 20"/>',
+  warning: '<path d="M12 4.2 21 19.4H3z"/><path d="M12 10v4.2M12 16.8h.01"/>',
+  "list-todo": '<path d="M4 7.2h2.2M4 12h2.2M4 16.8h2.2M9.4 7.2H20M9.4 12H20M9.4 16.8H20"/>',
+  "panel-right": '<path d="M4 5.2h16v13.6H4z"/><path d="M14.2 5.2v13.6"/>',
+});
+
+function iconSvg(name, extraClass = "") {
+  const body = ICONS[name] || ICONS.file;
+  const cls = extraClass ? ` icon-svg ${extraClass}` : " icon-svg";
+  return `<svg class="${cls}" ${ICON_SVG_ATTRS} aria-hidden="true" focusable="false">${body}</svg>`;
+}
+
+// 图标内容是本文件内写死的路径常量（不是外部输入），因此 innerHTML 注入是安全的；
+// 与 Markdown 渲染「先转义再渲染」的消毒约束不冲突。
+function iconNode(name, extraClass = "") {
+  const span = document.createElement("span");
+  span.className = extraClass ? `icon ${extraClass}` : "icon";
+  span.setAttribute("aria-hidden", "true");
+  span.dataset.icon = name;
+  span.innerHTML = iconSvg(name);
+  return span;
+}
+
+// 带自有 class 的图标容器（替换原先用字符占位的 span）
+function iconSpan(name, className = "") {
+  const span = element("span", className);
+  span.dataset.icon = name;
+  span.append(iconNode(name));
+  return span;
+}
+
+function setIcon(el, name) {
+  if (!el) return;
+  el.innerHTML = iconSvg(name);
+  el.dataset.icon = name;
+}
+
+// 静态 HTML 里的 <span data-icon="..."> 统一在这里注入
+function hydrateIcons(root = document) {
+  root.querySelectorAll("[data-icon]").forEach((el) => setIcon(el, el.dataset.icon));
+}
+
+// 代码块动作：复制 / 折叠（事件委托——流式重绘会重建代码块 DOM，不能挂单点监听）
+function bindCodeActions() {
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    const button = target && target.closest ? target.closest(".code-action") : null;
+    if (!button) return;
+    const block = button.closest(".code-block");
+    if (!block) return;
+    const action = button.dataset.action;
+    if (action === "copy") {
+      const code = block.querySelector(".code-block-code");
+      const text = code ? code.textContent : "";
+      const done = () => showToast(t("chat.code_copied"));
+      const failed = () => showToast(t("chat.code_copy_failed"));
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(failed);
+      } else {
+        failed();
+      }
+    } else if (action === "fold") {
+      const folded = block.classList.toggle("is-folded");
+      button.textContent = folded ? t("chat.code_unfold") : t("chat.code_fold");
+    }
+  });
+}
 
 const SOURCE_LOGOS = Object.freeze(new Set([
   "codebuddy", "zcode", "minimax-code", "kimi-code", "opencode",
@@ -372,7 +478,7 @@ function buildSkillRow(skill, agents, refresh) {
     const presence = skill.present[agent.source];
     const cell = element("span", `skills-cell skill-presence ${presence ? (presence.kind === "symlink" ? "is-symlink" : "is-entity") : "is-missing"}`);
     if (presence) {
-      cell.textContent = presence.kind === "symlink" ? "⇄" : "●";
+      cell.replaceChildren(iconNode(presence.kind === "symlink" ? "link" : "dot"));
       cell.title = presence.kind === "symlink" ? t("skills.symlink") : t("skills.entity");
     } else {
       cell.textContent = "—";
@@ -501,7 +607,7 @@ async function fetchUpdateBadge() {
     return;
   }
   if (result.has_update && result.latest) {
-    badge.textContent = `↑ ${result.latest}`;
+    badge.replaceChildren(iconNode("arrow-up"), element("span", "", result.latest));
     badge.title = t("update.badge_hint", { current: result.current || "?" });
     badge.hidden = false;
   } else {
@@ -694,7 +800,7 @@ function attachSessionActions(container, session) {
   if (!state.workbench.session_actions) return;
   const more = element("button", "session-more");
   more.type = "button";
-  more.textContent = "⋯";
+  more.replaceChildren(iconNode("ellipsis"));
   more.title = t("session.actions");
   more.setAttribute("aria-label", t("session.actions"));
   more.setAttribute("aria-haspopup", "menu");
@@ -1112,8 +1218,8 @@ function renderOnboarding() {
     const dot = element(
       "span",
       `onboard-dot ${detected ? "is-ok" : kind === "error" ? "is-error" : "is-missing"}`,
-      detected ? "●" : kind === "error" ? "!" : "—",
     );
+    dot.replaceChildren(iconNode(detected ? "dot" : kind === "error" ? "warning" : "minus"));
     const item = element("li", "onboard-source");
     item.append(
       dot,
@@ -1348,36 +1454,388 @@ function escapeHtml(text) {
     .replaceAll('"', "&quot;");
 }
 
-function markdownInlineHtml(escaped) {
-  return escaped
-    .split(/\n{2,}/)
-    .map((paragraph) => {
-      const body = paragraph
-        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-        .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-        .replaceAll("\n", "<br>");
-      return `<p>${body}</p>`;
-    })
+// ---- Markdown 渲染（P0-5）----
+// 安全约束（硬性）：文本在写出时逐段转义，原始文本绝不直接进 innerHTML；
+// 链接只放行 http/https/mailto，其余按纯文本处理。
+// 块级能力：围栏代码块（带头部：语言 / 复制 / 折叠）、标题、有序无序列表（含嵌套）、
+// 表格（对齐）、引用、分隔线、段落；行内：行内代码、粗体、斜体、删除线、链接、图片。
+// 流式约束：落定块才重算、尾块增量更新（见 renderBlocksInto），本函数不改变该语义。
+
+const HL_KEYWORDS = Object.freeze({
+  js: "await async break case catch class const continue debugger default delete do else export extends finally for function get if import in instanceof let new of return set static super switch this throw try typeof var void while yield true false null undefined",
+  ts: "as async await break case catch class const continue declare default delete do else enum export extends finally for function get if implements import in interface instanceof let namespace new of private protected public readonly return set static super switch this throw try type typeof var void while yield true false null undefined",
+  python: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield",
+  rust: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+  go: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false",
+  java: "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null",
+  shell: "if then else elif fi for while do done case esac function return export local echo cd ls cat grep sed awk",
+  sql: "select from where insert into update delete join left right inner outer on group by order limit offset having values set create table alter drop index",
+  css: "important media supports keyframes import charset font-face root variable",
+  json: "true false null",
+});
+const HL_HASH_COMMENT = new Set(["python", "shell", "yaml", "toml", "ruby", "r", "makefile", "dockerfile"]);
+
+function safeLinkUrl(url) {
+  const value = String(url || "").trim();
+  if (/^https?:\/\//i.test(value)) return value;
+  if (/^mailto:/i.test(value)) return value;
+  return "";
+}
+
+// 行内渲染：单趟扫描。普通文本按段转义（不做逐字符 escapeHtml 调用），
+// 行内代码/链接等整段取出后只转义其内容，不再被后续规则二次处理。
+function markdownInline(text) {
+  const source = String(text ?? "");
+  let out = "";
+  let plain = "";
+  let index = 0;
+  const flush = () => {
+    if (plain) {
+      out += escapeHtml(plain);
+      plain = "";
+    }
+  };
+  while (index < source.length) {
+    const ch = source[index];
+    const rest = source.slice(index);
+    if (ch === "`") {
+      const end = source.indexOf("`", index + 1);
+      if (end > index) {
+        flush();
+        out += `<code>${escapeHtml(source.slice(index + 1, end))}</code>`;
+        index = end + 1;
+        continue;
+      }
+    }
+    if (ch === "!" && source[index + 1] === "[") {
+      const match = /^!\[([^\]\n]*)\]\(([^)\s]+)\)/.exec(rest);
+      if (match) {
+        const safe = safeLinkUrl(match[2]);
+        if (safe) {
+          flush();
+          out += `<img class="md-img" src="${escapeHtml(safe)}" alt="${escapeHtml(match[1])}" loading="lazy">`;
+          index += match[0].length;
+          continue;
+        }
+      }
+    }
+    if (ch === "[") {
+      const match = /^\[([^\]\n]+)\]\(([^)\s]+)\)/.exec(rest);
+      if (match) {
+        const safe = safeLinkUrl(match[2]);
+        if (safe) {
+          flush();
+          out += `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${escapeHtml(match[1])}</a>`;
+          index += match[0].length;
+          continue;
+        }
+      }
+    }
+    if (ch === "*" || ch === "_") {
+      const bold = /^\*\*([^*]+)\*\*/.exec(rest) || /^__([^_]+)__/.exec(rest);
+      if (bold) {
+        flush();
+        out += `<strong>${escapeHtml(bold[1])}</strong>`;
+        index += bold[0].length;
+        continue;
+      }
+      const em = /^\*([^*\n]+)\*/.exec(rest) || /^_([^_\n]+)_/.exec(rest);
+      if (em) {
+        flush();
+        out += `<em>${escapeHtml(em[1])}</em>`;
+        index += em[0].length;
+        continue;
+      }
+    }
+    if (ch === "~" && source[index + 1] === "~") {
+      const del = /^~~([^~\n]+)~~/.exec(rest);
+      if (del) {
+        flush();
+        out += `<del>${escapeHtml(del[1])}</del>`;
+        index += del[0].length;
+        continue;
+      }
+    }
+    plain += ch;
+    index += 1;
+  }
+  flush();
+  return out.replace(/\n/g, "<br>");
+}
+
+// 轻量离线词法高亮：字符串 / 注释 / 数字 / 关键字。能力弱于 shiki，但零依赖且随主题变色。
+function highlightCode(code, lang) {
+  const keywords = new Set((HL_KEYWORDS[lang] || "").split(/\s+/).filter(Boolean));
+  const hashComment = HL_HASH_COMMENT.has(lang);
+  const out = [];
+  let plain = "";
+  let index = 0;
+  const length = code.length;
+  const flush = () => {
+    if (plain) {
+      out.push(escapeHtml(plain));
+      plain = "";
+    }
+  };
+  while (index < length) {
+    const ch = code[index];
+    const two = code.slice(index, index + 2);
+    if (two === "//") {
+      flush();
+      const stop = code.indexOf("\n", index);
+      const end = stop === -1 ? length : stop;
+      out.push(`<span class="tok-comment">${escapeHtml(code.slice(index, end))}</span>`);
+      index = end;
+      continue;
+    }
+    if (two === "/*") {
+      flush();
+      const close = code.indexOf("*/", index + 2);
+      const end = close === -1 ? length : close + 2;
+      out.push(`<span class="tok-comment">${escapeHtml(code.slice(index, end))}</span>`);
+      index = end;
+      continue;
+    }
+    if (ch === "#" && hashComment) {
+      flush();
+      const stop = code.indexOf("\n", index);
+      const end = stop === -1 ? length : stop;
+      out.push(`<span class="tok-comment">${escapeHtml(code.slice(index, end))}</span>`);
+      index = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      flush();
+      let cursor = index + 1;
+      while (cursor < length) {
+        if (code[cursor] === "\\") {
+          cursor += 2;
+          continue;
+        }
+        if (code[cursor] === ch) {
+          cursor += 1;
+          break;
+        }
+        if (ch !== "`" && code[cursor] === "\n") break;
+        cursor += 1;
+      }
+      out.push(`<span class="tok-string">${escapeHtml(code.slice(index, cursor))}</span>`);
+      index = cursor;
+      continue;
+    }
+    if (/[0-9]/.test(ch) && !/[A-Za-z0-9_]/.test(code[index - 1] || "")) {
+      let cursor = index;
+      while (cursor < length && /[0-9a-fA-FxX._]/.test(code[cursor])) cursor += 1;
+      flush();
+      out.push(`<span class="tok-number">${escapeHtml(code.slice(index, cursor))}</span>`);
+      index = cursor;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let cursor = index;
+      while (cursor < length && /[\w$]/.test(code[cursor])) cursor += 1;
+      const word = code.slice(index, cursor);
+      if (keywords.has(word)) {
+        flush();
+        out.push(`<span class="tok-kw">${escapeHtml(word)}</span>`);
+      } else {
+        plain += word;
+      }
+      index = cursor;
+      continue;
+    }
+    plain += ch;
+    index += 1;
+  }
+  flush();
+  return out.join("");
+}
+
+function renderCodeBlock(lang, code) {
+  const label = escapeHtml(lang || "text");
+  return `<div class="code-block" data-lang="${label}">`
+    + `<div class="code-block-head"><span class="code-block-lang">${label}</span>`
+    + `<span class="code-block-actions">`
+    + `<button type="button" class="code-action" data-action="copy">${escapeHtml(t("chat.code_copy"))}</button>`
+    + `<button type="button" class="code-action" data-action="fold">${escapeHtml(t("chat.code_fold"))}</button>`
+    + `</span></div>`
+    + `<pre class="code-block-pre"><code class="code-block-code">${highlightCode(code, lang || "")}</code></pre>`
+    + `</div>`;
+}
+
+function isMarkdownBlockStart(line) {
+  if (/^\s*(`{3,}|~{3,})/.test(line)) return true;
+  if (/^\s*#{1,6}\s+/.test(line)) return true;
+  if (/^\s*>\s?/.test(line)) return true;
+  if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) return true;
+  if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) return true;
+  return false;
+}
+
+function splitTableRow(line) {
+  let text = line.trim();
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|")) text = text.slice(0, -1);
+  return text.split("|").map((cell) => cell.trim());
+}
+
+function renderMarkdownTable(header, aligns, rows) {
+  const cell = (tag, value, index) => {
+    const align = aligns[index] ? ` md-align-${aligns[index]}` : "";
+    return `<${tag} class="md-td${align}">${markdownInline(value)}</${tag}>`;
+  };
+  const head = header.map((value, index) => cell("th", value, index)).join("");
+  const body = rows
+    .map((row) => `<tr>${header.map((_, index) => cell("td", row[index] ?? "", index)).join("")}</tr>`)
     .join("");
+  return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function renderMarkdownList(lines, start, baseIndent = null) {
+  const items = [];
+  let index = start;
+  let indent = baseIndent;
+  let ordered = false;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) {
+      const next = lines[index + 1] || "";
+      if (!/^\s*([-*+]|\d+[.)])\s+/.test(next)) break;
+      index += 1;
+      continue;
+    }
+    const match = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+    if (!match) {
+      if (!items.length) break;
+      items[items.length - 1].text.push(line.trim());
+      index += 1;
+      continue;
+    }
+    const current = match[1].length;
+    const currentOrdered = /\d/.test(match[2]);
+    if (indent === null) {
+      indent = current;
+      ordered = currentOrdered;
+    } else if (current < indent) {
+      break;
+    } else if (current === indent && currentOrdered !== ordered) {
+      // 有序与无序混排：另起一个列表（否则 "1." 会被并进上面的 "-" 列表）
+      break;
+    } else if (current > indent) {
+      const child = renderMarkdownList(lines, index, current);
+      items[items.length - 1].children.push(child.html);
+      index = child.next;
+      continue;
+    }
+    items.push({ text: [match[3]], children: [] });
+    index += 1;
+  }
+  const tag = ordered ? "ol" : "ul";
+  const body = items
+    .map((item) => `<li>${markdownInline(item.text.join("\n"))}${item.children.join("")}</li>`)
+    .join("");
+  return { html: `<${tag} class="md-list">${body}</${tag}>`, next: index };
 }
 
 function markdownToHtml(raw) {
-  const text = String(raw ?? "");
-  const parts = text.split("```");
-  let html = "";
-  for (let index = 0; index < parts.length; index++) {
-    const segment = parts[index];
-    if (index % 2 === 1) {
-      const newline = segment.indexOf("\n");
-      const lang = newline >= 0 ? segment.slice(0, newline).trim() : "";
-      const code = (newline >= 0 ? segment.slice(newline + 1) : segment).replace(/\n$/, "");
-      html += `<pre><code>${escapeHtml(code)}</code></pre>`;
-    } else if (segment) {
-      html += markdownInlineHtml(escapeHtml(segment));
+  const text = String(raw ?? "").replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+  const out = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) {
+      index += 1;
+      continue;
+    }
+
+    // 围栏代码块
+    const fence = /^\s*(`{3,}|~{3,})\s*([\w+#.-]*)\s*$/.exec(line);
+    if (fence) {
+      const marker = fence[1][0];
+      const lang = (fence[2] || "").toLowerCase();
+      const body = [];
+      index += 1;
+      while (index < lines.length) {
+        if (new RegExp(`^\\s*${marker}{3,}\\s*$`).test(lines[index])) {
+          index += 1;
+          break;
+        }
+        body.push(lines[index]);
+        index += 1;
+      }
+      out.push(renderCodeBlock(lang, body.join("\n")));
+      continue;
+    }
+
+    // 标题
+    const heading = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      out.push(`<h${level} class="md-h${level}">${markdownInline(heading[2])}</h${level}>`);
+      index += 1;
+      continue;
+    }
+
+    // 分隔线
+    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) {
+      out.push('<hr class="md-hr">');
+      index += 1;
+      continue;
+    }
+
+    // 表格：当前行含 | 且下一行是分隔行
+    if (line.includes("|") && index + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[index + 1])) {
+      const header = splitTableRow(line);
+      const aligns = splitTableRow(lines[index + 1]).map((cellText) => {
+        const value = cellText.trim();
+        if (/^:-+:$/.test(value)) return "center";
+        if (/^:-+$/.test(value)) return "left";
+        if (/^-+:$/.test(value)) return "right";
+        return "";
+      });
+      index += 2;
+      const rows = [];
+      while (index < lines.length && lines[index].includes("|") && lines[index].trim()) {
+        rows.push(splitTableRow(lines[index]));
+        index += 1;
+      }
+      out.push(renderMarkdownTable(header, aligns, rows));
+      continue;
+    }
+
+    // 引用
+    if (/^\s*>\s?/.test(line)) {
+      const quoted = [];
+      while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
+        quoted.push(lines[index].replace(/^\s*>\s?/, ""));
+        index += 1;
+      }
+      out.push(`<blockquote class="md-quote">${markdownToHtml(quoted.join("\n"))}</blockquote>`);
+      continue;
+    }
+
+    // 列表
+    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+      const list = renderMarkdownList(lines, index);
+      out.push(list.html);
+      index = list.next;
+      continue;
+    }
+
+    // 段落
+    const paragraph = [];
+    while (index < lines.length && lines[index].trim() && !isMarkdownBlockStart(lines[index])) {
+      paragraph.push(lines[index].trim());
+      index += 1;
+    }
+    if (paragraph.length) {
+      out.push(`<p>${markdownInline(paragraph.join("\n"))}</p>`);
+    } else {
+      index += 1;
     }
   }
-  return html;
+  return out.join("");
 }
 
 function snippetToHtml(snippet) {
@@ -1749,6 +2207,8 @@ const chatState = {
   // 每个线程自己的进行中回合：threadId → { taskId, abort, text, thinking }
   // 后端每线程独立 ACP 会话，多线程并发跑是常态；UI 按线程路由渲染。
   streams: {},
+  // 每个线程最近一次回合结局：threadId → "completed" | "cancelled" | "failed"
+  outcome: {},
   approvalTimers: {},
   // 回合外活动：agent 在本回合结束后仍在继续工作的线程（后端为准，见 /api/chat/activity）
   activity: {},
@@ -1865,7 +2325,54 @@ async function loadChatThreads() {
   }
   chatState.threads = result.threads || [];
   renderThreadList();
+  syncUsageFromThreadList();
   refreshProjectThreadsBox();
+}
+
+// 上下文容量（P0-2）：只呈现 agent 明确上报的数字——没有就整条隐藏，绝不显示假上限。
+function formatTokenCount(value) {
+  const count = Number(value || 0);
+  if (!Number.isFinite(count) || count <= 0) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
+}
+
+function renderUsageMeter() {
+  const host = document.getElementById("chat-usage");
+  if (!host) return;
+  const thread = chatState.activeThread;
+  const usage = thread && thread.usage ? thread.usage : null;
+  const used = usage && usage.used != null ? Number(usage.used) : null;
+  const size = usage && usage.size != null ? Number(usage.size) : null;
+  host.replaceChildren();
+  if (used == null && size == null) {
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  host.append(element("span", "chat-usage-label", t("chat.usage_label", { n: formatTokenCount(used) })));
+  if (size != null && size > 0 && used != null) {
+    const percent = Math.max(0, Math.min(100, Math.round((used / size) * 100)));
+    const bar = element("span", "chat-usage-bar");
+    bar.setAttribute("role", "meter");
+    bar.setAttribute("aria-valuenow", String(percent));
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", "100");
+    const fill = element("span", "chat-usage-fill");
+    fill.style.width = `${percent}%`;
+    bar.append(fill);
+    host.append(bar, element("span", "chat-usage-size", t("chat.usage_size", { n: formatTokenCount(size) })));
+  }
+}
+
+// 线程列表里的 usage（轮询刷新时同步到当前线程）
+function syncUsageFromThreadList() {
+  if (!chatState.activeThreadId) return;
+  const fresh = chatState.threads.find((item) => item.id === chatState.activeThreadId);
+  if (!fresh) return;
+  if (chatState.activeThread) chatState.activeThread.usage = fresh.usage;
+  renderUsageMeter();
 }
 
 // 侧栏列表渲染：项目中心模式渲染项目列表，否则回退到原扁平线程列表（搜索框纯前端过滤）
@@ -1887,6 +2394,30 @@ function renderThreadList() {
   document.getElementById("threads-empty").hidden = visible.length !== 0;
   for (const thread of visible) list.append(makeThreadSidebarItem(thread));
   applyActivityBadges();
+}
+
+// 会话状态芯片（P0-4，借鉴 Kimi Code 的等待回答/等待权限/已中止三态）：
+// 只呈现我们有证据的状态——待审批数、后台活动、最近一次回合结局；不臆测。
+function makeStatusChip(tone, text, iconName) {
+  const chip = element("span", `status-chip is-${tone}`);
+  chip.append(iconNode(iconName));
+  chip.append(element("span", "", text));
+  return chip;
+}
+
+function threadStatusChips(thread) {
+  const chips = [];
+  const pending = thread.approvals_pending ?? 0;
+  if (pending > 0) {
+    chips.push(makeStatusChip("warning", t("chat.status_waiting_permission", { n: String(pending) }), "warning"));
+  }
+  if (thread.background?.active || chatState.streams[thread.id]) {
+    chips.push(makeStatusChip("info", t("chat.status_background"), "circle-half"));
+  }
+  const outcome = chatState.outcome[thread.id];
+  if (outcome === "cancelled") chips.push(makeStatusChip("muted", t("chat.status_cancelled"), "minus"));
+  else if (outcome === "failed") chips.push(makeStatusChip("danger", t("chat.status_failed"), "x"));
+  return chips;
 }
 
 function makeThreadSidebarItem(thread) {
@@ -1916,6 +2447,12 @@ function makeThreadSidebarItem(thread) {
     running,
     element("span", "thread-meta" + (pending > 0 ? " has-approval" : ""), metaText),
   );
+  const statusChips = threadStatusChips(thread);
+  if (statusChips.length) {
+    const chipRow = element("span", "thread-status-chips");
+    chipRow.append(...statusChips);
+    body.append(chipRow);
+  }
   item.append(makeToolMark(thread.source), body);
   item.addEventListener("click", () => selectThread(thread.id).catch(() => {}));
   item.addEventListener("keydown", (event) => {
@@ -2121,7 +2658,9 @@ function makeProjectSidebarItem(opts) {
   }
   if (opts.lastAt) badges.append(element("span", "", formatTime(opts.lastAt)));
   body.append(titleRow, pathLine, badges);
-  item.append(element("span", "project-mark", opts.isInbox ? "▤" : "▣"), body);
+  const projectMark = element("span", "project-mark");
+  projectMark.append(iconNode(opts.isInbox ? "inbox" : "folder"));
+  item.append(projectMark, body);
   const open = () => openProject(opts.root).catch(() => {});
   if (opts.project) {
     const side = element("span", "project-row-side");
@@ -2156,7 +2695,8 @@ function makeWorktreeChildItem(parent, wt) {
   row.setAttribute("role", "button");
   row.dataset.projectRoot = wt.root_path;
   row.dataset.worktreeChild = "1";
-  const mark = element("span", "project-wt-mark", "⑂");
+  const mark = element("span", "project-wt-mark");
+  mark.append(iconNode("git-branch"));
   const body = element("span", "thread-body");
   const label = worktreeBranchLabel(wt);
   const titleRow = element("span", "project-title-row");
@@ -2301,7 +2841,8 @@ function renderProjectSidebarList() {
     const kids = query && !projectMatches(project) ? kidsAll.filter(childMatches) : kidsAll;
     if (kidsAll.length) {
       const collapsed = Boolean(projectState.treeCollapsed[project.root_path]) && !query;
-      const toggle = element("button", "project-tree-toggle", collapsed ? "▸" : "▾");
+      const toggle = element("button", "project-tree-toggle");
+      toggle.append(iconNode(collapsed ? "chevron-right" : "chevron-down"));
       toggle.type = "button";
       toggle.title = project.name;
       toggle.setAttribute("aria-label", collapsed ? "展开 worktree" : "收起 worktree");
@@ -3026,12 +3567,9 @@ function renderProjectThreadsInto(wrap, root) {
         `${sourceLabel(thread.source)}${pathText ? " · " + pathText : ""} · ${formatFullTime(thread.updated_at)}`),
     );
     const side = element("div", "project-thread-side");
-    const pending = thread.approvals_pending ?? 0;
-    if (pending > 0) side.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: pending })));
-    if (thread.background?.active || chatState.streams[thread.id]) {
-      side.append(element("span", "project-badge-bg", t("chat.background_badge")));
-    }
-    const moreBtn = element("button", "chip-toggle row-more-btn", "⋯");
+    side.append(...threadStatusChips(thread));
+    const moreBtn = element("button", "chip-toggle row-more-btn");
+    moreBtn.append(iconNode("ellipsis"));
     moreBtn.type = "button";
     moreBtn.title = t("session.actions") || t("project.rename");
     moreBtn.addEventListener("click", (event) => {
@@ -3584,7 +4122,7 @@ function threadMessagesFingerprint(result) {
   }
   const msgs = Array.isArray(result.messages) ? result.messages : [];
   for (const m of msgs) {
-    if (m.role === "system" && String(m.text || "").startsWith("[compaction-point]")) continue;
+    // 压缩点现在会渲染成可见条目，纳入指纹（跳过会导致新增压缩点不重绘）
     const blocksText = Array.isArray(m.blocks) ? JSON.stringify(m.blocks) : "";
     parts.push(`${m.id}:${m.role}:${(m.text || "").length}:${(m.thinking || "").length}:${m.duration_ms ?? ""}:${blocksText.length}:${(m.attachments || []).length}`);
   }
@@ -3728,13 +4266,18 @@ function bgSubagentLabel(tool) {
   return stype || desc || cleanBgToolTitle(tool?.title);
 }
 
-function bgToolGlyph(tool) {
-  if (isBgSubagent(tool)) return "✦";
+// 后台任务图标：已知类型用统一图标集，未知类型用通用工具图标
+function bgToolIcon(tool) {
+  if (isBgSubagent(tool)) return "bot";
   const kind = String(tool?.kind || "");
   const title = String(tool?.title || "");
-  if (kind === "execute" || /^(Running|Starting background|Executing)\s*:/i.test(title)) return ">_";
-  const letter = kind.trim().charAt(0);
-  return letter ? letter.toUpperCase() : "T";
+  if (kind === "execute" || /^(Running|Starting background|Executing)\s*:/i.test(title)) return "terminal";
+  if (kind === "read") return "file";
+  if (kind === "edit") return "pencil";
+  if (kind === "search") return "search";
+  if (kind === "think") return "circle-half";
+  if (kind === "fetch") return "link";
+  return "tool";
 }
 
 function syncBgTaskIcons(host, tools) {
@@ -3752,16 +4295,19 @@ function syncBgTaskIcons(host, tools) {
       btn = element("button", "bg-task-icon");
       btn.type = "button";
       btn.dataset.toolId = id;
-      btn.append(element("span", "bg-task-glyph", bgToolGlyph(tool)));
+      btn.append(iconSpan(bgToolIcon(tool), "bg-task-glyph"));
       btn.addEventListener("click", () => {
         if (btn._toolSnapshot) openTaskDetailDialog(btn._toolSnapshot);
       });
     }
     btn._toolSnapshot = tool;
     btn.classList.toggle("is-subagent", isBgSubagent(tool));
-    const glyph = bgToolGlyph(tool);
+    const glyph = bgToolIcon(tool);
     const glyphEl = btn.firstElementChild;
-    if (glyphEl && glyphEl.textContent !== glyph) glyphEl.textContent = glyph;
+    if (glyphEl && glyphEl.dataset.icon !== glyph) {
+      glyphEl.innerHTML = iconSvg(glyph);
+      glyphEl.dataset.icon = glyph;
+    }
     const label = isBgSubagent(tool) ? bgSubagentLabel(tool) : cleanBgToolTitle(tool.title || tool.kind || "");
     const tip = t("chat.bg_open_detail", { label: label.slice(0, 90) });
     if (btn.title !== tip) btn.title = tip;
@@ -4149,6 +4695,7 @@ async function selectThread(threadId) {
   }
   const thread = result.thread;
   chatState.activeThread = thread;
+  renderUsageMeter();
   if (projectState.enabled) {
     projectState.selectedRoot = thread.project_root || "none";
     renderThreadList();
@@ -4261,6 +4808,8 @@ function renderThreadMessageList(container, thread, result) {
       prevSpeaker = null;
     }
     if (item.role === "system" && String(item.text || "").startsWith("[compaction-point]")) {
+      frag.append(makeCompactionNoteNode(item));
+      prevSpeaker = null;
       continue;
     }
     const showMeta = !(item.role === "assistant" && prevSpeaker === thread.source);
@@ -4316,7 +4865,7 @@ function renderViewChip(thread) {
   refresh.hidden = !has;
   if (!has) return;
   const sources = [...new Set(layers.map((item) => item.source || item.kind || ""))].filter(Boolean).join("、");
-  chip.textContent = `◈ ${t("overlay.badge")} · ${layers.length}`;
+  chip.replaceChildren(iconNode("layers"), element("span", "", `${t("overlay.badge")} · ${layers.length}`));
   chip.title = t("overlay.layers_title", { n: String(layers.length), sources });
   refresh.onclick = async () => {
     refresh.disabled = true;
@@ -4446,7 +4995,7 @@ function renderAgentSwitch(thread) {
   button.replaceChildren(
     makeToolMark(thread.source),
     element("span", "agent-switch-name", sourceLabel(thread.source)),
-    element("span", "agent-switch-caret", "▾"),
+    iconSpan("chevron-down", "agent-switch-caret"),
   );
   button.title = t("chat.switch_to");
   for (const agent of candidates) {
@@ -4479,6 +5028,41 @@ function renderAgentSwitch(thread) {
   button.onclick = () => { menu.hidden = !menu.hidden; };
 }
 
+// 目录信任（P0-6）：我们会在工作目录里建 .session-trail/ 项目记忆并让 Agent 在此工作，
+// 首次使用某目录时先问一次；信任记录只存在本机 localStorage。
+const TRUSTED_DIRS_KEY = "session-trail.trusted-dirs";
+
+function trustedDirs() {
+  try {
+    const raw = localStorage.getItem(TRUSTED_DIRS_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list.filter((item) => typeof item === "string") : [];
+  } catch (error) {
+    return [];
+  }
+}
+
+function isTrustedDir(path) {
+  const target = String(path || "");
+  if (!target) return true;
+  return trustedDirs().some((item) => target === item || target.startsWith(`${item}/`));
+}
+
+async function ensureDirTrusted(path) {
+  const target = String(path || "");
+  if (!target || isTrustedDir(target)) return true;
+  const ok = await confirmDialog(t("chat.trust_dir_confirm", { path: target }));
+  if (!ok) return false;
+  try {
+    const list = trustedDirs();
+    if (!list.includes(target)) list.push(target);
+    localStorage.setItem(TRUSTED_DIRS_KEY, JSON.stringify(list));
+  } catch (error) {
+    // 隐私模式写不进去：本次仍放行，下次再问
+  }
+  return true;
+}
+
 async function createThread() {
   const source = chatState.selectedAgent;
   if (!source) {
@@ -4486,6 +5070,7 @@ async function createThread() {
     return null;
   }
   const workdir = chatState.presetProjectRoot || document.getElementById("chat-workdir").value.trim();
+  if (!(await ensureDirTrusted(workdir))) return null;
   try {
     const result = await api("/api/chat/new", {
       method: "POST",
@@ -4520,7 +5105,7 @@ function renderAttachList() {
   chatState.attachments.forEach((att, index) => {
     const chip = element("span", "attach-chip");
     chip.append(
-      element("span", "attach-icon", att.kind === "path" ? "🔗" : "📄"),
+      iconSpan(att.kind === "path" ? "link" : "file", "attach-icon"),
       element("span", "attach-name", att.name),
     );
     const remove = element("button", "attach-remove", "×");
@@ -4654,7 +5239,8 @@ function renderMessageAttachments(parent, attachments, { previewByUrl = false } 
       img.src = previewByUrl ? `/api/chat/file?name=${encodeURIComponent(att.rel || "")}` : att.preview || "";
       box.append(img);
     } else {
-      const chip = element("span", "attach-chip", `${att.kind === "path" ? "🔗" : "📄"} ${att.name}`);
+      const chip = element("span", "attach-chip");
+      chip.append(iconSpan(att.kind === "path" ? "link" : "file", "attach-icon"), element("span", "attach-name", att.name));
       // 文本类文件（md/txt/log/json）且带 uploads 内相对引用：点击打开查看器
       if (att.rel && /\.(md|txt|log|json)$/i.test(att.name || "")) {
         chip.classList.add("is-clickable");
@@ -4863,7 +5449,7 @@ async function fsNavigate(path) {
     const row = element("button", `fs-entry${entry.is_dir ? "" : " fs-entry-file"}`);
     row.type = "button";
     row.append(
-      element("span", "fs-entry-icon", entry.is_dir ? "▸" : "📄"),
+      iconSpan(entry.is_dir ? "folder" : "file", "fs-entry-icon"),
       element("span", "fs-entry-name", entry.name),
     );
     row.addEventListener("click", () => {
@@ -5013,10 +5599,10 @@ function startReveal(body) {
 }
 
 const STEP_STATUS_ICONS = Object.freeze({
-  pending: "○",
-  in_progress: "◐",
-  completed: "✓",
-  failed: "✗",
+  pending: "circle",
+  in_progress: "circle-half",
+  completed: "check",
+  failed: "x",
 });
 
 // 旧历史消息没有 blocks_json 时，用 thinking + text 合成有序块，渲染路径统一
@@ -5108,16 +5694,74 @@ function groupChronologicalBlocks(blocks) {
   return groups;
 }
 
-function formatProcessSummary(items, running) {
-  const hasThought = items.some((item) => item.type === "thought" && item.text);
-  const toolCount = items.filter((item) => item.type === "tool").length;
-  if (hasThought && toolCount > 0) {
-    return t(running ? "chat.process_both_running" : "chat.process_both_done", { n: String(toolCount) });
+// 工具摘要 chips（P0-1，借鉴 Kimi Code 的 tools.chip.* 做法）：
+// 按 kind 归类计数 + 失败计数。改动行数与路径清单需要内容级数据
+// （当前后端只落工具标题与状态），属独立立项，这里不臆造。
+const TOOL_KIND_META = Object.freeze({
+  edit: { icon: "pencil", label: "chat.chip_edit" },
+  read: { icon: "file", label: "chat.chip_read" },
+  execute: { icon: "terminal", label: "chat.chip_exec" },
+  search: { icon: "search", label: "chat.chip_search" },
+  fetch: { icon: "link", label: "chat.chip_fetch" },
+  think: { icon: "circle-half", label: "chat.chip_think" },
+});
+const TOOL_KIND_ORDER = Object.freeze(["edit", "read", "execute", "search", "fetch", "think"]);
+
+function summarizeToolBlocks(items) {
+  const counts = new Map();
+  let failed = 0;
+  let total = 0;
+  for (const item of items || []) {
+    if (!item || item.type !== "tool") continue;
+    total += 1;
+    const kind = String(item.kind || "other");
+    counts.set(kind, (counts.get(kind) || 0) + 1);
+    if (item.status === "failed") failed += 1;
   }
-  if (toolCount > 0) {
-    return t(running ? "chat.process_tools_running" : "chat.process_tools_done", { n: String(toolCount) });
+  return { counts, failed, total };
+}
+
+function processSummarySignature(items, running) {
+  const { counts, failed, total } = summarizeToolBlocks(items);
+  const kinds = [...counts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([kind, count]) => `${kind}:${count}`)
+    .join(",");
+  return `${running ? "1" : "0"}|${total}|${failed}|${kinds}`;
+}
+
+function buildProcessSummaryChildren(items, running) {
+  const { counts, failed, total } = summarizeToolBlocks(items);
+  const hasThought = (items || []).some((item) => item && item.type === "thought" && item.text);
+  const nodes = [];
+  if (running) nodes.push(element("span", "chat-chip is-live", t("chat.chip_running")));
+  for (const kind of TOOL_KIND_ORDER) {
+    const count = counts.get(kind);
+    if (!count) continue;
+    const meta = TOOL_KIND_META[kind];
+    const chip = element("span", "chat-chip");
+    chip.append(iconNode(meta.icon));
+    chip.append(element("span", "", t(meta.label, { n: String(count) })));
+    nodes.push(chip);
   }
-  return t(running ? "chat.thought_running" : "chat.thought_done");
+  let other = total;
+  for (const kind of TOOL_KIND_ORDER) other -= counts.get(kind) || 0;
+  if (other > 0) {
+    const chip = element("span", "chat-chip");
+    chip.append(iconNode("tool"));
+    chip.append(element("span", "", t("chat.chip_other", { n: String(other) })));
+    nodes.push(chip);
+  }
+  if (failed > 0) {
+    const chip = element("span", "chat-chip is-danger");
+    chip.append(iconNode("warning"));
+    chip.append(element("span", "", t("chat.chip_failed", { n: String(failed) })));
+    nodes.push(chip);
+  }
+  if (!total && hasThought) {
+    nodes.push(element("span", "chat-chip-text", t(running ? "chat.thought_running" : "chat.thought_done")));
+  }
+  return nodes;
 }
 
 function patchProcessBody(body, items) {
@@ -5136,7 +5780,7 @@ function patchProcessBody(body, items) {
         else body.append(node);
       }
     } else if (item.type === "tool") {
-      const iconText = STEP_STATUS_ICONS[item.status] || "·";
+      const iconName = STEP_STATUS_ICONS[item.status] || "circle";
       const iconClass = `chat-step-icon status-${item.status || "pending"}`;
       const titleText = item.title || item.kind || t("chat.step_tool");
       if (existing && existing.classList.contains("chat-step")) {
@@ -5145,14 +5789,17 @@ function patchProcessBody(body, items) {
         const titleEl = existing.children[1];
         if (iconEl) {
           if (iconEl.className !== iconClass) iconEl.className = iconClass;
-          if (iconEl.textContent !== iconText) iconEl.textContent = iconText;
+          if (iconEl.dataset.icon !== iconName) {
+            iconEl.innerHTML = iconSvg(iconName);
+            iconEl.dataset.icon = iconName;
+          }
         }
         if (titleEl && titleEl.textContent !== titleText) titleEl.textContent = titleText;
       } else {
         const row = element("div", "chat-step");
         if (item.toolCallId) row.dataset.callId = String(item.toolCallId);
         row.append(
-          element("span", iconClass, iconText),
+          iconSpan(iconName, iconClass),
           element("span", "chat-step-title", titleText),
         );
         if (existing) body.replaceChild(row, existing);
@@ -5173,7 +5820,10 @@ function buildGroupNode(group, index, running) {
     details.dataset.groupIdx = String(index);
     details.dataset.running = running ? "1" : "0";
     details.open = running;
-    details.append(element("summary", "", formatProcessSummary(group.items, running)));
+    const summary = element("summary");
+    summary.dataset.sig = processSummarySignature(group.items, running);
+    summary.append(...buildProcessSummaryChildren(group.items, running));
+    details.append(summary);
     const body = element("div", "chat-process-body");
     patchProcessBody(body, group.items);
     details.append(body);
@@ -5185,6 +5835,17 @@ function buildGroupNode(group, index, running) {
   md.dataset.raw = group.text;
   md.innerHTML = markdownToHtml(group.text);
   return md;
+}
+
+// 压缩点：此前完全静默（用户不知道上下文已被压缩），改为在对话流里显式标注
+function makeCompactionNoteNode(item) {
+  const text = String(item.text || "");
+  const detail = text.replace(/^\[compaction-point\]\s*/, "").trim();
+  const node = element("div", "chat-compaction-note");
+  node.append(iconNode("layers"));
+  node.append(element("span", "chat-compaction-text", t("chat.compaction_note")));
+  if (detail) node.append(element("span", "chat-compaction-detail", detail));
+  return node;
 }
 
 function buildSystemNoteNode(blk, index) {
@@ -5212,8 +5873,11 @@ function renderBlocksInto(blocksHost, blocks, { streaming = false } = {}) {
           existing.open = false; // 刚从活跃尾块落定：自动折叠一次，此后保留用户手工展开状态
         }
         const summary = existing.querySelector("summary");
-        const nextSummary = formatProcessSummary(group.items, running);
-        if (summary && summary.textContent !== nextSummary) summary.textContent = nextSummary;
+        const nextSig = processSummarySignature(group.items, running);
+        if (summary && summary.dataset.sig !== nextSig) {
+          summary.dataset.sig = nextSig;
+          summary.replaceChildren(...buildProcessSummaryChildren(group.items, running));
+        }
         const body = existing.querySelector(".chat-process-body");
         if (body) patchProcessBody(body, group.items);
       } else if (group.kind === "text") {
@@ -5330,6 +5994,7 @@ function handleChatEvent(threadId, event) {
     return;
   }
   if (event.type === "error") {
+    if (threadId) chatState.outcome[threadId] = "failed";
     if (displayed) {
       const bubble = liveStreamBubble(container);
       if (bubble) {
@@ -5346,6 +6011,7 @@ function handleChatEvent(threadId, event) {
     }
   }
   if (event.type === "done") {
+    if (threadId) chatState.outcome[threadId] = event.cancelled ? "cancelled" : "completed";
     if (displayed) {
       const bubble = liveStreamBubble(container);
       if (bubble) {
@@ -5818,7 +6484,10 @@ function buildConfigChip(option, choices, current, thread) {
     return choiceLabel(match);
   };
   const syncButton = (value) => {
-    button.textContent = `${labelOf(value)} ▾`;
+    button.replaceChildren(
+      element("span", "config-chip-label", labelOf(value)),
+      iconSpan("chevron-down", "config-chip-caret"),
+    );
     button.title = option.name || option.id;
   };
   const markActive = (value) => {
@@ -6300,7 +6969,8 @@ function applyTheme() {
   document.documentElement.dataset.theme = resolveDark(pref) ? "dark" : "light";
   const button = document.getElementById("theme-toggle");
   if (button) {
-    button.textContent = pref === "auto" ? "◐" : pref === "dark" ? "☾" : "☀";
+    const slot = button.querySelector("[data-icon]") || button;
+    setIcon(slot, pref === "auto" ? "monitor" : pref === "dark" ? "moon" : "sun");
     button.title = t("theme." + pref);
     button.setAttribute("aria-label", button.title);
   }
@@ -6326,6 +6996,8 @@ async function initialize() {
     return;
   }
   if (urlKey) history.replaceState({}, "", window.location.pathname);
+  hydrateIcons();
+  bindCodeActions();
   bindControls();
   // 设置页（阶段 2）
   document.getElementById("settings-button").addEventListener("click", openSettings);

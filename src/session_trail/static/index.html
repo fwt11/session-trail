@@ -18,6 +18,7 @@
       } catch (error) { /* 隐私模式：维持亮色中文默认 */ }
     })();
   </script>
+  <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="stylesheet" href="/styles.css">
   <script src="/i18n.js" defer></script>
   <script src="/app.js" defer></script>
@@ -47,10 +48,10 @@
         <button type="button" data-lang="zh-CN">中</button>
         <button type="button" data-lang="en">EN</button>
       </div>
-      <button id="theme-toggle" class="lang-switch" type="button" aria-label="切换主题">◐</button>
-      <button id="settings-button" class="lang-switch" type="button" aria-label="设置" title="设置">⚙</button>
+      <button id="theme-toggle" class="lang-switch" type="button" aria-label="切换主题"><span class="icon" data-icon="monitor" aria-hidden="true"></span></button>
+      <button id="settings-button" class="lang-switch" type="button" aria-label="设置" title="设置"><span class="icon" data-icon="sliders" aria-hidden="true"></span></button>
       <button id="refresh-button" class="button button-icon" type="button" title="刷新足迹" aria-label="刷新足迹" data-i18n-attr="title:header.refresh;aria-label:header.refresh">
-        <span class="refresh-symbol" aria-hidden="true">↻</span><span class="sr-only" data-i18n="header.refresh">刷新足迹</span>
+        <span class="refresh-symbol icon" data-icon="refresh" aria-hidden="true"></span><span class="sr-only" data-i18n="header.refresh">刷新足迹</span>
       </button>
     </div>
   </header>
@@ -140,7 +141,7 @@
       </div>
       <div id="timeline" class="timeline" aria-live="polite"></div>
       <footer class="privacy-note">
-        <span aria-hidden="true">●</span>
+        <span class="icon icon--xs" data-icon="dot" aria-hidden="true"></span>
         <p data-i18n="privacy.note">数据不离开本机。消息正文只在本机索引，随时可用 --no-content-index 关闭。</p>
       </footer>
     </section>
@@ -150,10 +151,10 @@
     <aside class="chat-sidebar">
       <section class="chat-new">
         <button id="project-add" class="button chat-new-button project-add-button" type="button" hidden>
-          <span class="chat-new-plus" aria-hidden="true">▣</span><span data-i18n="project.add">添加项目</span>
+          <span class="chat-new-plus icon" data-icon="folder-plus" aria-hidden="true"></span><span data-i18n="project.add">添加项目</span>
         </button>
         <button id="chat-new" class="button chat-new-button" type="button">
-          <span class="chat-new-plus" aria-hidden="true">＋</span><span data-i18n="chat.new">新建对话</span>
+          <span class="chat-new-plus icon" data-icon="plus" aria-hidden="true"></span><span data-i18n="chat.new">新建对话</span>
         </button>
       </section>
       <section class="chat-thread-search">
@@ -211,9 +212,10 @@
         <div id="chat-approvals" class="chat-approvals"></div>
         <div id="steer-queue" class="steer-queue" hidden></div>
         <div id="chat-attach-list" class="chat-attach-list" hidden></div>
+        <div id="chat-usage" class="chat-usage" hidden></div>
         <textarea id="chat-input" rows="3" placeholder="…" data-i18n-attr="placeholder:chat.input_placeholder" maxlength="60000"></textarea>
         <div class="composer-actions">
-          <button id="chat-attach" class="chip-toggle composer-chip" type="button" data-i18n="chat.attach">＋ 附件</button>
+          <button id="chat-attach" class="chip-toggle composer-chip" type="button"><span class="icon icon--sm" data-icon="plus" aria-hidden="true"></span><span data-i18n="chat.attach">附件</span></button>
           <div id="chat-config" class="config-inline" hidden></div>
           <div class="composer-right">
             <div id="chat-agent-switch" class="agent-switch" hidden>
@@ -227,11 +229,11 @@
         </div>
         <input id="chat-file-input" type="file" multiple hidden>
       </footer>
-      <button id="workdir-toggle" class="workdir-line" type="button" data-i18n="chat.work_in_project">▤ 在项目中工作</button>
+      <button id="workdir-toggle" class="workdir-line" type="button"><span class="icon" data-icon="folder" aria-hidden="true"></span><span data-i18n="chat.work_in_project">在项目中工作</span></button>
       <div id="workdir-row" class="workdir-row" hidden>
         <span class="workdir-label" data-i18n="chat.workdir">工作目录</span>
         <input id="chat-workdir" type="text" spellcheck="false" autocomplete="off" data-i18n-attr="placeholder:chat.workdir_placeholder">
-        <button id="fs-browse" class="chip-toggle" type="button" data-i18n="fs.browse">📁 浏览…</button>
+        <button id="fs-browse" class="chip-toggle" type="button"><span class="icon icon--sm" data-icon="folder" aria-hidden="true"></span><span data-i18n="fs.browse">浏览…</span></button>
       </div>
       <div id="workdir-history" class="workdir-history" hidden></div>
       <div class="chat-drop-overlay" aria-hidden="true"><span data-i18n="chat.drop_hint">释放鼠标，添加为附件</span></div>
@@ -298,12 +300,12 @@
       <button id="fs-close" class="text-button" type="button" data-i18n="dialog.close">关闭</button>
     </div>
     <div class="fs-quick">
-      <button id="fs-home" class="chip-toggle" type="button" data-i18n="fs.home">⌂ 主目录</button>
+      <button id="fs-home" class="chip-toggle" type="button"><span class="icon icon--sm" data-icon="home" aria-hidden="true"></span><span data-i18n="fs.home">主目录</span></button>
       <button id="fs-hidden" class="chip-toggle" type="button" data-i18n="fs.show_hidden" aria-pressed="false">显示隐藏文件</button>
       <div id="fs-recents" class="fs-recents"></div>
     </div>
     <div class="fs-pathbar">
-      <button id="fs-up" class="chip-toggle" type="button" title=".." aria-label="..">↑</button>
+      <button id="fs-up" class="chip-toggle" type="button" title=".." aria-label=".."><span class="icon icon--sm" data-icon="arrow-up" aria-hidden="true"></span></button>
       <input id="fs-current" class="fs-current" type="text" spellcheck="false" autocomplete="off">
     </div>
     <div id="fs-list" class="fs-list" tabindex="0"></div>

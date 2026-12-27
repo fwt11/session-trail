@@ -945,6 +945,8 @@ pub struct ChatManager {
     post_turn: Mutex<HashMap<String, PostTurnActivity>>,
     /// 回合外收到的 session/update 计数（排障留痕：这些更新此前整段被丢弃）
     post_turn_updates: Mutex<HashMap<String, u64>>,
+    /// 每个线程最近一次 agent 上报的上下文用量（P0-2；只存 agent 明确给出的数字）
+    usage: Mutex<HashMap<String, crate::chat::acp::AcpUsage>>,
 }
 
 impl ChatManager {
@@ -990,6 +992,7 @@ impl ChatManager {
             stall_state: Mutex::new(HashMap::new()),
             post_turn: Mutex::new(HashMap::new()),
             post_turn_updates: Mutex::new(HashMap::new()),
+            usage: Mutex::new(HashMap::new()),
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
         manager.load_config_cache();
@@ -2871,11 +2874,26 @@ impl ChatManager {
             .cloned()
     }
 
+    /// 记录 agent 明确上报的上下文用量（P0-2）。
+    /// 只存 agent 自己给的数字：解析不出就什么都不记，界面据此隐藏容量条，
+    /// 绝不记录估算值或臆造上限。
+    pub(crate) fn record_usage(&self, thread_id: &str, update: &Value) {
+        if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
+            return;
+        }
+        if let Some(usage) = crate::chat::acp::parse_usage(update) {
+            self.usage
+                .lock()
+                .unwrap()
+                .insert(thread_id.to_string(), usage);
+        }
+    }
+
     /// 同步更新处理（读循环内联调用，先于响应处理）
     fn handle_acp_update_sync(&self, thread_id: &str, update: &Value) {
-        #[cfg(test)]
-        eprintln!("[dbg update] thread={} kind={:?}", thread_id, update.get("sessionUpdate"));
         self.touch_acp(thread_id);
+        // 上下文用量：agent 明确上报才记（没有就缺省，界面据此隐藏容量条）
+        self.record_usage(thread_id, update);
         if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk") {
             self.handle_steer_user_chunk(thread_id, update);
         }
@@ -3280,6 +3298,11 @@ impl ChatManager {
     }
 
     /// 单个线程的回合外活动快照
+/// 该线程最近一次上报的上下文用量（没有则 None——前端据此隐藏容量条，绝不显示假上限）
+    pub fn usage_for(&self, thread_id: &str) -> Option<crate::chat::acp::AcpUsage> {
+        self.usage.lock().unwrap().get(thread_id).cloned()
+    }
+
     pub fn post_turn_status(&self, thread_id: &str) -> Option<Value> {
         let mut summary = {
             let activities = self.post_turn.lock().unwrap();
@@ -7053,4 +7076,55 @@ for line in sys.stdin:
         assert_eq!(blocks[0]["n"].as_u64(), Some(120), "落库块必须保留秒数，否则重渲染显示为「已 秒」");
     }
 
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    /// 上下文用量只认 agent 明确上报的数字（P0-2）：
+    /// 没上报就不记（界面隐藏容量条），上报了才按线程存。
+    #[test]
+    fn usage_update_is_recorded_per_thread_and_absent_without_report() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&data.path().join("index.sqlite")).unwrap());
+        let manager = ChatManager::new(store, None, false, false);
+
+        // agent 没上报：整条缺省，界面据此隐藏容量条
+        assert!(manager.usage_for("t1").is_none());
+
+        manager.record_usage(
+            "t1",
+            &json!({
+                "sessionUpdate": "usage_update",
+                "usage": {"totalTokens": 4096}
+            }),
+        );
+        let usage = manager.usage_for("t1").expect("应记录用量");
+        assert_eq!(usage.used, Some(4096));
+        assert_eq!(usage.size, None, "agent 未报上限就不臆造上限");
+
+        // 线程之间互不串味
+        assert!(manager.usage_for("t2").is_none());
+
+        // 非 usage_update 的更新不写用量
+        manager.record_usage(
+            "t1",
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "hi"}
+            }),
+        );
+        assert_eq!(manager.usage_for("t1").unwrap().used, Some(4096));
+
+        // usage_update 但没有可解析数字：仍然不记（不落 0）
+        manager.record_usage(
+            "t3",
+            &json!({
+                "sessionUpdate": "usage_update",
+                "usage": {}
+            }),
+        );
+        assert!(manager.usage_for("t3").is_none());
+    }
 }

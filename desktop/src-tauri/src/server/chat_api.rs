@@ -188,6 +188,10 @@ pub async fn chat_threads(
                     if let Some(activity) = chat.post_turn_status(&id) {
                         object.insert("background".to_string(), activity);
                     }
+                    // 上下文用量：agent 上报才有值，没有就整个字段缺省
+                    if let Some(usage) = chat.usage_for(&id) {
+                        object.insert("usage".to_string(), serde_json::to_value(usage).unwrap_or(Value::Null));
+                    }
                 }
             }
             thread
@@ -293,6 +297,9 @@ pub async fn chat_thread(
     let mut thread_value = serde_json::to_value(thread).unwrap_or(Value::Null);
     if let Some(object) = thread_value.as_object_mut() {
         object.insert("project_root".to_string(), Value::from(project_root));
+        if let Some(usage) = chat.usage_for(&thread_id) {
+            object.insert("usage".to_string(), serde_json::to_value(usage).unwrap_or(Value::Null));
+        }
     }
     json_response(serde_json::json!({
         "thread": thread_value,

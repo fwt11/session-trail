@@ -265,6 +265,60 @@ pub struct AcpClient(Arc<Inner>);
 
 pub type UpdateCallback = Arc<dyn Fn(&str, &Value) + Send + Sync>;
 
+/// Agent 上报的上下文用量（P0-2）。
+/// 只记录 agent 明确给出的数字：没有上限就不显示上限，绝不估算、绝不臆造。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct AcpUsage {
+    /// 已用 token
+    pub used: Option<u64>,
+    /// 上下文窗口上限（agent 未上报则缺省）
+    pub size: Option<u64>,
+}
+
+/// 解析 usage_update：各家 agent 字段名不统一，按已知形态容错取数。
+/// 已知形态：`{"usage":{"totalTokens":N}}`、`{"used":N,"size":M}`、
+/// `{"usage":{"input_tokens":N,"output_tokens":M}}`。
+pub fn parse_usage(update: &Value) -> Option<AcpUsage> {
+    let source = update.get("usage").unwrap_or(update);
+    let num = |value: Option<&Value>| -> Option<u64> {
+        let value = value?;
+        value
+            .as_u64()
+            .or_else(|| value.as_f64().map(|f| f.max(0.0) as u64))
+            .or_else(|| value
+                .as_str()
+                .and_then(|s| s.trim().parse::<u64>().ok()))
+    };
+    let used = num(source.get("used"))
+        .or_else(|| num(source.get("totalTokens")))
+        .or_else(|| num(source.get("total_tokens")))
+        .or_else(|| {
+            let input = num(source.get("input_tokens"))
+                .or_else(|| num(source.get("inputTokens")))
+                .unwrap_or(0);
+            let output = num(source.get("output_tokens"))
+                .or_else(|| num(source.get("outputTokens")))
+                .unwrap_or(0);
+            let cache = num(source.get("cache_read_input_tokens"))
+                .or_else(|| num(source.get("cacheReadInputTokens")))
+                .unwrap_or(0);
+            let total = input + output + cache;
+            if total > 0 {
+                Some(total)
+            } else {
+                None
+            }
+        });
+    let size = num(source.get("size"))
+        .or_else(|| num(source.get("contextSize")))
+        .or_else(|| num(source.get("maxTokens")))
+        .or_else(|| num(source.get("max_tokens")));
+    if used.is_none() && size.is_none() {
+        return None;
+    }
+    Some(AcpUsage { used, size })
+}
+
 struct Inner {
     child: Mutex<Option<Child>>,
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
@@ -294,6 +348,8 @@ struct Inner {
     capabilities: Mutex<AcpCapabilities>,
     /// 协议级会话状态（由 state_update + tool/terminal 终态驱动）
     state: Mutex<AcpSessionState>,
+    /// Agent 最近一次上报的上下文用量（usage_update；只存 agent 明确给出的数字）
+    usage: Mutex<Option<AcpUsage>>,
     /// 最近 wire 摘要与 stderr 尾部（排障用，不进聊天消息）
     wire_log: Mutex<VecDeque<WireEvent>>,
     stderr_tail: Mutex<VecDeque<String>>,
@@ -363,6 +419,7 @@ impl AcpClient {
             on_update_label: Mutex::new(String::new()),
             capabilities: Mutex::new(AcpCapabilities::default()),
             state: Mutex::new(AcpSessionState::default()),
+            usage: Mutex::new(None),
             wire_log: Mutex::new(VecDeque::new()),
             stderr_tail: Mutex::new(VecDeque::new()),
             cancel_requested: AtomicBool::new(false),
@@ -1249,6 +1306,12 @@ impl Inner {
             | "session_message_chunk" => {
                 self.content_tick.fetch_add(1, Ordering::SeqCst);
             }
+            "usage_update" => {
+                // 上下文用量：只做记录（用户可见的容量条由此而来），不算内容进展
+                if let Some(usage) = parse_usage(update) {
+                    *self.usage.lock().unwrap() = Some(usage);
+                }
+            }
             // usage_update / config_options_update / available_commands_update /
             // session_info_update 等纯控制通知：update_tick 已在 dispatch 递增，
             // 但不算内容进展，不重置停滞观察计时。
@@ -1284,6 +1347,7 @@ mod tests {
             on_update_label: Mutex::new(String::new()),
             capabilities: Mutex::new(AcpCapabilities::default()),
             state: Mutex::new(AcpSessionState::default()),
+            usage: Mutex::new(None),
             wire_log: Mutex::new(VecDeque::new()),
             stderr_tail: Mutex::new(VecDeque::new()),
             cancel_requested: AtomicBool::new(false),
@@ -1409,5 +1473,48 @@ mod tests {
         assert!(state.state_reported);
         assert_eq!(state.phase, AcpPhase::Idle);
         assert_eq!(state.background, Some(vec![]), "明确空列表 ≠ 未上报");
+    }
+
+    #[test]
+    fn parse_usage_reads_known_agent_shapes() {
+        // 形态一：usage 包裹 + totalTokens（无上限）
+        let usage = parse_usage(&serde_json::json!({
+            "sessionUpdate": "usage_update",
+            "usage": {"totalTokens": 1200}
+        }))
+        .expect("应解析出用量");
+        assert_eq!(usage.used, Some(1200));
+        assert_eq!(usage.size, None, "agent 未报上限就不臆造上限");
+
+        // 形态二：平铺 used/size
+        let usage = parse_usage(&serde_json::json!({"used": 800, "size": 32000}))
+            .expect("应解析出用量");
+        assert_eq!(usage.used, Some(800));
+        assert_eq!(usage.size, Some(32000));
+
+        // 形态三：input + output 分项求和
+        let usage = parse_usage(&serde_json::json!({
+            "usage": {"input_tokens": 100, "output_tokens": 25}
+        }))
+        .expect("应解析出用量");
+        assert_eq!(usage.used, Some(125));
+
+        // 形态四：上限用 contextSize 表述
+        let usage = parse_usage(&serde_json::json!({
+            "usage": {"totalTokens": 90, "contextSize": 1000}
+        }))
+        .expect("应解析出用量");
+        assert_eq!(usage.used, Some(90));
+        assert_eq!(usage.size, Some(1000));
+
+        // 字符串数字也要认（部分 agent 用字符串上报）
+        let usage = parse_usage(&serde_json::json!({"usage": {"totalTokens": "4096"}}))
+            .expect("应解析出用量");
+        assert_eq!(usage.used, Some(4096));
+
+        // 没有任何可用数字：整条缺省，绝不返回假数据
+        assert!(parse_usage(&serde_json::json!({"sessionUpdate": "usage_update"})).is_none());
+        assert!(parse_usage(&serde_json::json!({"usage": {}})).is_none());
+        assert!(parse_usage(&serde_json::json!({})).is_none());
     }
 }

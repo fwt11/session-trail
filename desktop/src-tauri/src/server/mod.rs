@@ -214,6 +214,7 @@ fn router(state: SharedState) -> Router {
         .route("/styles.css", get(embed::styles_css))
         .route("/app.js", get(embed::app_js))
         .route("/i18n.js", get(embed::i18n_js))
+        .route("/favicon.png", get(embed::favicon_png))
         .route("/logos/{source}", get(embed::logo))
         // Python 版对 send 以外的 POST 统一 64KB 上限
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
@@ -1123,6 +1124,56 @@ mod tests {
 
         std::env::set_var("PATH", &old_path);
     }
+
+    /// P0-2：上下文用量只在 agent 明确上报时透出。
+    /// 没上报的线程不得出现 usage 字段（前端据此隐藏容量条，绝不显示假上限）。
+    #[tokio::test]
+    async fn chat_threads_expose_agent_reported_usage_only() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(
+            Runtime::start(home.path(), data.path(), false, false, true).expect("start runtime"),
+        );
+        let workdir = work.path().to_string_lossy().to_string();
+        runtime.store.create_thread(&proj_test_thread("th-usage", &workdir)).unwrap();
+        runtime.store.create_thread(&proj_test_thread("th-plain", &workdir)).unwrap();
+
+        // agent 明确上报：used + 上限
+        let chat = runtime.chat.as_ref().expect("chat manager");
+        chat.record_usage(
+            "th-usage",
+            &serde_json::json!({
+                "sessionUpdate": "usage_update",
+                "usage": {"totalTokens": 4096, "contextSize": 100000}
+            }),
+        );
+        // agent 只报已用、没报上限
+        chat.record_usage(
+            "th-used-only",
+            &serde_json::json!({
+                "sessionUpdate": "usage_update",
+                "usage": {"totalTokens": 512}
+            }),
+        );
+
+        let client = HttpClient::new(runtime).await;
+        let (status, body) = client.get("/api/chat/threads").await;
+        assert_eq!(status, 200, "{body}");
+        let threads = body["threads"].as_array().unwrap();
+
+        let reported = threads.iter().find(|t| t["id"] == "th-usage").unwrap();
+        assert_eq!(reported["usage"]["used"], 4096, "已用 token 必须透出");
+        assert_eq!(reported["usage"]["size"], 100000, "上下文上限必须透出");
+
+        // agent 没上报的线程：整个 usage 字段缺省，不能塞 null/0
+        let plain = threads.iter().find(|t| t["id"] == "th-plain").unwrap();
+        assert!(
+            plain.get("usage").is_none(),
+            "agent 未上报时不得出现 usage 字段：{plain}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn project_task_crud_dispatch_writeback_context_and_session_dedup() {
@@ -2610,6 +2661,88 @@ for line in sys.stdin:
         assert_eq!(body["project_created"], false, "重复交接同一目录应幂等复用项目");
         let (_, body) = client.get("/api/projects").await;
         assert_eq!(body["projects"].as_array().unwrap().len(), 1, "不得重复生成项目卡");
+    }
+
+    /// CSP 守卫：index.html 里唯一那段内联脚本（首帧前解析主题/语言）必须被
+    /// 两端 CSP 的 sha256 白名单放行——否则暗色用户首帧闪白、html lang 首解析不正确
+    /// （该脚本自 0.2.9 起就被 'script-src self' 拦死，2026-12-27 才修）。
+    ///
+    /// 漂移即红：改动那段内联脚本后必须同步更新
+    /// desktop/src-tauri/src/server/embed.rs 与 src/session_trail/server.py 的哈希。
+    #[test]
+    fn csp_whitelists_exactly_the_boot_inline_script() {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+
+        fn inline_scripts(html: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            let mut rest = html;
+            while let Some(start) = rest.find("<script>") {
+                let after = &rest[start + "<script>".len()..];
+                let end = after.find("</script>").expect("内联 <script> 未闭合");
+                out.push(&after[..end]);
+                rest = &after[end + "</script>".len()..];
+            }
+            out
+        }
+
+        let html_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/session_trail/static/index.html"
+        );
+        let html = std::fs::read_to_string(html_path).expect("读取 index.html");
+        let scripts = inline_scripts(&html);
+        assert_eq!(
+            scripts.len(),
+            1,
+            "index.html 应恰好有 1 段内联脚本（多了会让 CSP 哈希表失效）：{scripts:?}"
+        );
+        let digest = Sha256::digest(scripts[0].as_bytes());
+        let hash = format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        );
+
+        // ① Rust 端 CSP 必须放行该哈希
+        assert!(
+            embed::CONTENT_SECURITY_POLICY.contains(&format!("'{hash}'")),
+            "Rust CSP 未放行首帧内联脚本 {hash}：{}",
+            embed::CONTENT_SECURITY_POLICY
+        );
+        // ② Python 端 CSP 必须放行同一哈希（两端同构，不能只改一边）
+        let python_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/session_trail/server.py"
+        );
+        let python = std::fs::read_to_string(python_path).expect("读取 server.py");
+        assert!(
+            python.contains(&format!("'{hash}'")),
+            "Python CSP 未放行首帧内联脚本 {hash}——两端必须同步"
+        );
+    }
+
+    /// favicon：桌面应用图标（深绿徽标）走独立路由，浏览器不再自动请求 /favicon.ico。
+    #[tokio::test]
+    async fn favicon_route_serves_the_app_icon_png() {
+        let response = embed::favicon_png().await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("image/png")
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("读取 favicon 响应体");
+        let expected = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/session_trail/static/favicon.png"
+        ))
+        .expect("读取 static/favicon.png");
+        assert_eq!(bytes.as_ref(), expected.as_slice(), "favicon 内容须与静态资产一致");
+        assert!(expected.starts_with(b"\x89PNG"), "favicon 必须是合法 PNG");
     }
 }
 

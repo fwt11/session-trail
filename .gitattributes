@@ -1,0 +1,10 @@
+# 静态前端资源按 LF 落盘。
+#
+# index.html 里有一段「首帧前解析主题与语言」的内联脚本，CSP 用它的 sha256 白名单放行
+# （script-src 'self' 'sha256-...'）。该哈希按字节计算——若某平台以 CRLF 检出，
+# 内联脚本字节变化会让哈希失配，脚本被 CSP 静默拦死，暗色用户首帧闪白。
+# 改这段内联脚本后，必须同步更新 desktop/src-tauri/src/server/embed.rs 与
+# src/session_trail/server.py 里的 CSP 哈希（守卫单测会红）。
+src/session_trail/static/*.html text eol=lf
+src/session_trail/static/*.js text eol=lf
+src/session_trail/static/*.css text eol=lf
