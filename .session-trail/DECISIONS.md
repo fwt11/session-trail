@@ -316,3 +316,11 @@
   - **parity 校验从「两版对拍」改为「Rust 版对拍黄金期望值」**：原 scripts/parity_check.sh 靠 PYTHONPATH=src python3 -m session_trail 起 Python 版，Python 退场后必坏（CI 的 smoke 步骤正调它）；fixture 原样搬进 Rust 单测（scanner::tests::parity_fixture_scan_matches_expected_sessions），四条跳过规则（删除墓碑、陈旧目录、子代理会话 parent_id、0 消息空会话）与 synthetic 正文一并守住；mimo 适配器 with_root 提升为 pub(crate)，避免测试依赖进程级 XDG_DATA_HOME / MIMOCODE_DB 环境变量。
   - Rust 源码注释里的「对齐 Python 语义」等历史对照说明**保留**（它们记录行为出处，不含任何 Python 代码，不值得为措辞制造大 diff）；README 中英改为「Rust 单一交付」表述，docs/ 四份历史设计文档加存档抬头。
   - 遗留分支 rust / pyapp-launchers（均已并入 main）与旧 tag v0.9.12 **不动**——删除属破坏性且用户未要求。
+
+- 2026-12-27 **聊天里的文件路径变链接 + 点开即打开（用户要求「聊天中的文件路径都以链接显示，让用户可以点击打开」）**：
+  - **识别规则取「保守」而非「全」**：只认绝对路径（`/…`）、家目录（`~/…`）、Windows 盘符（`C:\…`）、显式相对（`./…` `../…`）、带扩展名的相对路径（`src/main.rs`）、带行号的裸文件名（`app.js:5111`，行号显示在链接外）。**URL（`://`）、协议相对地址、`and/or`、`Node.js` 一律不认**——宁可漏判，也别把普通词/产品名变成点开就点开的链接。带空格的路径也不认（切词会把 `My Documents/x.md` 切坏）。
+  - **相对路径的基准必须是服务端真值**：按**该线程的工作目录**解析（后端从库里查 `chat_threads.workdir`），前端只传 thread_id，**不接受前端传来的基准目录**——否则等于让页面任意指定打开位置。
+  - **「打开」不等于「执行」**：`.desktop/.exe/.bat/.cmd/.com/.scr/.msi/.msc/.lnk/.app/.appimage/.sh/.bash/.zsh/.fish/.ps1/.jar` 一律拒绝打开（403 `file_open_blocked`）——聊天正文是 agent 产出的（可能含注入内容），点链接就等于跑代码是不可接受的风险面；且 `.desktop` 会被桌面环境当应用条目直接执行，Windows 的 `.exe/.bat` 双击即运行，某些系统把 `.sh` 交给终端执行，macOS 的 `.app` 同理。
+  - **文件不存在就如实报错**（404 `file_not_found`），不谎称已打开；相对路径无基准时报 `file_path_unresolved`（不猜目录）；成功则回显解析后的**绝对路径**（用户看到的是真被打开的那个）。
+  - 识别只作用于**行内文本**（`markdownInline` 的普通文本段，含粗体/斜体/删除线内）；**行内代码与围栏代码块保持字面量**——代码块里的路径不变链接（代码是引文，不是引用）。
+  - 识别与打开**分离**：前端只负责「认出并渲染成 data-path 链接」，路径能否打开由后端裁决（存在性、可执行类型、基准目录）——前端不猜能不能开。
