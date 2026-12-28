@@ -1802,11 +1802,11 @@ function renderMarkdownTable(header, aligns, rows) {
   return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
-function renderMarkdownList(lines, start, baseIndent = null) {
+function renderMarkdownList(lines, start, baseIndent = null, baseOrdered = null) {
   const items = [];
   let index = start;
   let indent = baseIndent;
-  let ordered = false;
+  let ordered = baseOrdered;
   while (index < lines.length) {
     const line = lines[index];
     if (!line.trim()) {
@@ -1833,7 +1833,7 @@ function renderMarkdownList(lines, start, baseIndent = null) {
       // 有序与无序混排：另起一个列表（否则 "1." 会被并进上面的 "-" 列表）
       break;
     } else if (current > indent) {
-      const child = renderMarkdownList(lines, index, current);
+      const child = renderMarkdownList(lines, index, current, currentOrdered);
       items[items.length - 1].children.push(child.html);
       index = child.next;
       continue;
@@ -1929,6 +1929,10 @@ function markdownToHtml(raw) {
     // 列表
     if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
       const list = renderMarkdownList(lines, index);
+      if (list.next <= index) {
+        index += 1; // 兜底：列表解析未消费任何行时不许原地打转
+        continue;
+      }
       out.push(list.html);
       index = list.next;
       continue;
