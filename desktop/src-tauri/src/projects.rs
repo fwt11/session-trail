@@ -223,6 +223,16 @@ pub fn resolve_project_root_filtered(
     Some(root)
 }
 
+/// 按项目根解析 workdir（手动根 → git 根 → 目录自身；家目录等归收件箱返回 None）
+///
+/// 记忆文件、agent 索引都按项目根找：子目录 workdir 不该另建一套记忆。
+pub fn project_root_for(store: &Store, workdir: &str) -> Option<String> {
+    let home_norm = home_normalized();
+    let manual_roots = load_manual_roots(store).unwrap_or_default();
+    let mut git_cache = HashMap::new();
+    resolve_project_root(workdir, &home_norm, &manual_roots, &mut git_cache)
+}
+
 pub fn load_manual_roots(store: &Store) -> Result<Vec<String>, rusqlite::Error> {
     // 归档的手动根仍参与归属：否则归档一个项目会让其子目录线程散落，取消归档后找不回来；
     // 已删除（hidden）的墓碑根不参与归属，让对话自然归入收件箱。
@@ -778,6 +788,13 @@ pub fn build_context_note(store: &Store, root: &str, current_thread_id: &str, wo
     if agents_bridge {
         out.push_str("- AGENTS.md 已配置上述记忆文件的读取约定，按约定执行即可。\n");
     }
+    // 各 agent 在本项目的原生记忆目录与对话历史位置：新 agent 接手时最缺的就是这块
+    // （它只知道自己的原生记忆，不知道别的 agent 把记忆和历史放在哪）。
+    let agent_index_note = crate::agent_index::index_note(store, root);
+    if !agent_index_note.is_empty() {
+        out.push('\n');
+        out.push_str(&agent_index_note);
+    }
 
     let mut recap_blocks: Vec<String> = Vec::new();
     let mut thread_blocks: Vec<String> = Vec::new();
@@ -833,12 +850,16 @@ pub fn build_context_note(store: &Store, root: &str, current_thread_id: &str, wo
     if !native_sessions.is_empty() {
         native_block.push_str("### 近期原生历史会话（未关联到上方对话）\n");
         for s in &native_sessions {
+            // 给出原生会话 id 与记录文件路径：只有标题和目录的话，agent 知道
+            // 「有过这段历史」却不知道「文件在哪」，等于没给。
             native_block.push_str(&format!(
-                "- [{}] {}（目录 {}，{}）\n",
+                "- [{}] {}（目录 {}，{}）\n  - session_id：{}\n  - 原生记录：`{}`\n",
                 s.source,
                 clip_chars(s.title.as_deref().unwrap_or("未命名"), 120),
                 s.workdir,
-                s.updated_at
+                s.updated_at,
+                s.session_id,
+                s.source_locator
             ));
         }
     }

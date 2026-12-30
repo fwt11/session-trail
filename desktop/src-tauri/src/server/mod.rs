@@ -201,6 +201,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/projects/delete", post(projects_api::delete_project))
         .route("/api/projects/delete-disk", post(projects_api::delete_project_from_disk))
         .route("/api/projects/memory", get(projects_api::get_memory))
+        .route("/api/projects/agent-index", get(projects_api::get_agent_index))
         .route("/api/projects/memory/init", post(projects_api::init_memory))
         .route(
             "/api/projects/memory/save",
@@ -1015,6 +1016,43 @@ mod tests {
         assert_eq!(status, 409);
         assert_eq!(body["code"], "memory_disabled");
         assert!(!proj2.join(".session-trail").exists());
+    }
+
+    /// agent 位置索引接口：只读返回各 agent 在本项目的记忆与历史位置
+    #[tokio::test]
+    async fn project_agent_index_endpoint_returns_locations_and_writes_index_file() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let proj = base_dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let client = HttpClient::new(runtime).await;
+        let (status, _) = client.post("/api/projects/add", serde_json::json!({ "path": proj_str })).await;
+        assert_eq!(status, 200);
+
+        let (status, body) = client
+            .get(&format!("/api/projects/agent-index?root_path={}", enc(&proj_str)))
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["enabled"], true);
+        assert!(body["locations"].as_array().is_some());
+        let index_path = body["index_path"].as_str().unwrap().to_string();
+        assert!(index_path.ends_with(".session-trail/agent-index.md"), "{index_path}");
+        assert!(body["index_exists"] == true, "接口应顺手把索引文件落盘");
+        assert!(std::path::Path::new(&index_path).is_file());
+
+        // 未登记目录 → 404
+        let unregistered = base_dir.path().join("unregistered");
+        std::fs::create_dir_all(&unregistered).unwrap();
+        let unreg_str = unregistered.to_string_lossy().into_owned();
+        let (status, body) = client
+            .get(&format!("/api/projects/agent-index?root_path={}", enc(&unreg_str)))
+            .await;
+        assert_eq!(status, 404);
+        assert_eq!(body["code"], "project_not_found");
     }
 
     #[tokio::test]

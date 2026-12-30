@@ -17,6 +17,8 @@ const INLINE_END: &str = "<!-- context-map:inline-end -->";
 const INLINE_MAX_MESSAGES: usize = 6;
 const INLINE_MSG_CHARS: usize = 600;
 const INLINE_NATIVE_MAX: usize = 10;
+/// 内联速览里每个 agent 最多列几处对话历史位置（完整清单在索引文件里）
+const INLINE_INDEX_DIRS: usize = 3;
 const INDEX_MAX_SESSIONS: i64 = 500;
 const CLEAN_TRANSCRIPT_MAX_FILES: usize = 60;
 const CLEAN_MSG_MAX_PER_FILE: usize = 300;
@@ -355,6 +357,22 @@ pub fn build_switch_context(
             crate::project_memory::ensure_project_memory(Path::new(root));
         }
     }
+    // 换 agent 时刷新项目级「各 agent 记忆与历史位置」索引：
+    // 新 agent 最大的短板是不知道别的 agent 把记忆与历史放在哪。
+    // 项目首轮 / 交接 / 视图共用这一份文件（见 agent_index.rs）。
+    let (agent_index_path, agent_locations) = if input.memory_enabled {
+        match input.project_root {
+            Some(root) => crate::agent_index::write_index_with_home(
+                store,
+                Path::new(root),
+                input.home_dir,
+                input.project_root,
+            ),
+            None => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
     let mem_base = crate::project_memory::resolve_memory_dir(&scope_root);
     let mut memory_files: Vec<(String, String)> = Vec::new();
     for (name, desc) in [
@@ -463,6 +481,60 @@ pub fn build_switch_context(
             inline.push_str(&format!("- {desc}：{path}\n"));
         }
     }
+    if !agent_locations.is_empty() {
+        inline.push_str("\n### 各 Agent 在本项目的记忆与历史位置（换了 agent 也要先看）\n\n");
+        if let Some(path) = &agent_index_path {
+            inline.push_str(&format!("- 项目索引文件（完整清单）：{}\n", path.to_string_lossy()));
+        }
+        for item in &agent_locations {
+            inline.push_str(&format!(
+                "- {}（`{}`）：本项目原生会话 {} 个；",
+                item.label, item.source, item.session_count
+            ));
+            // 对话历史存放位置：只列前几处，完整清单在索引文件里
+            let mut history: Vec<&str> = Vec::new();
+            for dir in item.session_dirs.iter().take(INLINE_INDEX_DIRS) {
+                history.push(dir);
+            }
+            for file in item.session_files.iter().take(INLINE_INDEX_DIRS) {
+                history.push(file);
+            }
+            if history.is_empty() {
+                inline.push_str("对话历史：（索引库未记录路径）；");
+            } else {
+                inline.push_str("对话历史：");
+                for (index, path) in history.iter().enumerate() {
+                    if index > 0 {
+                        inline.push('、');
+                    }
+                    inline.push_str(path);
+                }
+                inline.push('；');
+            }
+            if !item.transcript_paths.is_empty() {
+                inline.push_str("可 Grep 底稿：");
+                for (index, path) in item.transcript_paths.iter().take(INLINE_INDEX_DIRS).enumerate() {
+                    if index > 0 {
+                        inline.push('、');
+                    }
+                    inline.push_str(path);
+                }
+                inline.push('；');
+            }
+            if item.memory_paths.is_empty() {
+                inline.push_str("未发现原生记忆目录\n");
+            } else {
+                inline.push_str("原生记忆目录：");
+                for (index, path) in item.memory_paths.iter().enumerate() {
+                    if index > 0 {
+                        inline.push('、');
+                    }
+                    inline.push_str(path);
+                }
+                inline.push('\n');
+            }
+        }
+    }
     inline.push_str("\n### 本线程历史与资料地图入口\n");
     inline.push_str(&format!("- 资料地图（完整说明与目录）：{}\n", map_path.to_string_lossy()));
     if let Some(hist) = &input.thread_history_path {
@@ -518,6 +590,17 @@ pub fn build_switch_context(
             map.push_str(&format!("- `{p}`\n"));
         }
     }
+
+    // 项目级位置表放在线程级底稿之前：它是「别的 agent 把东西放在哪」的地图
+    map.push_str("\n## 各 Agent 在本项目的记忆与历史位置\n\n");
+    if let Some(path) = &agent_index_path {
+        map.push_str(&format!("- 项目索引文件：`{}`\n\n", path.to_string_lossy()));
+    }
+    map.push_str(&crate::agent_index::render_index_body(
+        store,
+        &scope_root.to_string_lossy(),
+        &agent_locations,
+    ));
 
     map.push_str("\n## 本线程历任原生底稿与历史附件\n\n");
     if native_sources.is_empty() {
@@ -859,6 +942,71 @@ mod tests {
         assert!(map2.contains(&log2.to_string_lossy().to_string()), "第二次切换记录第二次原生底稿路径");
         let inline2 = extract_inline_section(&map2).unwrap();
         assert!(inline2.contains(&log1.to_string_lossy().to_string()) && inline2.contains(&log2.to_string_lossy().to_string()));
+    }
+
+    /// 换 agent 时必须把「各 agent 在本项目的记忆与历史位置」落盘并写进地图：
+    /// 新 agent 最大的短板就是不知道别的 agent 把记忆与历史放在哪。
+    #[test]
+    fn switch_context_writes_project_agent_index_and_points_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let store = Store::open(&tmp.path().join("index.sqlite")).unwrap();
+        let log = repo.join("native-a.jsonl");
+        std::fs::write(&log, "{}\n").unwrap();
+        store
+            .replace_source(
+                "codebuddy",
+                &[session(
+                    "codebuddy",
+                    "sess-a",
+                    &repo,
+                    &log,
+                    "2026-12-30T10:00:00Z",
+                )],
+                None,
+                "now",
+            )
+            .unwrap();
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let paths = build_switch_context(
+            &store,
+            &SwitchContextInput {
+                thread_id: "t-idx",
+                workdir: &repo_str,
+                project_root: Some(&repo_str),
+                memory_enabled: true,
+                home_dir: &home,
+                uploads_root: tmp.path(),
+                messages: &[],
+                thread_history_path: None,
+                outgoing: None,
+            },
+        )
+        .unwrap();
+
+        let index_path = repo.join(".session-trail").join("agent-index.md");
+        assert!(index_path.is_file(), "换 agent 应在项目记忆目录生成位置索引");
+        let map = std::fs::read_to_string(&paths.map_path).unwrap();
+        assert!(
+            map.contains("各 Agent 在本项目的记忆与历史位置"),
+            "地图应带各 agent 位置段：{map}"
+        );
+        assert!(
+            map.contains(&index_path.to_string_lossy().to_string()),
+            "地图应指向索引文件：{map}"
+        );
+        let inline = extract_inline_section(&map).unwrap();
+        assert!(
+            inline.contains("各 Agent 在本项目的记忆与历史位置"),
+            "内联速览应带各 agent 位置段：{inline}"
+        );
+        assert!(
+            inline.contains(&log.to_string_lossy().to_string()),
+            "内联速览应给出真实底稿路径：{inline}"
+        );
     }
 
     #[test]

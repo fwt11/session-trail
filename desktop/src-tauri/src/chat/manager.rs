@@ -38,6 +38,7 @@ pub const SYSTEM_SEED_NAMES: &[&str] = &[
     "overlay-context.md",
     "thread-history.md",
     "context-map.md",
+    "agent-index.md",
 ];
 /// 系统交接提示（起始页 handoff / 会话视图 / 换 Agent）的共同标记：
 /// 这类提示只落库展示、不单独发模型，start_turn 并入 prompt 时靠它识别。
@@ -2139,10 +2140,25 @@ impl ChatManager {
                 "mime": "text/markdown",
             }));
         }
+        // 各 agent 在本项目的记忆与历史位置：换 agent 后新 agent 最缺的就是这块。
+        // context_map 已把索引写进项目记忆目录，这里直接把它一并交接过去。
+        let mut index_hint = String::new();
+        if let Some(root) = project_root.as_deref() {
+            let index_path = crate::agent_index::index_path(Path::new(root));
+            if index_path.is_file() {
+                seed_attachments.push(json!({
+                    "kind": "upload",
+                    "name": "agent-index.md",
+                    "path": index_path.to_string_lossy(),
+                    "mime": "text/markdown",
+                }));
+                index_hint = "，并阅读附件 agent-index.md 了解本项目各 agent 的记忆与历史位置".to_string();
+            }
+        }
         if !seed_attachments.is_empty() {
             let note = format!(
-                "你刚接手本线程（此前由 {} 处理）。请先阅读附件 context-map.md（资料地图与记忆/历史索引位置）和 thread-history.md 了解此前对话，并按地图指引检索所需细节后继续；不要向用户复述本说明或描述阅读过程，直接给出工作结果。",
-                thread.source
+                "你刚接手本线程（此前由 {} 处理）。请先阅读附件 context-map.md（资料地图与记忆/历史索引位置）和 thread-history.md 了解此前对话{}，并按地图指引检索所需细节后继续；不要向用户复述本说明或描述阅读过程，直接给出工作结果。",
+                thread.source, index_hint
             );
             let _ = self.store.append_chat_message(
                 thread_id,
@@ -2316,6 +2332,46 @@ impl ChatManager {
                 None => true,
             })
             .collect()
+    }
+
+    /// 交接/视图前先建三件套：简报里的「记忆与计划文件」清单要列得出东西。
+    /// 返回 (项目根, 新建的文件名列表)。
+    fn ensure_handoff_memory(&self, workdir: &str) -> Option<(PathBuf, Vec<String>)> {
+        if !self.memory_enabled {
+            return None;
+        }
+        let root = PathBuf::from(self.project_root_of_workdir(workdir)?);
+        let created = crate::project_memory::ensure_memory_files(&root, "会话交接");
+        let names = created
+            .iter()
+            .filter_map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .collect();
+        Some((root, names))
+    }
+
+    /// 生成「各 agent 在本项目的记忆与历史位置」索引附件（交接 / 视图）
+    ///
+    /// 新 agent 最大的短板：它只知道自己那点原生记忆，不知道别的 agent 把记忆与
+    /// 对话历史放在哪。这份索引就是那本地图——从索引库反查真实路径，不猜各家 slug。
+    pub fn write_agent_index_attachment(
+        &self,
+        thread_id: &str,
+        workdir: &str,
+    ) -> Option<PathBuf> {
+        let root = self.project_root_of_workdir(workdir)?;
+        let locations = crate::agent_index::build_index(&self.store, &root);
+        if locations.is_empty() {
+            return None;
+        }
+        let markdown = crate::agent_index::render_index_md(&self.store, &root, &locations);
+        let uploads = self.uploads_root().join(thread_id);
+        std::fs::create_dir_all(&uploads).ok()?;
+        let path = uploads.join("agent-index.md");
+        std::fs::write(&path, markdown).ok()?;
+        Some(path)
     }
 
     /// 把线程已有对话物化为 thread-history.md 附件（换 Agent / 会话失效重建）
@@ -4295,6 +4351,8 @@ impl ChatManager {
         let mut workdir = workdir.map(String::from);
         let mut result: crate::handoff::HandoffResult;
         let mut session: Option<crate::models::ActivitySession> = None;
+        let mut mem_root: Option<PathBuf> = None;
+        let mut mem_created: Vec<String> = Vec::new();
         if source_session.contains(':') {
             let (source, session_id) = source_session.split_once(':').unwrap();
             if source == "__thread__" {
@@ -4302,6 +4360,11 @@ impl ChatManager {
                 parent_ref = Some(format!("{}:{}", thread.source, thread.id));
                 if workdir.is_none() {
                     workdir = Some(thread.workdir.clone());
+                }
+                // 先建三件套再列清单：否则首次交接的简报里「记忆与计划文件」是空的
+                if let Some((root, created)) = self.ensure_handoff_memory(&thread.workdir) {
+                    mem_root = Some(root);
+                    mem_created = created;
                 }
                 result = crate::handoff::build_handoff_from_thread(&self.store, &thread, target_source);
                 base_title = if thread.title.is_empty() {
@@ -4318,6 +4381,11 @@ impl ChatManager {
                 parent_ref = Some(format!("{source}:{session_id}"));
                 if workdir.is_none() {
                     workdir = Some(session_result.workdir.clone());
+                }
+                // 先建三件套再列清单：否则首次交接的简报里「记忆与计划文件」是空的
+                if let Some((root, created)) = self.ensure_handoff_memory(&session_result.workdir) {
+                    mem_root = Some(root);
+                    mem_created = created;
                 }
                 result = crate::handoff::build_handoff(
                     &self.store,
@@ -4414,35 +4482,62 @@ impl ChatManager {
         // 不再往 TASKS.md 塞「处理源会话遗留 N 条待办」假任务（TASKS.md 是结构化任务真相源）
         let mut memory_created: Vec<String> = Vec::new();
         if self.memory_enabled && session.is_some() {
-            let mem_root = self
-                .project_root_of_workdir(&directory.to_string_lossy())
-                .map(PathBuf::from)
+            let mem_root = mem_root
+                .clone()
+                .or_else(|| {
+                    self.project_root_of_workdir(&directory.to_string_lossy())
+                        .map(PathBuf::from)
+                })
                 .unwrap_or_else(|| directory.clone());
-            let created_paths = crate::project_memory::initialize_memory(
+            let created_paths = crate::project_memory::ensure_memory_files(
                 &mem_root,
                 &format!(
                     "{} {}",
                     session.as_ref().unwrap().source,
                     session.as_ref().unwrap().session_id.chars().take(12).collect::<String>()
                 ),
-                &result.brief,
             );
-            memory_created = created_paths
+            for path in &created_paths {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !memory_created.contains(&name) {
+                    memory_created.push(name);
+                }
+            }
+            for name in mem_created.iter() {
+                if !memory_created.contains(name) {
+                    memory_created.push(name.clone());
+                }
+            }
+            // 来源简报只写进「本次新建的」PROJECT.md（既有决定：不覆盖用户已有记忆）
+            if memory_created
                 .iter()
-                .map(|path| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                })
-                .collect();
+                .any(|name| name == crate::project_memory::PROJECT_FILE)
+            {
+                crate::project_memory::append_source_brief(&mem_root, &result.brief);
+            }
             crate::project_memory::sync_native_memory(&mem_root);
+            // 刷新「各 agent 记忆与历史位置」索引文件（桥接段指向它）
+            crate::agent_index::write_index(&self.store, &mem_root);
         }
 
-        let prompt = "这是一个从其他 agent 交接过来的任务。请先阅读附件 handoff.md（交接简报）了解任务背景与待办，需要细节时阅读 transcript.md（全量对话记录）。然后检查工作区当前状态，按待办继续推进。不要向用户复述本说明。";
-        let attachments = json!([
-            {"kind": "upload", "name": "handoff.md", "path": brief_path.to_string_lossy(), "mime": "text/markdown"},
-            {"kind": "upload", "name": "transcript.md", "path": transcript_path.to_string_lossy(), "mime": "text/markdown"},
-        ]);
+        // 交接即开工的附件里带上「各 agent 记忆与历史位置」索引：接手方最大的短板
+        // 就是不知道别的 agent 把记忆和历史放在哪。
+        let index_path = self.write_agent_index_attachment(&thread.id, &directory.to_string_lossy());
+        let mut attachment_values: Vec<Value> = vec![
+            json!({"kind": "upload", "name": "handoff.md", "path": brief_path.to_string_lossy(), "mime": "text/markdown"}),
+            json!({"kind": "upload", "name": "transcript.md", "path": transcript_path.to_string_lossy(), "mime": "text/markdown"}),
+        ];
+        let index_hint = if let Some(path) = &index_path {
+            attachment_values.push(json!({"kind": "upload", "name": "agent-index.md", "path": path.to_string_lossy(), "mime": "text/markdown"}));
+            "，并阅读附件 agent-index.md 了解本项目各 agent 的记忆与历史位置"
+        } else {
+            ""
+        };
+        let prompt = format!("这是一个从其他 agent 交接过来的任务。请先阅读附件 handoff.md（交接简报）了解任务背景与待办，需要细节时阅读 transcript.md（全量对话记录）{}。然后检查工作区当前状态，按待办继续推进。不要向用户复述本说明。", index_hint);
+        let attachments = json!(attachment_values);
         // 交接即开工：把交接说明直接作为首轮提示发给目标 agent（附交接文件路径），
         // 新 agent 当场接手。旧实现只落库展示、不发模型——新 agent 得等用户
         // 手动补一句话才启动（2026-12-22 22:09 现场：交接后毫无反应，用户打
@@ -4458,7 +4553,7 @@ impl ChatManager {
             }
         }
         if warning.is_none() {
-            match self.start_turn(&thread.id, prompt, &attachment_list) {
+            match self.start_turn(&thread.id, &prompt, &attachment_list) {
                 Ok(id) => task_id = Some(id),
                 Err(error) => {
                     warning = Some(format!("自动开工失败：{error}；线程已就绪，可手动发送继续"));
@@ -4470,7 +4565,7 @@ impl ChatManager {
             let _ = self.store.append_chat_message(
                 &thread.id,
                 "user",
-                prompt,
+                &prompt,
                 &crate::store::utc_now(),
                 Some(&attachments),
                 "",
@@ -4525,6 +4620,8 @@ impl ChatManager {
         if layers.is_empty() {
             return Err(ChatError("no underlay layers for this workdir".to_string()));
         }
+        // 先建三件套再合成视图：否则视图里的「记忆与计划文件」清单是空的
+        let overlay_mem_root = self.ensure_handoff_memory(&directory.to_string_lossy());
         let (markdown, stats) = crate::handoff::build_overlay(
             &self.store,
             &self.adapters_list(),
@@ -4582,22 +4679,32 @@ impl ChatManager {
         std::fs::write(&overlay_path, &markdown).map_err(|error| ChatError(error.to_string()))?;
 
         if self.memory_enabled {
-            let mem_root = self
-                .project_root_of_workdir(&directory.to_string_lossy())
-                .map(PathBuf::from)
+            let mem_root = overlay_mem_root
+                .as_ref()
+                .map(|(root, _)| root.clone())
                 .unwrap_or_else(|| directory.clone());
-            crate::project_memory::initialize_memory(
+            crate::project_memory::append_source_brief(
                 &mem_root,
-                "会话视图",
                 &markdown.chars().take(400).collect::<String>(),
             );
             crate::project_memory::sync_native_memory(&mem_root);
+            // 刷新「各 agent 记忆与历史位置」索引文件（桥接段指向它）
+            crate::agent_index::write_index(&self.store, &mem_root);
         }
 
-        let prompt = "你接手了本项目。请先阅读附件 overlay-context.md（会话视图）：其中是其他助手此前在本项目的历史对话，把它们当作自己的工作经历来理解。然后检查工作区当前状态，继续推进。不要向用户复述本说明。";
-        let attachments = json!([
-            {"kind": "upload", "name": "overlay-context.md", "path": overlay_path.to_string_lossy(), "mime": "text/markdown"},
-        ]);
+        // 视图接手也带上「各 agent 记忆与历史位置」索引
+        let index_path = self.write_agent_index_attachment(&thread.id, &directory.to_string_lossy());
+        let mut attachment_values: Vec<Value> = vec![
+            json!({"kind": "upload", "name": "overlay-context.md", "path": overlay_path.to_string_lossy(), "mime": "text/markdown"}),
+        ];
+        let index_hint = if let Some(path) = &index_path {
+            attachment_values.push(json!({"kind": "upload", "name": "agent-index.md", "path": path.to_string_lossy(), "mime": "text/markdown"}));
+            "，并阅读附件 agent-index.md 了解本项目各 agent 的记忆与历史位置"
+        } else {
+            ""
+        };
+        let prompt = format!("你接手了本项目。请先阅读附件 overlay-context.md（会话视图）：其中是其他助手此前在本项目的历史对话，把它们当作自己的工作经历来理解{}。然后检查工作区当前状态，继续推进。不要向用户复述本说明。", index_hint);
+        let attachments = json!(attachment_values);
         // 同交接：视图接手也直接开工（说明 + 视图文件路径随首轮提示下发）
         let attachment_list: Vec<Value> = attachments.as_array().cloned().unwrap_or_default();
         let mut task_id: Option<String> = None;
@@ -4610,7 +4717,7 @@ impl ChatManager {
             }
         }
         if warning.is_none() {
-            match self.start_turn(&thread.id, prompt, &attachment_list) {
+            match self.start_turn(&thread.id, &prompt, &attachment_list) {
                 Ok(id) => task_id = Some(id),
                 Err(error) => {
                     warning = Some(format!("自动开工失败：{error}；线程已就绪，可手动发送继续"));
@@ -4621,7 +4728,7 @@ impl ChatManager {
             let _ = self.store.append_chat_message(
                 &thread.id,
                 "user",
-                prompt,
+                &prompt,
                 &crate::store::utc_now(),
                 Some(&attachments),
                 "",
@@ -8335,6 +8442,18 @@ mod quota_avoid_tests {
         assert!(dir.join("session-index.md").is_file(), "切换后应生成 session-index.md");
         let map_text = std::fs::read_to_string(&map_path).unwrap();
         assert!(map_text.contains(&native_log.to_string_lossy().to_string()), "地图应列当前卸任原生底稿路径");
+        // 换 agent 后新 agent 最缺的是「别的 agent 把记忆与历史放在哪」——
+        // 索引必须落到项目记忆目录，并在地图里点名。
+        let agent_index = repo.path().join(".session-trail").join("agent-index.md");
+        assert!(agent_index.is_file(), "换 agent 应在项目记忆目录生成位置索引");
+        assert!(
+            map_text.contains("各 Agent 在本项目的记忆与历史位置"),
+            "地图应带各 agent 位置段：{map_text}"
+        );
+        assert!(
+            map_text.contains(&agent_index.to_string_lossy().to_string()),
+            "地图应指向索引文件：{map_text}"
+        );
 
         let task_id = manager.start_turn(&thread.id, "接着往下做", &[]).unwrap();
         wait_turn(&manager, &task_id, 30).await;
@@ -8347,6 +8466,10 @@ mod quota_avoid_tests {
         assert!(proj_md.is_file(), "切换在项目内初始化三件套");
         assert!(reply1.contains(&proj_md.to_string_lossy().to_string()), "首轮 prompt 内联三件套绝对路径：{reply1}");
         assert!(reply1.contains(&native_log.to_string_lossy().to_string()), "首轮 prompt 内联原生底稿路径：{reply1}");
+        assert!(
+            reply1.contains("agent-index.md"),
+            "首轮 prompt 应带上各 agent 位置索引：{reply1}"
+        );
 
         let task2 = manager.start_turn(&thread.id, "第二轮只发原话", &[]).unwrap();
         wait_turn(&manager, &task2, 30).await;

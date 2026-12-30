@@ -38,25 +38,33 @@ fn fmt_now() -> String {
 /// 交接驱动的三件套初始化：不存在才创建（绝不覆盖用户已有记忆）。
 /// 返回新建文件路径列表。
 pub fn initialize_memory(workdir: &Path, source_label: &str, brief: &str) -> Vec<PathBuf> {
+    let created = ensure_memory_files(workdir, source_label);
+    let base = resolve_memory_dir(workdir);
+    let project_path = base.join(PROJECT_FILE);
+    // 首次创建时把来源简报写进 PROJECT.md（已存在则不覆盖用户内容）
+    if created.iter().any(|path| path == &project_path) {
+        append_source_brief(workdir, brief);
+    }
+    created
+}
+
+/// 只建三件套文件，不写来源简报。
+///
+/// 交接/视图要先有文件，简报里的「记忆与计划文件」清单才列得出东西——
+/// 顺序反了的话，首次交接的简报里那份清单是空的。
+pub fn ensure_memory_files(workdir: &Path, source_label: &str) -> Vec<PathBuf> {
     let base = resolve_memory_dir(workdir);
     let _ = std::fs::create_dir_all(&base);
     let mut created: Vec<PathBuf> = Vec::new();
-    let _ = brief; // 源简报占位：第二版 record turn 时填充
 
     let project_path = base.join(PROJECT_FILE);
     if !project_path.exists() {
-        let brief_excerpt: String = brief.trim().chars().take(12000).collect();
-        let brief_section = if brief_excerpt.is_empty() {
-            String::new()
-        } else {
-            format!("\n## 来源简报\n\n{brief_excerpt}\n")
-        };
         let content = format!(
             "# 项目状态\n\n\
              - 初始化：{}（由 {} 创建）\n\
              - 来源会话简报见交接线程附件\n\n\
              ## 当前状态\n\n（由接管 agent 在了解现状后更新）\n\n\
-             ## 下一步\n\n（待补充）\n{brief_section}",
+             ## 下一步\n\n（待补充）\n",
             fmt_now(),
             source_label
         );
@@ -89,6 +97,23 @@ pub fn initialize_memory(workdir: &Path, source_label: &str, brief: &str) -> Vec
     created
 }
 
+/// 把来源简报追加进 PROJECT.md 的「## 来源简报」小节（已有则不重复写、不覆盖）
+pub fn append_source_brief(workdir: &Path, brief: &str) -> bool {
+    let excerpt: String = brief.trim().chars().take(12000).collect();
+    if excerpt.is_empty() {
+        return false;
+    }
+    let project_path = resolve_memory_dir(workdir).join(PROJECT_FILE);
+    let Ok(mut content) = std::fs::read_to_string(&project_path) else {
+        return false;
+    };
+    if content.contains("## 来源简报") {
+        return false;
+    }
+    content = format!("{}\n## 来源简报\n\n{excerpt}\n", content.trim_end_matches('\n'));
+    std::fs::write(&project_path, content).is_ok()
+}
+
 fn bridge_block(dir_name: &str) -> String {
     format!(
         "{}\n\
@@ -97,11 +122,14 @@ fn bridge_block(dir_name: &str) -> String {
          - 项目状态：`{}/PROJECT.md`\n\
          - 已有决定：`{}/DECISIONS.md`\n\
          - 任务清单：`{}/TASKS.md`\n\
+         - 各 Agent 在本项目的记忆与历史位置索引：`{}/{}`（换了 agent 也要先看：它只知道自己那点原生记忆）\n\
          {}\n",
         BRIDGE_BEGIN,
         dir_name,
         dir_name,
         dir_name,
+        dir_name,
+        crate::agent_index::INDEX_FILE,
         BRIDGE_END
     )
 }

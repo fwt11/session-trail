@@ -530,6 +530,42 @@ pub async fn get_memory(
     }))
 }
 
+/// GET /api/projects/agent-index?root_path=<项目根>
+/// 只读：各 Agent 在本项目的原生记忆目录与对话历史存放位置（项目级位置表）。
+/// 未登记目录 404（project_not_found）；--no-memory 实例返回 enabled=false。
+pub async fn get_agent_index(
+    State(state): State<SharedState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = super::api::parse_query(raw.as_deref());
+    let Some(root_path) = query.get("root_path").and_then(|v| v.first()).map(String::as_str) else {
+        return invalid();
+    };
+    if root_path.len() > 1000 {
+        return invalid();
+    }
+    let Some(root) = known_project_root(&state, root_path) else {
+        return not_found();
+    };
+    if !state.runtime.memory_enabled {
+        return json_response(serde_json::json!({
+            "enabled": false,
+            "root_path": root,
+            "index_path": "",
+            "index_exists": false,
+            "locations": [],
+            "markdown": "",
+        }));
+    }
+    // 顺手刷新索引文件（生成物）：接口返回的 index_exists 才与磁盘一致
+    crate::agent_index::write_index(&state.runtime.store, Path::new(&root));
+    let mut payload = crate::agent_index::index_payload(&state.runtime.store, &root);
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("enabled".to_string(), Value::from(true));
+    }
+    json_response(payload)
+}
+
 pub async fn init_memory(
     State(state): State<SharedState>,
     Json(body): Json<Value>,

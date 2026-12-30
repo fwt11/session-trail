@@ -3221,6 +3221,8 @@ const projectState = {
   memoryTab: "PROJECT.md",
   memoryFiles: [],
   memoryEditing: false,
+  agentIndex: null,
+  agentIndexSupported: false,
   tasks: [],
   taskCounts: { todo: 0, done: 0, blocked: 0 },
   tasksEnabled: true,
@@ -4442,7 +4444,67 @@ async function loadProjectMemoryInto(host, root) {
   if (projectState.selectedRoot !== root) return;
   projectState.memoryFiles = result.files || [];
   projectState.memoryEnabled = result.enabled !== false;
+  // 各 agent 的记忆与历史位置（只读）：取不到不阻塞记忆面板
+  try {
+    const index = await api(`/api/projects/agent-index?root_path=${encodeURIComponent(root)}`);
+    projectState.agentIndex = index && index.enabled !== false ? index : null;
+    projectState.agentIndexSupported = true;
+  } catch (error) {
+    // 接口不可用 → 整块不显示，别给用户一个坏掉的入口
+    projectState.agentIndex = null;
+    projectState.agentIndexSupported = false;
+  }
   renderMemoryPanelContent(host, root);
+}
+
+function renderAgentIndexSection() {
+  if (!projectState.agentIndexSupported) return null;
+  const wrap = element("section", "agent-index-section");
+  wrap.append(element("h4", "agent-index-title", t("project.agent_index_title")));
+  const index = projectState.agentIndex;
+  if (!index) {
+    wrap.append(element("p", "project-empty-note", t("project.agent_index_unavailable")));
+    return wrap;
+  }
+  wrap.append(element("p", "project-section-hint", t("project.agent_index_hint")));
+  const locations = index.locations || [];
+  if (!locations.length) {
+    wrap.append(element("p", "project-empty-note", t("project.agent_index_empty")));
+  } else {
+    for (const item of locations) {
+      const card = element("div", "agent-index-card");
+      const head = element("div", "agent-index-head");
+      head.append(element("strong", "", item.label || item.source));
+      head.append(element("span", "agent-index-meta", t("project.agent_index_sessions", { count: item.session_count || 0 })));
+      card.append(head);
+      const rows = [];
+      for (const dir of item.session_dirs || []) rows.push(["project.agent_index_history", dir]);
+      for (const file of item.session_files || []) rows.push(["project.agent_index_history", file]);
+      for (const mem of item.memory_paths || []) rows.push(["project.agent_index_memory", mem]);
+      if (!rows.length) card.append(element("p", "project-empty-note", t("project.agent_index_empty")));
+      for (const [labelKey, path] of rows) {
+        const row = element("div", "agent-index-row");
+        row.append(element("span", "agent-index-label", t(labelKey)));
+        row.append(element("code", "agent-index-path", path));
+        const copyBtn = element("button", "chip-toggle", t("project.agent_index_copy"));
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async () => {
+          const ok = await copyText(path);
+          showToast(ok ? t("project.agent_index_copied") : t("project.agent_index_copy_failed"));
+        });
+        row.append(copyBtn);
+        card.append(row);
+      }
+      wrap.append(card);
+    }
+  }
+  if (index.index_path) {
+    const row = element("div", "agent-index-row agent-index-file-row");
+    row.append(element("span", "agent-index-label", t("project.agent_index_file")));
+    row.append(element("code", "agent-index-path", index.index_path));
+    wrap.append(row);
+  }
+  return wrap;
 }
 
 function renderMemoryPanelContent(host, root) {
@@ -4550,6 +4612,9 @@ function renderMemoryPanelContent(host, root) {
     panel.append(element("p", "project-empty-note", t("project.memory_not_exists")));
   }
   host.append(panel);
+  // 各 agent 的记忆与历史位置（只读索引，接手新 agent 时的地图）
+  const agentIndexSection = renderAgentIndexSection();
+  if (agentIndexSection) host.append(agentIndexSection);
   if (projectState.memoryEditing) {
     const area = panel.querySelector(".memory-editor");
     if (area) area.focus();
