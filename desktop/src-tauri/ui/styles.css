@@ -2135,6 +2135,17 @@ button.project-mark { border: none; padding: 0; cursor: pointer; font: inherit; 
 .memory-actions { display: flex; gap: 8px; margin-top: 10px; }
 .project-empty-note { padding: 20px 0; color: var(--muted); font-size: calc(13px * var(--font-scale)); }
 
+/* 各 Agent 在本项目的记忆与历史位置（只读索引） */
+.agent-index-section { margin-top: 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--white); }
+.agent-index-title { margin: 0 0 4px; font-size: calc(13px * var(--font-scale)); }
+.agent-index-card { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 8px; }
+.agent-index-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; font-size: calc(12.5px * var(--font-scale)); }
+.agent-index-meta { color: var(--muted); font-size: calc(11.5px * var(--font-scale)); }
+.agent-index-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: calc(11.5px * var(--font-scale)); }
+.agent-index-label { flex: 0 0 64px; color: var(--muted); }
+.agent-index-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: calc(11px * var(--font-scale)); }
+.agent-index-file-row { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+
 /* ---- P1 结构化任务面板（TASKS.md 真相源）---- */
 .project-task-section { margin-bottom: 20px; }
 .task-panel { padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--white); }

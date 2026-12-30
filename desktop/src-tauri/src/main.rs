@@ -5,6 +5,7 @@
 //! `serve` 为无头模式：同一后端不打开窗口，供测试 / parity 对比。
 
 mod adapters;
+mod agent_index;
 mod app;
 mod chat;
 mod content;

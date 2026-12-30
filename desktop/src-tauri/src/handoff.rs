@@ -266,6 +266,57 @@ pub fn list_memory_files(workdir: &Path) -> Vec<String> {
     found
 }
 
+// ---- 各 agent 的记忆与历史位置 ----
+
+/// 交接简报里的一段：各 agent 在本项目的原生记忆目录与对话历史存放位置
+///
+/// 接手方（新 agent）最大的短板：只知道自己那点原生记忆，不知道别的 agent
+/// 把记忆和历史放在哪。这里从索引库反查真实路径（不猜各家 slug 规则）。
+pub fn agent_index_section(
+    store: &crate::store::Store,
+    workdir: &str,
+) -> Vec<String> {
+    // 未登记为项目的目录：只读扫描该目录自身（不写任何文件）；
+    // 家目录等归收件箱的目录一律不给（避免把全机记录倒给接手方）。
+    let root = crate::projects::project_root_for(store, workdir)
+        .unwrap_or_else(|| workdir.to_string());
+    let home_norm = crate::projects::home_normalized();
+    if crate::projects::is_non_project_root(&crate::models::normalize_path(&root), &home_norm) {
+        return Vec::new();
+    }
+    let locations = crate::agent_index::build_index(store, &root);
+    if locations.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = vec![
+        "## 各 Agent 在本项目的记忆与历史位置".to_string(),
+        String::new(),
+        "（接手方此前只知道自己那点原生记忆；下面列出各 agent 在本项目的真实存放位置。）".to_string(),
+        String::new(),
+    ];
+    for item in &locations {
+        lines.push(format!("### {}（`{}`）", item.label, item.source));
+        lines.push(format!(
+            "- 本项目原生会话：{} 个（最近 {}）",
+            item.session_count, item.latest_at
+        ));
+        for dir in &item.session_dirs {
+            lines.push(format!("- 对话历史记录（目录）：`{dir}`"));
+        }
+        for file in &item.session_files {
+            lines.push(format!("- 对话历史记录（库文件）：`{file}`"));
+        }
+        for path in &item.transcript_paths {
+            lines.push(format!("- 可直接 Grep 的文本底稿：`{path}`"));
+        }
+        for path in &item.memory_paths {
+            lines.push(format!("- 原生记忆目录：`{path}`"));
+        }
+        lines.push(String::new());
+    }
+    lines
+}
+
 // ---- 素材收集 ----
 
 /// 源会话的原生记录路径（Orbital source-logs 块的等价物）
@@ -361,7 +412,10 @@ pub fn build_handoff(
     let messages = collect_messages(store, adapters, session);
     let locators: Vec<PathBuf> = vec![PathBuf::from(&session.source_locator)];
     let todos_list = todos(&session.source, opencode_root, &locators, &session.session_id);
-    let memory = list_memory_files(Path::new(&session.workdir));
+    // 记忆文件按项目根找：子目录 workdir 不该另建一套记忆（此前按 workdir 找会漏掉根目录三件套）
+    let memory_root = crate::projects::project_root_for(store, &session.workdir)
+        .unwrap_or_else(|| session.workdir.clone());
+    let memory = list_memory_files(Path::new(&memory_root));
     let source_paths = source_log_paths(session, opencode_root, zcode_db);
 
     // transcript_budget：Python 版按 target_window 缩减；Rust 版 M2 简化
@@ -463,6 +517,10 @@ pub fn build_handoff(
     }
     brief_lines.push(String::new());
 
+    // 各 agent 在本项目的记忆与历史位置（接手方最缺的那块）
+    brief_lines.extend(agent_index_section(store, &session.workdir));
+    brief_lines.push(String::new());
+
     brief_lines.push("## 交接指引".to_string());
     brief_lines.push(String::new());
     brief_lines.push("1. 先读本简报，再按需阅读《会话全量记录》附件获取细节。".to_string());
@@ -506,7 +564,9 @@ pub fn build_handoff_from_thread(
             json!({"role": m.role, "text": m.text, "timestamp": m.created_at})
         })
         .collect();
-    let memory = list_memory_files(Path::new(&thread.workdir));
+    let memory_root = crate::projects::project_root_for(store, &thread.workdir)
+        .unwrap_or_else(|| thread.workdir.clone());
+    let memory = list_memory_files(Path::new(&memory_root));
     let store_path = store
         .path()
         .map(|path| path.to_string_lossy().into_owned())
@@ -579,6 +639,10 @@ pub fn build_handoff_from_thread(
     } else {
         brief_lines.push("（工作目录下未发现记忆/计划文件。）".to_string());
     }
+    brief_lines.push(String::new());
+
+    // 各 agent 在本项目的记忆与历史位置（接手方最缺的那块）
+    brief_lines.extend(agent_index_section(store, &thread.workdir));
 
     let brief: String = brief_lines
         .join("\n")
@@ -748,7 +812,9 @@ pub fn build_overlay(
     }
 
     let budget = std::cmp::min(MAX_TRANSCRIPT_CHARS, target_window(target_source) / 3);
-    let memory = list_memory_files(Path::new(workdir));
+    let memory_root = crate::projects::project_root_for(store, workdir)
+        .unwrap_or_else(|| workdir.to_string());
+    let memory = list_memory_files(Path::new(&memory_root));
     let mut sources_set: HashSet<&str> = HashSet::new();
     for entry in &entries {
         if let Some(source) = entry.get("source").and_then(Value::as_str) {
@@ -916,6 +982,74 @@ mod tests {
         assert!(result.brief.contains("## 对话记录（全部）"));
         assert!(result.brief.contains("帮我修一下登录"));
         assert!(result.transcript.contains("token 过期"));
+    }
+
+    /// 交接简报必须带上「各 agent 在本项目的记忆与历史位置」：
+    /// 接手方（新 agent）最大的短板是不知道别的 agent 把记忆与历史放在哪。
+    #[test]
+    fn handoff_brief_includes_agent_index_section_with_real_paths() {
+        let (dir, store) = temp_store();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_norm = crate::models::normalize_path(&proj.to_string_lossy());
+        store
+            .upsert_project_meta(&crate::projects::ProjectMeta {
+                root_path: proj_norm.clone(),
+                name: None,
+                pinned: false,
+                archived: false,
+                default_source: None,
+                manual: true,
+                hidden: false,
+                created_at: "2026-12-30T10:00:00Z".to_string(),
+                updated_at: "2026-12-30T10:00:00Z".to_string(),
+            })
+            .unwrap();
+        let log = proj.join("native-a.jsonl");
+        std::fs::write(&log, "{}\n").unwrap();
+        store
+            .replace_source(
+                "codebuddy",
+                &[crate::models::ActivitySession {
+                    source: "codebuddy".to_string(),
+                    session_id: "sess-a".to_string(),
+                    workdir: proj.to_string_lossy().into_owned(),
+                    updated_at: "2026-12-30T10:00:00Z".to_string(),
+                    workdir_normalized: proj_norm,
+                    title: Some("原生会话".to_string()),
+                    title_source: "native".to_string(),
+                    created_at: None,
+                    additions: None,
+                    deletions: None,
+                    files_changed: None,
+                    source_locator: log.to_string_lossy().into_owned(),
+                    resume_kind: "cli".to_string(),
+                    resume_ref: Some("sess-a".to_string()),
+                    source_missing: false,
+                    archived: false,
+                    adapter_version: 1,
+                    source_fingerprint: "fp".to_string(),
+                    last_scanned_at: "2026-12-30T10:00:00Z".to_string(),
+                    group_id: None,
+                }],
+                None,
+                "2026-12-30T10:00:00Z",
+            )
+            .unwrap();
+
+        let thread = sample_thread("th-index", proj.to_string_lossy().as_ref());
+        store.create_thread(&thread).unwrap();
+        let result = build_handoff_from_thread(&store, &thread, "codex");
+        assert!(
+            result.brief.contains("各 Agent 在本项目的记忆与历史位置"),
+            "交接简报应带各 agent 位置段：{}",
+            result.brief
+        );
+        assert!(
+            result.brief.contains(&log.to_string_lossy().to_string()),
+            "交接简报应给出真实底稿路径：{}",
+            result.brief
+        );
     }
 
     #[test]
