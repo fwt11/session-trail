@@ -190,7 +190,7 @@ impl Turn {
                             .unwrap_or(false)
                 });
                 if let Some(existing) = existing {
-                    for field in ["title", "kind", "status"] {
+                    for field in ["title", "kind", "status", "args"] {
                         if let Some(value) = tool.get(field).and_then(Value::as_str) {
                             if !value.is_empty() {
                                 existing[field] = Value::from(value);
@@ -204,6 +204,7 @@ impl Turn {
                         "title": tool.get("title").and_then(Value::as_str).unwrap_or(""),
                         "kind": tool.get("kind").and_then(Value::as_str).unwrap_or(""),
                         "status": tool.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                        "args": tool.get("args").and_then(Value::as_str).unwrap_or(""),
                     }));
                 }
             }
@@ -915,6 +916,10 @@ impl PostTurnActivity {
                     if let Some(status) = status {
                         existing["status"] = json!(status);
                     }
+                    let args = tool_args_summary(update.get("rawInput"));
+                    if !args.is_empty() {
+                        existing["args"] = json!(args);
+                    }
                 } else {
                     self.blocks.push(json!({
                         "type": "tool",
@@ -922,6 +927,7 @@ impl PostTurnActivity {
                         "title": title.unwrap_or_default(),
                         "kind": tool_kind.unwrap_or_default(),
                         "status": status.unwrap_or_else(|| "pending".to_string()),
+                        "args": tool_args_summary(update.get("rawInput")),
                     }));
                 }
             }
@@ -3330,6 +3336,7 @@ impl ChatManager {
                         "title": update.get("title"),
                         "kind": update.get("kind"),
                         "status": update.get("status"),
+                        "args": tool_args_summary(update.get("rawInput")),
                     },
                 }));
             }
@@ -5567,6 +5574,45 @@ fn tail_chars(text: &str, max: usize) -> String {
     text.chars().skip(count - max).collect()
 }
 
+fn head_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}…")
+}
+
+/// 工具行的入参摘要：过程块里的工具行此前只有名字（如 bash），用户看不到
+/// 具体跑了什么。bash 的 command 直给；其余结构化入参折成紧凑 JSON，整体
+/// 截断防止单行撑爆界面（完整入参仍留在 detail 里，详情弹窗可见）。
+fn tool_args_summary(raw_input: Option<&Value>) -> String {
+    let Some(raw) = raw_input.filter(|v| !v.is_null()) else {
+        return String::new();
+    };
+    if let Some(cmd) = raw.get("command").and_then(Value::as_str) {
+        let trimmed = cmd.trim();
+        if !trimmed.is_empty() {
+            return head_chars(trimmed, 300);
+        }
+    }
+    match raw {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                head_chars(trimmed, 300)
+            }
+        }
+        Value::Object(map) if map.is_empty() => String::new(),
+        other => {
+            let compact = serde_json::to_string(other).unwrap_or_default();
+            head_chars(&compact, 300)
+        }
+    }
+}
+
 fn should_apply_session_info_title(title: &str) -> bool {
     let t = title.trim_start();
     if t.is_empty() {
@@ -5925,7 +5971,7 @@ def loop():
                       "params":{"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}],
                       "toolCall":{"title":"写文件","kind":"edit"}}})
             send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"思考中…"}}}})
-            send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"读文件","kind":"read","status":"completed"}}})
+            send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"读文件","kind":"read","status":"completed","rawInput":{"path":"/etc/hosts","line":3}}}})
             send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"回复："+text}}}})
             send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
         elif m=="ping": send({"jsonrpc":"2.0","id":rid,"result":{}})
@@ -6173,6 +6219,12 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         assert_eq!(events[1]["type"], "tool");
         assert_eq!(events[2]["type"], "text");
         assert_eq!(events.last().unwrap()["type"], "done");
+        // 直播事件同样带入参摘要
+        assert!(
+            events[1]["tool"]["args"].as_str().unwrap_or("").contains("/etc/hosts"),
+            "tool 事件应带 args：{:?}",
+            events[1]
+        );
 
         let messages = manager.store.thread_messages(&thread.id, 100).unwrap();
         assert_eq!(messages.len(), 2);
@@ -6186,6 +6238,9 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         assert_eq!(blocks[0]["type"], "thought");
         assert_eq!(blocks[1]["type"], "tool");
         assert_eq!(blocks[2]["type"], "text");
+        // 工具行带入参摘要：用户要能看到这次工具调用具体跑了什么
+        let args = blocks[1]["args"].as_str().unwrap_or("");
+        assert!(args.contains("/etc/hosts"), "工具块应带入参摘要，实际 {args:?}");
 
         let updated = manager.get_thread(&thread.id).unwrap();
         assert_eq!(updated.acp_session_id.as_deref(), Some("fake-acp-sess-001"));
@@ -8541,6 +8596,31 @@ mod quota_avoid_tests {
 mod post_turn_tool_detail_tests {
     use super::*;
     use super::e2e_tests::{E2E_MUTEX, create_kimi_thread, make_manager, wait_turn};
+
+    #[test]
+    fn tool_args_summary_prefers_command_and_falls_back_to_json() {
+        // bash 的 command 直给
+        assert_eq!(
+            tool_args_summary(Some(&json!({ "command": "ls -la /tmp", "description": "列目录" }))),
+            "ls -la /tmp"
+        );
+        // 无 command 的结构化入参折成紧凑 JSON
+        assert_eq!(
+            tool_args_summary(Some(&json!({ "path": "src/main.rs", "line": 12 }))),
+            r#"{"line":12,"path":"src/main.rs"}"#
+        );
+        // 字符串入参原样给
+        assert_eq!(tool_args_summary(Some(&json!("echo hi"))), "echo hi");
+        // 缺省 / 空对象 / 空字符串都不硬凑
+        assert_eq!(tool_args_summary(None), "");
+        assert_eq!(tool_args_summary(Some(&json!({}))), "");
+        assert_eq!(tool_args_summary(Some(&json!("  "))), "");
+        // 超长入参截断防止单行撑爆界面
+        let long = "x".repeat(400);
+        let summary = tool_args_summary(Some(&json!({ "command": long })));
+        assert!(summary.chars().count() <= 301, "summary 过长：{}", summary.len());
+        assert!(summary.ends_with('…'));
+    }
 
     #[test]
     fn post_turn_record_stores_command_output_tail_and_tool_updated_at() {

@@ -1131,6 +1131,17 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .chat-step-icon.status-completed { color: #4c8569; }
 .chat-step-icon.status-failed { color: var(--rust-dark); }
 .chat-step-icon.status-in_progress { color: #ad8542; }
+.chat-step-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.chat-step-args {
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--font-scale));
+  color: var(--muted);
+  opacity: .85;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  max-height: 4.8em;
+  overflow-y: auto;
+}
 /* 正常回合进行中：彩色流动跑马灯光带 + 彩虹渐变环 + 工具行柔光扫过。
    用伪元素实现，不依赖 JS 增删子节点；非 .is-streaming 的历史行即使残留 in_progress 也不动。 */
 @keyframes chat-flow-gradient {

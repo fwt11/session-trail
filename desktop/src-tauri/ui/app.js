@@ -6788,6 +6788,7 @@ function appendStreamBlock(blocks, event) {
       if (tool.title) existing.title = String(tool.title);
       if (tool.kind) existing.kind = String(tool.kind);
       if (tool.status) existing.status = String(tool.status);
+      if (tool.args) existing.args = String(tool.args);
     } else {
       blocks.push({
         type: "tool",
@@ -6795,6 +6796,7 @@ function appendStreamBlock(blocks, event) {
         title: String(tool.title || ""),
         kind: String(tool.kind || ""),
         status: String(tool.status || "pending"),
+        args: String(tool.args || ""),
       });
     }
     return;
@@ -6919,10 +6921,11 @@ function patchProcessBody(body, items) {
       const iconName = STEP_STATUS_ICONS[item.status] || "circle";
       const iconClass = `chat-step-icon status-${item.status || "pending"}`;
       const titleText = item.title || item.kind || t("chat.step_tool");
+      const argsText = item.args ? String(item.args) : "";
       if (existing && existing.classList.contains("chat-step")) {
         if (item.toolCallId) existing.dataset.callId = String(item.toolCallId);
-        const iconEl = existing.children[0];
-        const titleEl = existing.children[1];
+        const iconEl = existing.querySelector(".chat-step-icon");
+        const titleEl = existing.querySelector(".chat-step-title");
         if (iconEl) {
           if (iconEl.className !== iconClass) iconEl.className = iconClass;
           if (iconEl.dataset.icon !== iconName) {
@@ -6931,13 +6934,24 @@ function patchProcessBody(body, items) {
           }
         }
         if (titleEl && titleEl.textContent !== titleText) titleEl.textContent = titleText;
+        let argsEl = existing.querySelector(".chat-step-args");
+        if (argsText) {
+          if (!argsEl) {
+            argsEl = element("div", "chat-step-args");
+            const textCol = existing.querySelector(".chat-step-text") || existing;
+            textCol.append(argsEl);
+          }
+          if (argsEl.textContent !== argsText) argsEl.textContent = argsText;
+        } else if (argsEl) {
+          argsEl.remove();
+        }
       } else {
         const row = element("div", "chat-step");
         if (item.toolCallId) row.dataset.callId = String(item.toolCallId);
-        row.append(
-          iconSpan(iconName, iconClass),
-          element("span", "chat-step-title", titleText),
-        );
+        const textCol = element("div", "chat-step-text");
+        textCol.append(element("span", "chat-step-title", titleText));
+        if (argsText) textCol.append(element("div", "chat-step-args", argsText));
+        row.append(iconSpan(iconName, iconClass), textCol);
         if (existing) body.replaceChild(row, existing);
         else body.append(row);
       }
