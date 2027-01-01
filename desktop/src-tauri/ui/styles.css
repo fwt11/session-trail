@@ -2392,3 +2392,7 @@ button.project-mark { border: none; padding: 0; cursor: pointer; font: inherit; 
 .project-thread-list { grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; }
 .project-thread-row, .project-thread-main { min-width: 0; max-width: 100%; }
 .project-thread-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+
+.chat-send-hint { margin: 0 0 8px; color: var(--muted); font-size: calc(11px * var(--font-scale)); line-height: 1.4; }
+.composer-send.composer-stop-btn { background: var(--card); color: var(--rust-dark); border: 1px solid var(--rust); }
+.composer-send.composer-stop-btn:hover:not(:disabled) { background: var(--paper-deep); box-shadow: none; }

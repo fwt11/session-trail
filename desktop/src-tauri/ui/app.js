@@ -2612,6 +2612,7 @@ function setChatMode(mode) {
     document.getElementById("workdir-row").hidden = projectMode || !chatState.workdirExpanded;
     if (projectMode) document.getElementById("workdir-history").hidden = true;
     chatState.activeThread = null;
+    chatState.activeThreadSteerMode = "queue_turn";
     chatState.activeThreadId = null;
     restoreComposerDraft();
     renderSteerQueue(); // 旧线程的插话队列卡不能残留到起始页/新会话
@@ -5851,6 +5852,7 @@ async function selectThread(threadId) {
   }
   const thread = result.thread;
   chatState.activeThread = thread;
+  chatState.activeThreadSteerMode = result.steer_mode || "queue_turn";
   renderUsageMeter();
   renderDock(); // P1-1：dock 内容随选中线程切换
   if (projectState.enabled) {
@@ -7406,15 +7408,29 @@ function handleChatEvent(threadId, event) {
 // 插话没有独立按钮：输入框回车即插话（sendPrompt 按有无活动流分流到
 // sendSteerPrompt）。此前回合在跑时把发送按钮文案切成「插话」、与停止按钮并排，
 // 等于给同一件事两个入口——撤掉按钮，只用占位文案说明回车当下的语义。
+function composerPresentation(active, steerMode) {
+  if (!active) return { sendLabelKey: "chat.send", hintKey: "" };
+  if (steerMode === "native_steer") return { sendLabelKey: "chat.send_steer", hintKey: "chat.hint_steer_native" };
+  if (steerMode === "concurrent_prompt") return { sendLabelKey: "chat.send_steer", hintKey: "chat.hint_steer_concurrent" };
+  return { sendLabelKey: "chat.send_queue", hintKey: "chat.hint_steer_queue" };
+}
+
 function syncComposerState() {
   const stream = chatState.streams[chatState.activeThreadId];
+  const active = Boolean(stream);
+  const view = composerPresentation(active, chatState.activeThreadSteerMode || "queue_turn");
   const sendBtn = document.getElementById("chat-send");
   const stopBtn = document.getElementById("chat-stop");
+  const hint = document.getElementById("chat-send-hint");
   sendBtn.disabled = false;
-  sendBtn.hidden = Boolean(stream);
-  sendBtn.dataset.i18n = "chat.send";
-  sendBtn.textContent = t("chat.send");
-  stopBtn.hidden = !stream;
+  sendBtn.hidden = false;
+  sendBtn.dataset.i18n = view.sendLabelKey;
+  sendBtn.textContent = t(view.sendLabelKey);
+  stopBtn.hidden = !active;
+  if (hint) {
+    hint.hidden = !active || !view.hintKey || chatState.mode === "project";
+    hint.textContent = view.hintKey ? t(view.hintKey) : "";
+  }
   updateComposerPlaceholder();
 }
 
@@ -7425,7 +7441,7 @@ function renderSteerQueue() {
     ? chatState.steers[chatState.activeThreadId] : [];
   // 队列卡只留「还没下发给 agent」的：已下发的插话已经进了聊天历史，
   // 两处同时显示就是同一个内容出现两次。
-  const list = all.filter((item) => !item.state || item.state === "queued");
+  const list = all.filter((item) => !item.state || item.state === "queued" || item.state === "sending");
   if (!list.length) {
     host.hidden = true;
     host.replaceChildren();
@@ -7436,7 +7452,7 @@ function renderSteerQueue() {
   host.append(element("div", "steer-queue-title", t("chat.steer_queue_title", { n: list.length })));
   for (const item of list) {
     const card = element("div", "steer-item");
-    const stateLabel = item.state === "queued" ? t("chat.steer_state_queued") : t("chat.steer_state_sending");
+    const stateLabel = item.state === "sending" ? t("chat.steer_state_dispatching") : t("chat.steer_state_queued");
     card.append(element("span", "steer-state-chip", stateLabel));
     card.append(element("span", "steer-item-text", item.text || ""));
     // 只有还没下发给 agent 的本地排队项才能撤回：已发出去了再"撤回"是撒谎。

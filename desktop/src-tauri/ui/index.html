@@ -224,6 +224,7 @@
           <p id="chat-suggest-note" class="chat-suggest-note" hidden></p>
         </div>
         <textarea id="chat-input" rows="3" placeholder="…" data-i18n-attr="placeholder:chat.input_placeholder" maxlength="60000"></textarea>
+        <p id="chat-send-hint" class="chat-send-hint" hidden></p>
         <div class="composer-actions">
           <button id="chat-attach" class="chip-toggle composer-chip" type="button"><span class="icon icon--sm" data-icon="plus" aria-hidden="true"></span><span data-i18n="chat.attach">附件</span></button>
           <div id="chat-config" class="config-inline" hidden></div>
@@ -233,7 +234,7 @@
               <button id="chat-agent-switch-button" class="chip-toggle composer-chip" type="button"></button>
               <div id="chat-agent-switch-menu" class="agent-switch-menu" hidden></div>
             </div>
-            <button id="chat-stop" class="button button-danger composer-send" type="button" hidden data-i18n="chat.stop">停止</button>
+            <button id="chat-stop" class="button composer-send composer-stop-btn" type="button" hidden data-i18n="chat.stop">停止</button>
             <button id="chat-send" class="button button-accent composer-send" type="button" data-i18n="chat.send">发送</button>
           </div>
         </div>
