@@ -461,6 +461,8 @@ async function loadTimeline({ quiet = false } = {}) {
 }
 
 // ---- 技能统一管理（矩阵视图）----
+let activeSkillId = null;
+
 
 async function loadSkills() {
   const loading = document.getElementById("skills-loading");
@@ -481,11 +483,15 @@ async function loadSkills() {
   table.replaceChildren();
   table.style.setProperty(
     "--skill-agent-cols",
-    `repeat(${Math.max(result.agents.length, 1)}, minmax(96px, 110px))`,
+    `repeat(${Math.max(result.agents.length, 1)}, minmax(72px, 1fr))`,
   );
   const header = element("div", "skills-row skills-head");
   header.append(element("span", "skills-cell skill-name", t("skills.skill")));
-  for (const agent of result.agents) header.append(element("span", "skills-cell skill-agent", agent.label));
+  for (const agent of result.agents) {
+    const h = element("span", "skills-cell skill-agent", agent.label);
+    h.title = agent.label;
+    header.append(h);
+  }
   header.append(element("span", "skills-cell skill-actions", ""));
   table.append(header);
   const refresh = (updated) => renderSkillsTable(updated.skills, result.agents);
@@ -494,14 +500,29 @@ async function loadSkills() {
 
 // 矩阵单行构建：loadSkills 首次渲染与 install/remove 成功后的局部刷新共用，
 // refresh 为空时输出纯静态行（无安装/移除按钮）。
+function syncSkillSelectionUI() {
+  document.querySelectorAll("#skills-table [data-skill-id]").forEach((btn) => {
+    const on = btn.dataset.skillId === activeSkillId;
+    btn.classList.toggle("is-active", on);
+    btn.setAttribute("aria-pressed", String(on));
+  });
+}
+
 function buildSkillRow(skill, agents, refresh) {
   const row = element("div", "skills-row");
-  const nameCell = element("button", "skills-cell skill-name skill-expand");
+  const isActive = activeSkillId === skill.id;
+  const nameCell = element("button", "skills-cell skill-name skill-expand" + (isActive ? " is-active" : ""));
   nameCell.type = "button";
   nameCell.title = skill.description || skill.id;
-  nameCell.addEventListener("click", () => openSkillPanel(skill));
+  nameCell.dataset.skillId = skill.id;
+  nameCell.setAttribute("aria-pressed", String(isActive));
+  nameCell.addEventListener("click", () => {
+    activeSkillId = skill.id;
+    syncSkillSelectionUI();
+    openSkillPanel(skill);
+  });
   nameCell.append(
-    element("span", "", skill.name),
+    element("span", "skill-name-text", skill.name),
     skill.in_hub ? element("span", "skill-hub-tag", t("skills.in_hub")) : element("span", "skill-hub-tag is-loose", t("skills.no_hub")),
   );
   row.append(nameCell);
@@ -509,42 +530,44 @@ function buildSkillRow(skill, agents, refresh) {
     const presence = skill.present[agent.source];
     const cell = element("span", `skills-cell skill-presence ${presence ? (presence.kind === "symlink" ? "is-symlink" : "is-entity") : "is-missing"}`);
     if (presence) {
-      cell.replaceChildren(iconNode(presence.kind === "symlink" ? "link" : "dot"));
+      const pill = element("span", "skill-state-pill");
+      pill.append(iconNode(presence.kind === "symlink" ? "link" : "check"));
+      pill.append(element("span", "sr-only", presence.kind === "symlink" ? t("skills.symlink") : t("skills.entity")));
       cell.title = presence.kind === "symlink" ? t("skills.symlink") : t("skills.entity");
-    } else {
-      cell.textContent = "—";
-      if (refresh) {
-        const install = element("button", "text-button skill-install", t("skills.install"));
-        install.type = "button";
-        install.addEventListener("click", async (event) => {
-          event.stopPropagation();
-          if (!skill.hub_path) {
-            showToast(t("skills.no_hub_path"));
-            return;
-          }
-          install.disabled = true;
-          try {
-            const updated = await api("/api/skills/install", {
-              method: "POST",
-              body: JSON.stringify({ skill_path: skill.hub_path, agents: [agent.source] }),
-            });
-            showToast(t("skills.installed"));
-            refresh(updated);
-          } catch (err) {
-            install.disabled = false;
-            showToast(t("skills.failed"));
-          }
-        });
-        cell.append(install);
-      }
+      cell.replaceChildren(pill);
+    } else if (refresh) {
+      const install = element("button", "chip-toggle skill-install-btn", t("skills.install"));
+      install.type = "button";
+      install.setAttribute("aria-label", `${t("skills.install")}: ${skill.name} (${agent.label})`);
+      install.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        if (!skill.hub_path) {
+          showToast(t("skills.no_hub_path"));
+          return;
+        }
+        install.disabled = true;
+        try {
+          const updated = await api("/api/skills/install", {
+            method: "POST",
+            body: JSON.stringify({ skill_path: skill.hub_path, agents: [agent.source] }),
+          });
+          showToast(t("skills.installed"));
+          refresh(updated);
+        } catch (err) {
+          install.disabled = false;
+          showToast(t("skills.failed"));
+        }
+      });
+      cell.replaceChildren(install);
     }
     row.append(cell);
   }
   const actions = element("span", "skills-cell skill-actions");
   const linked = Object.entries(skill.present).filter(([, v]) => v.kind === "symlink").map(([k]) => k);
   if (linked.length && refresh) {
-    const removeBtn = element("button", "text-button skill-remove", t("skills.remove"));
+    const removeBtn = element("button", "text-button skill-remove", t("skills.remove_links"));
     removeBtn.type = "button";
+    removeBtn.title = t("skills.remove_links_hint");
     removeBtn.addEventListener("click", async () => {
       removeBtn.disabled = true;
       try {
@@ -570,6 +593,8 @@ function buildSkillRow(skill, agents, refresh) {
 // 技能详情面板：行内数据先填，正文异步拉（/api/skills/detail 为桌面版后端专属，
 // 拉取失败时仅展示元信息与安装位置，双版本不破）
 function openSkillPanel(skill) {
+  activeSkillId = skill.id;
+  syncSkillSelectionUI();
   const content = document.getElementById("skill-detail-content");
   const empty = document.getElementById("skill-detail-empty");
   if (!content || !empty) return;
@@ -617,7 +642,7 @@ function renderSkillsTable(skills, agents) {
   const table = document.getElementById("skills-table");
   table.style.setProperty(
     "--skill-agent-cols",
-    `repeat(${Math.max(agents.length, 1)}, minmax(96px, 110px))`,
+    `repeat(${Math.max(agents.length, 1)}, minmax(72px, 1fr))`,
   );
   const rows = skills.map((skill) => buildSkillRow(skill, agents, (updated) => renderSkillsTable(updated.skills, agents)));
   const head = table.querySelector(".skills-head");
