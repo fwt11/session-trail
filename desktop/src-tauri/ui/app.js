@@ -3929,28 +3929,39 @@ function makeProjectSidebarItem(opts) {
   return item;
 }
 
-function makeWorktreeChildItem(parent, wt) {
-  const row = element("div", "thread-item project-item project-child-item" + (projectState.selectedRoot === wt.root_path ? " is-active" : ""));
+function makeWorktreeChildItem(parent, wt, opts = {}) {
+  const collapsed = Boolean(opts.collapsed);
+  const row = element("div", "thread-item project-item project-child-item worktree-node" + (projectState.selectedRoot === wt.root_path ? " is-active" : ""));
   row.tabIndex = 0;
   row.setAttribute("role", "button");
-  row.dataset.projectRoot = wt.root_path;
+  row.dataset.worktreeRoot = wt.root_path;
   row.dataset.worktreeChild = "1";
-  if (wt.last_activity_at) row.title = t("project.last_active", { time: formatFullTime(wt.last_activity_at) });
-  const spacer = element("span", "project-chevron-spacer");
-  spacer.setAttribute("aria-hidden", "true");
+  row.title = `${t("project.worktree_badge")}: ${wt.root_path}${wt.last_activity_at ? "\n" + t("project.last_active", { time: formatFullTime(wt.last_activity_at) }) : ""}`;
+  const chev = element("button", "project-chevron");
+  chev.type = "button";
+  const toggleLabel = t(collapsed ? "project.expand_worktrees" : "project.collapse_worktrees");
+  chev.title = toggleLabel;
+  chev.setAttribute("aria-label", toggleLabel);
+  chev.setAttribute("aria-expanded", String(!collapsed));
+  chev.append(iconNode(collapsed ? "chevron-right" : "chevron-down"));
+  chev.addEventListener("click", (event) => {
+    event.stopPropagation();
+    projectState.treeCollapsed[wt.root_path] = !collapsed;
+    renderThreadList();
+  });
   const mark = element("span", "project-wt-mark project-wt-icon");
   mark.append(iconNode("git-branch"));
   const body = element("span", "thread-body");
-  const label = worktreeBranchLabel(wt);
   const titleRow = element("span", "project-title-row");
-  titleRow.append(element("span", "thread-title", label), element("span", "project-branch", t("project.worktree_badge")));
+  titleRow.append(element("span", "thread-title", worktreeBranchLabel(wt)));
   body.append(titleRow);
-  const badges = element("span", "project-badges");
-  if (wt.approvals_pending > 0) badges.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: wt.approvals_pending })));
-  if (wt.background_count > 0) badges.append(element("span", "project-badge-bg", t("chat.background_badge")));
-  if (badges.children.length) body.append(badges);
+  if ((wt.approvals_pending || 0) > 0) {
+    const badges = element("span", "project-badges");
+    badges.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: wt.approvals_pending })));
+    body.append(badges);
+  }
   const menuBtn = makeRowMenuButton(() => worktreeMenuEntries(parent, wt), t("session.actions"));
-  row.append(spacer, mark, body, menuBtn);
+  row.append(chev, mark, body, menuBtn);
 
   const open = () => openProject(wt.root_path).catch(() => {});
   row.addEventListener("click", (event) => {
@@ -3959,10 +3970,7 @@ function makeWorktreeChildItem(parent, wt) {
   });
   row.addEventListener("keydown", (event) => {
     if (event.target !== row) return;
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      open();
-    }
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
   });
   row.addEventListener("contextmenu", (event) => {
     event.preventDefault();
@@ -4080,9 +4088,27 @@ function makeSidebarConversationRow(item) {
 
 // 方案 A：左栏只有一棵树。当前项目默认展开并把会话直接挂在项目下；非当前项目默认收起，
 // 点 chevron 就地展开即可直接切会话，不再叠一个独立的「当前项目对话」列表。
+function appendSidebarConversationList(container, rootPath, convs, { query = "", showAll = false } = {}) {
+  const shown = query || showAll ? convs : convs.slice(0, 12);
+  for (const conv of shown) container.append(makeSidebarConversationRow(conv));
+  if (!query && convs.length > 12) {
+    const moreBtn = element("button", "chip-toggle sidebar-more-convs",
+      showAll ? t("project.collapse_convs") : t("project.show_more_convs", { n: convs.length - 12 }));
+    moreBtn.type = "button";
+    moreBtn.dataset.moreFor = rootPath;
+    moreBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      projectState.sidebarShowAll[rootPath] = !projectState.sidebarShowAll[rootPath];
+      renderThreadList();
+    });
+    container.append(moreBtn);
+  }
+}
+
+// 左栏单树：项目（主分支）下直接挂主工作区会话，同时每个 Worktree 也是可展开的二级分支节点，
+// 挂自己的多对话列表。当前活动会话所在的父项目与 Worktree 节点自动展开。
 function renderProjectSidebarList() {
   const query = chatState.threadQuery.trim().toLowerCase();
-  const activeRoot = projectState.selectedRoot || "none";
   if (!projectState.sidebarConvByRoot) projectState.sidebarConvByRoot = {};
   if (!projectState.sidebarShowAll) projectState.sidebarShowAll = {};
   const convMemo = new Map();
@@ -4090,6 +4116,30 @@ function renderProjectSidebarList() {
     if (!convMemo.has(r)) convMemo.set(r, sidebarConvRowsFor(r));
     return convMemo.get(r);
   };
+
+  // 当前线程归属：worktree 会话的 project_root 是 worktree 根，需反查到所属主项目根才能正确展开父链
+  const activeThread = chatState.activeThread || (chatState.activeThreadId
+    ? (chatState.threads || []).find((t) => t.id === chatState.activeThreadId)
+    : null);
+  const activeThreadRoot = activeThread?.project_root || projectState.selectedRoot || "none";
+  const activeWorkdir = activeThread?.workdir || "";
+  let activeParentRoot = activeThreadRoot;
+  let activeWtRoot = "";
+  outer: for (const p of projectState.projects) {
+    for (const w of (p.worktrees || [])) {
+      if (w.root_path === activeThreadRoot || (activeWorkdir && (activeWorkdir === w.root_path || activeWorkdir.startsWith(w.root_path + "/")))) {
+        activeParentRoot = p.root_path;
+        activeWtRoot = w.root_path;
+        break outer;
+      }
+    }
+  }
+  // 若 selectedRoot 本身就是主项目根而 activeThread 尚未带 project_root，兼容兜底
+  const hasProject = (r) => projectState.projects.some((p) => p.root_path === r);
+  if (!activeWtRoot && !hasProject(activeParentRoot) && hasProject(projectState.selectedRoot)) {
+    activeParentRoot = projectState.selectedRoot;
+  }
+
   const active = projectState.projects.filter((p) => !p.archived);
   const projectNameMatches = (p) =>
     p.name.toLowerCase().includes(query) || p.root_path.toLowerCase().includes(query);
@@ -4097,17 +4147,19 @@ function renderProjectSidebarList() {
     if (!query) return true;
     return projectNameMatches(p) ||
       convsOf(p.root_path).some((it) => (it.title || "").toLowerCase().includes(query)) ||
+      (p.worktrees || []).some((w) =>
+        childMatches(w) || convsOf(w.root_path).some((it) => (it.title || "").toLowerCase().includes(query))) ||
       projectThreadsFor(p.root_path).some((th) => (th.title || "").toLowerCase().includes(query));
   };
   const childMatches = (w) =>
     worktreeBranchLabel(w).toLowerCase().includes(query) || w.root_path.toLowerCase().includes(query);
-  const visible = query
-    ? active.filter((p) => projectMatches(p) || (p.worktrees || []).some(childMatches))
-    : active;
+
+  const visible = query ? active.filter(projectMatches) : active;
   const list = document.getElementById("thread-list");
   list.replaceChildren();
   const empty = document.getElementById("threads-empty");
   empty.hidden = visible.length !== 0 || query.length > 0;
+
   for (const project of visible) {
     const group = element("div", "project-tree-group");
     group.dataset.projectGroup = project.root_path;
@@ -4115,14 +4167,14 @@ function renderProjectSidebarList() {
     const kidsAll = project.worktrees || [];
     const kids = query && !projectMatches(project) ? kidsAll.filter(childMatches) : kidsAll;
     const allConvs = convsOf(root);
-    const convs = query && !projectMatches(project)
+    const convs = query && !projectNameMatches(project)
       ? allConvs.filter((it) => (it.title || "").toLowerCase().includes(query))
       : allConvs;
     const hasExplicitToggle = Object.prototype.hasOwnProperty.call(projectState.treeCollapsed, root);
     const collapsed = query
       ? false
-      : (hasExplicitToggle ? Boolean(projectState.treeCollapsed[root]) : root !== activeRoot);
-    const expandable = convs.length > 0 || allConvs.length > 0 || kidsAll.length > 0 || root === activeRoot;
+      : (hasExplicitToggle ? Boolean(projectState.treeCollapsed[root]) : root !== activeParentRoot);
+    const expandable = convs.length > 0 || allConvs.length > 0 || kidsAll.length > 0 || root === activeParentRoot;
     const item = makeProjectSidebarItem({
       root,
       name: project.name,
@@ -4136,32 +4188,59 @@ function renderProjectSidebarList() {
       collapsed,
     });
     group.append(item);
+
     if (expandable) {
       const kidsHost = element("div", "project-children");
       kidsHost.hidden = collapsed;
-      const showAll = Boolean(projectState.sidebarShowAll[root]) || Boolean(query);
-      const shown = showAll ? convs : convs.slice(0, 12);
-      for (const conv of shown) kidsHost.append(makeSidebarConversationRow(conv));
-      if (!query && convs.length > 12) {
-        const moreBtn = element("button", "chip-toggle sidebar-more-convs",
-          showAll ? t("project.collapse_convs") : t("project.show_more_convs", { n: convs.length - 12 }));
-        moreBtn.type = "button";
-        moreBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          projectState.sidebarShowAll[root] = !projectState.sidebarShowAll[root];
-          renderThreadList();
+
+      // 先列出 Worktree 分支节点（各自可展开自己的多对话），再列主分支对话，避免 12 条主会话把 Worktree 挤到折叠线以下
+      const wtNodes = query && !projectNameMatches(project) ? kids : kidsAll;
+      for (const w of wtNodes) {
+        const wRoot = w.root_path;
+        const wtExplicit = Object.prototype.hasOwnProperty.call(projectState.treeCollapsed, wRoot);
+        const wtCollapsed = query ? false : (wtExplicit ? Boolean(projectState.treeCollapsed[wRoot]) : wRoot !== activeWtRoot);
+        const wtWrap = element("div", "worktree-branch-group");
+        wtWrap.dataset.worktreeRoot = wRoot;
+        wtWrap.append(makeWorktreeChildItem(project, w, { collapsed: wtCollapsed }));
+        const wtConvsAll = convsOf(wRoot);
+        const wLabelMatch = worktreeBranchLabel(w).toLowerCase().includes(query);
+        const wtConvs = query && !wLabelMatch
+          ? wtConvsAll.filter((it) => (it.title || "").toLowerCase().includes(query))
+          : wtConvsAll;
+        const wtKidsHost = element("div", "project-children worktree-conv-children");
+        wtKidsHost.hidden = wtCollapsed;
+        appendSidebarConversationList(wtKidsHost, wRoot, wtConvs, {
+          query,
+          showAll: Boolean(projectState.sidebarShowAll[wRoot]),
         });
-        kidsHost.append(moreBtn);
+        if (!wtConvs.length && !wtCollapsed && Object.prototype.hasOwnProperty.call(projectState.sidebarConvByRoot, wRoot)) {
+          wtKidsHost.append(element("p", "sidebar-wt-empty", t("project.no_app_convs_in_branch")));
+        }
+        wtWrap.append(wtKidsHost);
+        kidsHost.append(wtWrap);
+        if (!wtCollapsed && !Object.prototype.hasOwnProperty.call(projectState.sidebarConvByRoot, wRoot)) {
+          loadSidebarProjectConversations(wRoot).catch(() => {});
+        }
       }
-      for (const w of kids) kidsHost.append(makeWorktreeChildItem(project, w));
+
+      if (convs.length) {
+        if (wtNodes.length) {
+          kidsHost.append(element("div", "tree-branch-caption", t("project.main_branch_convs", { branch: project.git_branch || "main" })));
+        }
+        appendSidebarConversationList(kidsHost, root, convs, {
+          query,
+          showAll: Boolean(projectState.sidebarShowAll[root]),
+        });
+      }
       group.append(kidsHost);
       if (!collapsed && !Object.prototype.hasOwnProperty.call(projectState.sidebarConvByRoot, root)) {
         loadSidebarProjectConversations(root).catch(() => {});
       }
     }
-    if (kidsAll.some((w) => w.root_path === projectState.selectedRoot)) item.classList.add("has-active-child");
+    if (kidsAll.some((w) => w.root_path === activeWtRoot)) item.classList.add("has-active-child");
     list.append(group);
   }
+
   const inboxMatch = !query ||
     projectThreadsFor("none").some((th) => (th.title || "").toLowerCase().includes(query)) ||
     t("project.inbox").toLowerCase().includes(query);

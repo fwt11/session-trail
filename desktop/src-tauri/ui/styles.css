@@ -2500,3 +2500,16 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 .window-ctrl-btn { width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
 .window-ctrl-btn:hover { background: var(--hover-line); }
 .window-ctrl-close:hover { background: var(--rust); color: var(--accent-ink); }
+
+/* 消除居中容器造成的外白边与超大列间距，让左栏占满自身轨道 */
+@media (min-width: 1001px) {
+  .shell-chat { width: 100%; max-width: none; margin: 0; grid-template-columns: 286px minmax(0, 1fr); gap: 10px; padding: 0 10px 10px 0; box-sizing: border-box; }
+  .chat-sidebar { padding: 12px 6px 20px 10px; background: transparent; border-right: 0; }
+}
+.chat-sidebar .worktree-branch-group { display: flex; flex-direction: column; margin-bottom: 1px; }
+.chat-sidebar .worktree-node { padding: 4px 6px; min-height: 30px; }
+.chat-sidebar .project-children .worktree-conv-children { margin-left: 22px; padding-left: 0; border-left: 1px dashed var(--line); }
+.tree-branch-caption { margin: 6px 0 2px 24px; font-size: calc(10.5px * var(--font-scale)); color: var(--muted); font-weight: 600; }
+.sidebar-wt-empty { margin: 2px 0 4px 24px; font-size: calc(11px * var(--font-scale)); color: var(--muted); }
+.chat-sidebar .worktree-node.is-active { background: transparent; border-color: transparent; }
+.chat-sidebar .worktree-node.is-active .thread-title { color: var(--forest); font-weight: 600; }
