@@ -1413,7 +1413,6 @@ async function createHandoff() {
   button.disabled = true;
   try {
     const isView = chatState.handoffMode === "view";
-    // 视图层显式传层（用户选了什么来源就带什么）；没有会话行时让后端 auto 兜底
     const layers = isView && info.sessions?.length ? buildOverlayLayers(info.sessions) : null;
     const result = await api(isView ? "/api/chat/overlay" : "/api/chat/handoff", {
       method: "POST",
@@ -1429,25 +1428,27 @@ async function createHandoff() {
       }),
     });
     document.getElementById("handoff-dialog").close();
-    showToast(t(isView ? "overlay.created" : "handoff.created"));
-    if (result.project_created) showToast(t("handoff.project_created"));
-    if (result.stats?.warning) showToast(result.stats.warning);
-    if (document.getElementById("view-chat").hidden) switchView("chat");
-    await Promise.all([loadChatThreads(), projectState.enabled ? loadProjects() : Promise.resolve()]);
-    // 交接/视图接手即开工：后端已把说明作为首轮提示发给目标 agent，这里接上
-    // 直播流（后端未自动开工或旧后端时 result.task_id 为空，跳过即可）
-    if (result.task_id) {
-      chatState.streams[result.thread.id] = { taskId: result.task_id, abort: null, cancelTimer: null, text: "", thinking: "", blocks: [] };
-      syncComposerState();
-    }
-    await selectThread(result.thread.id);
-    if (result.task_id) {
-      consumeTaskStream(result.thread.id).catch(() => {});
-    }
+    await adoptStartedThreadResult(result, isView ? "overlay.created" : "handoff.created");
   } catch (error) {
     showToast(error.payload?.message ? tb(error.payload.message) : t("handoff.failed"));
   } finally {
     button.disabled = false;
+  }
+}
+
+async function adoptStartedThreadResult(result, toastKey) {
+  showToast(t(toastKey));
+  if (result.project_created) showToast(t("handoff.project_created"));
+  if (result.stats?.warning) showToast(result.stats.warning);
+  if (document.getElementById("view-chat").hidden) switchView("chat");
+  await Promise.all([loadChatThreads(), projectState.enabled ? loadProjects() : Promise.resolve()]);
+  if (result.task_id) {
+    chatState.streams[result.thread.id] = { taskId: result.task_id, abort: null, cancelTimer: null, text: "", thinking: "", blocks: [] };
+    syncComposerState();
+  }
+  await selectThread(result.thread.id);
+  if (result.task_id) {
+    consumeTaskStream(result.thread.id).catch(() => {});
   }
 }
 
@@ -2363,6 +2364,7 @@ function conversationMenuEntries(item) {
   if (item.thread_id) entries.push({ label: t("conversation.open"), run: () => { openConversationItem(item).catch(() => {}); } });
   else if (item.native) entries.push({ label: t("conversation.view_native"), run: () => showDetails(item.native) });
   entries.push({ label: t("session.rename"), run: () => { openUnifiedRenameDialog(item).catch(() => {}); } });
+  if (item.thread_id) entries.push({ label: t("fork.action", { agent: sourceLabel(item.source) }), run: () => { runForkConversation(item); } });
   entries.push({ label: t("conversation.hide"), run: () => { setConversationHiddenByKey(item.key, true).catch(() => {}); } });
   if (item.thread_id) entries.push({ label: t("conversation.delete_action"), run: () => { deleteUnifiedAppThread(item).catch(() => {}); } });
   return entries;
@@ -2623,6 +2625,21 @@ function renderAttentionLists() {
   if (sum) sum.textContent = t("attention.running_summary", { n: String(running.length) });
   const rhost = document.getElementById("attention-running-list");
   if (rhost) { rhost.replaceChildren(); for (const item of running) rhost.append(makeAttentionRow(item, true)); }
+}
+
+async function forkConversationThread(threadId, targetSource, workdir) {
+  return api("/api/chat/handoff", {
+    method: "POST",
+    body: JSON.stringify({ source_session: "__thread__:" + threadId, target_source: targetSource, workdir: workdir || null, polish: false }),
+  });
+}
+
+function runForkConversation(item) {
+  return forkConversationThread(item.thread_id, item.source, item.workdir)
+    .then((result) => adoptStartedThreadResult(result, "fork.toast"))
+    .catch((error) => {
+      showToast(error.payload?.message ? tb(error.payload.message) : t("handoff.failed"));
+    });
 }
 
 function setSidebarDrawerOpen(open) {
