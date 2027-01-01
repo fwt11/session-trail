@@ -951,6 +951,8 @@ mod tests {
             overlay_ref: String::new(),
             pinned: false,
             emoji: None,
+            last_read_timeline_seq: 0,
+            last_turn_outcome: None,
         }
     }
 

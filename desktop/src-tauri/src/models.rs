@@ -161,6 +161,10 @@ pub struct ChatThread {
     /// 装饰性 emoji 标记（P1-3）：纯装饰，不影响功能识别。
     #[serde(default)]
     pub emoji: Option<String>,
+    #[serde(default)]
+    pub last_read_timeline_seq: i64,
+    #[serde(default)]
+    pub last_turn_outcome: Option<String>,
 }
 
 /// models.ChatMessage

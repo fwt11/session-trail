@@ -251,6 +251,8 @@ impl Store {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_timeline ON chat_messages(thread_id, timeline_seq) WHERE timeline_seq IS NOT NULL",
             [],
         )?;
+        let _ = connection.execute("ALTER TABLE chat_threads ADD COLUMN last_read_timeline_seq INTEGER NOT NULL DEFAULT 0", []);
+        let _ = connection.execute("ALTER TABLE chat_threads ADD COLUMN last_turn_outcome TEXT", []);
         self.fts_available = create_fts(&mut connection);
         Ok(())
     }
@@ -1096,7 +1098,7 @@ impl Store {
 
     const THREAD_COLUMNS: &'static str = "id, source, title, workdir, created_at, updated_at, \
          session_ref, mode, model, thinking, acp_session_id, settings_json, parent_ref, overlay_ref, \
-         pinned, emoji";
+         pinned, emoji, last_read_timeline_seq, last_turn_outcome";
 
     fn thread_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::models::ChatThread> {
         let settings_json: Option<String> = row.get(11)?;
@@ -1123,6 +1125,8 @@ impl Store {
             overlay_ref: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
             pinned: row.get::<_, i64>(14)? != 0,
             emoji: row.get::<_, Option<String>>(15)?.filter(|e| !e.trim().is_empty()),
+            last_read_timeline_seq: row.get(16)?,
+            last_turn_outcome: row.get(17)?,
         })
     }
 
@@ -1198,6 +1202,42 @@ impl Store {
     }
 
     /// store.append_chat_message；返回消息 id（cursor.lastrowid）。
+    pub fn max_timeline_seq(&self, thread_id: &str) -> Result<i64, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.query_row("SELECT COALESCE(MAX(timeline_seq),0) FROM chat_messages WHERE thread_id=?", [thread_id], |r| r.get(0))
+    }
+
+    pub fn has_unread_assistant_text(&self, thread_id: &str, after_seq: i64) -> Result<bool, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let exists: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE thread_id=? AND role='assistant' AND TRIM(COALESCE(text,'')) <> '' AND timeline_seq > ?)",
+            rusqlite::params![thread_id, after_seq], |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub fn mark_thread_read(&self, thread_id: &str, up_to_seq: Option<i64>) -> Result<(i64, bool), rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let tx = connection.transaction()?;
+        let current: i64 = tx.query_row("SELECT COALESCE(last_read_timeline_seq,0) FROM chat_threads WHERE id=?", [thread_id], |r| r.get(0))?;
+        let target = match up_to_seq {
+            Some(n) => n.max(0),
+            None => tx.query_row("SELECT COALESCE(MAX(timeline_seq),0) FROM chat_messages WHERE thread_id=?", [thread_id], |r| r.get(0))?,
+        };
+        let cursor = current.max(target);
+        tx.execute("UPDATE chat_threads SET last_read_timeline_seq=? WHERE id=?", rusqlite::params![cursor, thread_id])?;
+        tx.commit()?;
+        drop(connection);
+        let unread = self.has_unread_assistant_text(thread_id, cursor)?;
+        Ok((cursor, unread))
+    }
+
+    pub fn set_thread_turn_outcome(&self, thread_id: &str, outcome: &str) -> Result<(), rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute("UPDATE chat_threads SET last_turn_outcome=? WHERE id=?", rusqlite::params![outcome, thread_id])?;
+        Ok(())
+    }
+
     pub fn set_conversation_hidden(
         &self,
         thread_id: Option<&str>,
@@ -2269,8 +2309,7 @@ mod tests {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         store.create_thread(&thread).unwrap();
         let plain = store
             .append_chat_message("th-steer", "user", "普通提问", "t0", None, "", None)
@@ -2355,8 +2394,7 @@ mod tests {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         store.create_thread(&thread).unwrap();
         store
             .append_chat_message("th1", "user", "问题", "t", None, "", None)
@@ -2391,8 +2429,7 @@ mod tests {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         store.create_thread(&thread).unwrap();
         // 模拟 checkpoint 首写（created_at 为中途时间，无耗时）
         let id = store
@@ -2436,8 +2473,7 @@ mod tests {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         store.create_thread(&thread).unwrap();
         assert_eq!(store.list_threads(100).unwrap().len(), 1);
         assert!(store.list_hidden_threads(100).unwrap().is_empty());
@@ -2549,6 +2585,8 @@ mod tests {
             overlay_ref: String::new(),
             pinned: false,
             emoji: None,
+            last_read_timeline_seq: 0,
+            last_turn_outcome: None,
         }
     }
 
@@ -2795,6 +2833,36 @@ mod tests {
         let result = conn.execute("UPDATE chat_messages SET timeline_seq = 1 WHERE thread_id='ts-5' AND text='b'", []);
         assert!(result.is_err(), "same thread duplicate timeline_seq must violate unique index");
     }
+
+    #[test]
+    fn unread_attention_cursor_monotonic_empty_segments_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unread.sqlite");
+        let store = Store::open(&path).unwrap();
+        let th: crate::models::ChatThread = serde_json::from_value(serde_json::json!({
+            "id":"ur-t","source":"kimi-code","title":"未读","workdir":"/repo","created_at":"t","updated_at":"t"
+        })).unwrap();
+        store.create_thread(&th).unwrap();
+        assert_eq!(store.get_thread("ur-t").unwrap().unwrap().last_read_timeline_seq, 0);
+        let (empty_id, _) = store.append_segment_message("ur-t", "turn-empty", "", "t1", "", None, false).unwrap();
+        let _ = empty_id;
+        assert!(!store.has_unread_assistant_text("ur-t", 0).unwrap(), "空预建段不制造未读");
+        let m1 = store.append_chat_message("ur-t", "assistant", "正文一", "t2", None, "", None).unwrap();
+        assert!(store.has_unread_assistant_text("ur-t", 0).unwrap());
+        let (cursor, unread) = store.mark_thread_read("ur-t", None).unwrap();
+        assert!(!unread && cursor > 0);
+        let (cursor2, _) = store.mark_thread_read("ur-t", Some(1)).unwrap();
+        assert_eq!(cursor2, cursor, "已读游标不可倒退");
+        let m2 = store.append_chat_message("ur-t", "assistant", "正文二", "t3", None, "", None).unwrap();
+        assert!(m2 > m1 && store.has_unread_assistant_text("ur-t", cursor2).unwrap());
+        let (cursor3, _) = store.mark_thread_read("ur-t", None).unwrap();
+        store.append_chat_message("ur-t", "user", "我自己又发问", "t4", None, "", None).unwrap();
+        assert!(!store.has_unread_assistant_text("ur-t", cursor3).unwrap(), "用户行不制造新回复未读");
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_thread("ur-t").unwrap().unwrap().last_read_timeline_seq, cursor3);
+        assert!(!reopened.has_unread_assistant_text("ur-t", cursor3).unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -2822,8 +2890,7 @@ mod linked_filter_tests {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         store.create_thread(&mk_thread("t1", "/repo")).unwrap();
         store.create_thread(&mk_thread("t2", "/repo")).unwrap();
         store.create_thread(&mk_thread("t3-hidden", "/repo")).unwrap();
@@ -2907,8 +2974,7 @@ mod linked_filter_tests {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         store.create_thread(&thread).unwrap();
         store.append_chat_message("th-clean", "user", "问题", "t", None, "", None).unwrap();
         store.append_chat_message("th-clean", "assistant", "真实回复", "t", None, "", None).unwrap();
@@ -2953,8 +3019,7 @@ mod linked_filter_tests {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         store.create_thread(&thread).unwrap();
         store
             .set_thread_acp_session("th-empty-sess", Some(""))

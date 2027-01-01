@@ -789,8 +789,9 @@ mod tests {
                 overlay_ref: String::new(),
                 pinned: false,
                 emoji: None,
-                acp_session_id: Some("sess-b".to_string()),
-            })
+                last_read_timeline_seq: 0,
+                last_turn_outcome: None,
+                acp_session_id: Some("sess-b".to_string())})
             .unwrap();
 
         let slug = codebuddy_slug(repo.to_str().unwrap());

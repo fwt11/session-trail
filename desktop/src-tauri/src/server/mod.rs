@@ -145,6 +145,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/conversations", get(conversations_api::list_conversations))
         .route("/api/conversations/hide", post(conversations_api::hide_conversation))
         .route("/api/conversations/rename", post(conversations_api::rename_conversation))
+        .route("/api/chat/threads/read", post(chat_api::chat_threads_read))
         .route("/api/chat/thread", get(chat_api::chat_thread))
         .route("/api/chat/new", post(chat_api::chat_new))
         .route("/api/chat/send", post(chat_api::chat_send).layer(axum::extract::DefaultBodyLimit::max(15 * 1024 * 1024)))
@@ -634,8 +635,7 @@ mod tests {
         let mut thread = proj_test_thread(id, workdir);
         thread.created_at = updated.to_string();
         thread.updated_at = updated.to_string();
-        thread
-    }
+        thread}
 
     fn proj_test_thread(id: &str, workdir: &str) -> crate::models::ChatThread {
         crate::models::ChatThread {
@@ -655,6 +655,8 @@ mod tests {
             overlay_ref: String::new(),
             pinned: false,
             emoji: None,
+            last_read_timeline_seq: 0,
+            last_turn_outcome: None,
         }
     }
 
@@ -3312,6 +3314,41 @@ for line in sys.stdin:
         let (_, caps) = c.get("/api/chat/capabilities").await;
         let found = caps["agents"].as_array().unwrap().iter().any(|a| a["source"] == "codebuddy" && a["steer_mode"] == "native_steer");
         assert!(found || caps["agents"].as_array().unwrap().is_empty(), "capabilities steer_mode: {caps}");
+    }
+
+    #[tokio::test]
+    async fn unread_attention_http_read_and_reasons() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let th: crate::models::ChatThread = serde_json::from_value(serde_json::json!({
+            "id":"ua-http-1","source":"kimi-code","title":"未读一","workdir":"/ua","created_at":"t","updated_at":"t"
+        })).unwrap();
+        rt.store.create_thread(&th).unwrap();
+        rt.store.append_chat_message("ua-http-1", "assistant", "新结论", "t1", None, "", None).unwrap();
+        let nat = proj_test_session("native-unread-free", "/ua");
+        rt.store.replace_source("kimi-code", &[nat], Some("fp"), "t").unwrap();
+        let c = HttpClient::new(rt.clone()).await;
+        let (_, before) = c.get("/api/conversations?limit=50").await;
+        let item = before["items"].as_array().unwrap().iter().find(|i| i["key"] == "thread:ua-http-1").unwrap();
+        assert_eq!(item["unread"].as_bool(), Some(true));
+        let reasons = item["attention_reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "unread"));
+        assert_eq!(before["items"].as_array().unwrap().iter().find(|i| i["key"] == "native:kimi-code:native-unread-free").unwrap()["unread"].as_bool(), Some(false));
+
+        let (st, read_body) = c.post("/api/chat/threads/read", serde_json::json!({"thread_id":"ua-http-1"})).await;
+        assert_eq!(st, 200, "{read_body}");
+        assert_eq!(read_body["unread"].as_bool(), Some(false));
+        let (_, after) = c.get("/api/conversations?limit=50").await;
+        assert_eq!(after["items"].as_array().unwrap().iter().find(|i| i["key"] == "thread:ua-http-1").unwrap()["unread"].as_bool(), Some(false));
+
+        rt.store.set_thread_turn_outcome("ua-http-1", "failed").unwrap();
+        rt.store.append_chat_message("ua-http-1", "assistant", "失败说明", "t2", None, "", None).unwrap();
+        rt.store.create_approval("ap-unread-1", "ua-http-1", "bash", "execute", "[]", "{}").unwrap();
+        let (_, with_attn) = c.get("/api/conversations?attention=true").await;
+        let got = with_attn["items"].as_array().unwrap().iter().find(|i| i["key"] == "thread:ua-http-1").unwrap();
+        let rs: Vec<&str> = got["attention_reasons"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
+        assert!(rs.contains(&"approval") && rs.contains(&"failed") && rs.contains(&"unread"), "{rs:?}");
     }
 }
 

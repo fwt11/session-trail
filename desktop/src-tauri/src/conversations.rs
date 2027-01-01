@@ -227,6 +227,14 @@ pub fn collect_conversation_summaries(store: &Store, chat: &ChatManager) -> Vec<
         if let Some(tid) = item.thread_id.as_deref() {
             item.approvals_pending = approvals.get(tid).copied().unwrap_or(0);
             item.is_running = chat.active_task_id_for(tid).is_some();
+            if let Some(th) = thread_lookup.get(tid) {
+                item.last_turn_outcome = th.last_turn_outcome.clone();
+                item.unread = store.has_unread_assistant_text(tid, th.last_read_timeline_seq).unwrap_or(false);
+            }
+            if item.approvals_pending > 0 { item.attention_reasons.push("approval".into()); }
+            if item.unread && item.last_turn_outcome.as_deref() == Some("failed") { item.attention_reasons.push("failed".into()); }
+            if item.unread { item.attention_reasons.push("unread".into()); }
+            if item.is_running { item.attention_reasons.push("running".into()); }
         }
     }
     summaries
@@ -260,6 +268,15 @@ pub fn filter_conversations(all: Vec<ConversationSummary>, q: &ConversationQuery
         }
         true
     }).collect();
+    let mut filtered = filtered;
+    if q.attention_only {
+        let rank = |it: &ConversationSummary| {
+            if it.attention_reasons.iter().any(|r| r == "approval") { 0 }
+            else if it.attention_reasons.iter().any(|r| r == "failed") { 1 }
+            else { 2 }
+        };
+        filtered.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| b.updated_at.cmp(&a.updated_at)).then_with(|| a.key.cmp(&b.key)));
+    }
     let total = filtered.len();
     // project_root 是派生值：内存过滤后切片只减少传输与 DOM，不宣称 SQL 分页。
     let start = q.offset.min(total);
@@ -277,8 +294,7 @@ mod tests {
             "id": id, "source": source, "title": format!("标题-{id}"), "workdir": "/repo",
             "created_at": "2026-01-01T00:00:00+00:00", "updated_at": updated,
             "acp_session_id": acp, "session_ref": session_ref
-        })).unwrap()
-    }
+        })).unwrap()}
 
     fn session(source: &str, id: &str, title: &str) -> crate::models::ActivitySession {
         serde_json::from_value(json!({
@@ -349,5 +365,22 @@ mod tests {
         assert_eq!(out[0].title, "正常原生标题");
         assert_eq!(out[0].group_id.as_deref(), Some("g1"));
         assert_eq!(clean_conversation_title(Some("x")), Some("x".into()));
+    }
+
+    #[test]
+    fn unread_attention_filter_prioritizes_and_excludes_pure_running() {
+        let mk = |key: &str, reasons: Vec<&str>, running: bool| {
+            serde_json::from_value::<crate::models::ConversationSummary>(serde_json::json!({
+                "key":key, "thread_id":key, "native_session_id":null, "native":null, "source":"kimi-code", "origin":"app",
+                "title":key, "workdir":"/r", "project_root":null, "created_at":"t", "updated_at":"2026-01-01",
+                "hidden":false, "pinned":false, "emoji":null, "group_id":null, "additions":null, "deletions":null, "files_changed":null,
+                "approvals_pending":0, "is_running":running, "attention_reasons":reasons
+            })).unwrap()
+        };
+        let q = ConversationQuery { project:None, origin:"all".into(), hidden:false, source:None, sources:vec![], workdir:None, group:None, query:None, since:None, until:None, attention_only:true, running_only:false, limit:20, offset:0 };
+        let all = vec![mk("unread", vec!["unread"], false), mk("running", vec!["running"], true), mk("failed", vec!["failed","unread"], false), mk("appr", vec!["approval","unread"], false)];
+        let (items, total) = filter_conversations(all, &q);
+        assert_eq!(total, 3);
+        assert_eq!(items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), vec!["appr", "failed", "unread"]);
     }
 }

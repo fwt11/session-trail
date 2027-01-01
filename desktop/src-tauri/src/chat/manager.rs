@@ -1467,8 +1467,7 @@ impl ChatManager {
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         self.store
             .create_thread(&thread)
             .map_err(|error| ChatError(error.to_string()))?;
@@ -1867,6 +1866,7 @@ impl ChatManager {
             state.row_id = Some(initial_row);
             state.row_seq = Some(initial_seq);
         }
+        let _ = self.store.set_thread_turn_outcome(&thread_id, "running");
         {
             let mut turns = self.turns.lock().unwrap();
             turns.insert(turn.task_id.clone(), turn.clone());
@@ -3240,6 +3240,11 @@ impl ChatManager {
         Ok(task_id)
     }
 
+    fn finish_tracked_turn(&self, thread_id: &str, turn: &TurnHandle, outcome: &str) {
+        let _ = self.store.set_thread_turn_outcome(thread_id, outcome);
+        turn.finish();
+    }
+
     pub(crate) fn steer_delivery_mode(source: &str) -> &'static str {
         match source {
             "codebuddy" => "native_steer",
@@ -4526,8 +4531,7 @@ impl ChatManager {
             parent_ref,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         self.store
             .create_thread(&thread)
             .map_err(|error| ChatError(error.to_string()))?;
@@ -4729,8 +4733,7 @@ impl ChatManager {
             parent_ref,
             overlay_ref: overlay_json,
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         self.store
             .create_thread(&thread)
             .map_err(|error| ChatError(error.to_string()))?;
@@ -5081,7 +5084,7 @@ async fn run_acp_turn(
             ));
             Turn::settle_turn(&turn, &manager.store, &thread_id, Some(&error.to_string()), elapsed_ms());
             turn.emit_error(&error.to_string());
-            turn.finish();
+            manager.finish_tracked_turn(&thread_id, &turn, if turn.is_cancelled() { "cancelled" } else { "failed" });
             return;
         }
     };
@@ -5177,7 +5180,7 @@ async fn run_acp_turn(
                 ));
                 Turn::settle_turn(&turn, &manager.store, &thread_id, Some(&error.to_string()), elapsed_ms());
                 turn.emit_error(&error.to_string());
-                turn.finish();
+                manager.finish_tracked_turn(&thread_id, &turn, if turn.is_cancelled() { "cancelled" } else { "failed" });
                 return;
             }
             // 清空会话引用（空串会被当成有效 ID 触发 load_session("")，
@@ -5188,7 +5191,7 @@ async fn run_acp_turn(
             let Ok(fresh) = manager.get_thread(&thread_id) else {
                 Turn::settle_turn(&turn, &manager.store, &thread_id, Some(&error.to_string()), elapsed_ms());
                 turn.emit_error(&error.to_string());
-                turn.finish();
+                manager.finish_tracked_turn(&thread_id, &turn, if turn.is_cancelled() { "cancelled" } else { "failed" });
                 return;
             };
             // 清空失败前已吐出的半截缓冲前先落库（换会话重试不丢已显示内容），
@@ -5200,7 +5203,7 @@ async fn run_acp_turn(
                 Ok(client) => client,
                 Err(retry_error) => {
                     turn.emit_error(&retry_error.to_string());
-                    turn.finish();
+                    manager.finish_tracked_turn(&thread_id, &turn, if turn.is_cancelled() { "cancelled" } else { "failed" });
                     return;
                 }
             };
@@ -5224,7 +5227,7 @@ async fn run_acp_turn(
                     ));
                     Turn::settle_turn(&turn, &manager.store, &thread_id, Some(&retry_error.to_string()), elapsed_ms());
                     turn.emit_error(&retry_error.to_string());
-                    turn.finish();
+                    manager.finish_tracked_turn(&thread_id, &turn, if turn.is_cancelled() { "cancelled" } else { "failed" });
                     return;
                 }
             }
@@ -5249,7 +5252,7 @@ async fn run_acp_turn(
     }
     manager.touch_acp(&thread_id);
     turn.emit_done(Some(json!({"text": stop_reason})));
-    turn.finish();
+    manager.finish_tracked_turn(&thread_id, &turn, if turn.is_cancelled() { "cancelled" } else { "completed" });
 }
 
 /// one-shot 回合 = 一个 Agent 子进程 + 一段可重放的事件历史
@@ -5355,7 +5358,7 @@ async fn run_oneshot_turn(
             let text = format!("failed to start {}: {error}", backend.executable);
             turn.persist_into(&manager.store, &thread_id, &text, "", None, true, elapsed_ms());
             turn.emit_error(&format!("failed to start agent: {error}"));
-            turn.finish();
+            manager.finish_tracked_turn(&thread_id, &turn, if turn.is_cancelled() { "cancelled" } else { "failed" });
             return;
         }
     };
@@ -5468,6 +5471,7 @@ async fn run_oneshot_turn(
             backend.executable, exit_code
         ));
     }
+    let final_outcome = if turn.is_cancelled() { "cancelled" } else if error_text.is_some() { "failed" } else { "completed" };
     if let Some(error_text) = error_text {
         if assistant_parts.is_empty() {
             turn.persist_into(&manager.store, &thread_id, &error_text, "", None, true, elapsed_ms());
@@ -5494,7 +5498,7 @@ async fn run_oneshot_turn(
         "session_ref": session_ref,
         "cancelled": turn.is_cancelled(),
     })));
-    turn.finish();
+    manager.finish_tracked_turn(&thread_id, &turn, final_outcome);
 }
 
 /// 终止整个进程组：Agent CLI 会派生工具子进程，只杀主进程的话孙进程
@@ -6147,6 +6151,60 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
     }
 
     #[tokio::test]
+    async fn unread_attention_real_turn_outcomes_running_completed_cancelled_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let slow_path = home.path().join("bin/slow-outcome.py");
+        let script = r#"#!/usr/bin/env python3
+import sys, json, threading, time
+ACTIVE = {'rid': None}
+LOCK = threading.Lock()
+def send(o):
+    with LOCK: sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def runp(rid, text):
+    if "FAIL_CASE" in text:
+        send({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":"forced fail"}})
+        return
+    send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"os-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK_DONE"}}}})
+    time.sleep(0.8)
+    send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    m=json.loads(line); rid=m.get("id"); method=m.get("method"); p=m.get("params",{})
+    if method=="initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif method=="session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"os-1"}})
+    elif method=="session/load": send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif method=="session/prompt":
+        ACTIVE['rid']=rid
+        txt="".join(b.get("text","") for b in p.get("prompt",[]) if b.get("type")=="text")
+        threading.Thread(target=runp,args=(rid,txt),daemon=True).start()
+    elif method=="session/cancel" and ACTIVE['rid'] is not None:
+        send({"jsonrpc":"2.0","id":ACTIVE['rid'],"result":{"stopReason":"cancelled"}})
+    elif rid is not None: send({"jsonrpc":"2.0","id":rid,"result":{}})
+"#;
+        std::fs::write(&slow_path, script).unwrap();
+        std::fs::set_permissions(&slow_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        manager.test_acp_override.lock().unwrap().replace(vec![slow_path.to_string_lossy().into_owned()]);
+        let th = create_kimi_thread(&manager, home.path());
+        let tid = th.id.clone();
+        let t1 = manager.start_turn(&tid, "普通慢回合", &[]).unwrap();
+        assert_eq!(manager.store.get_thread(&tid).unwrap().unwrap().last_turn_outcome.as_deref(), Some("running"));
+        wait_turn(&manager, &t1, 8).await;
+        assert_eq!(manager.store.get_thread(&tid).unwrap().unwrap().last_turn_outcome.as_deref(), Some("completed"));
+        let t2 = manager.start_turn(&tid, "FAIL_CASE_NOW", &[]).unwrap();
+        wait_turn(&manager, &t2, 8).await;
+        assert_eq!(manager.store.get_thread(&tid).unwrap().unwrap().last_turn_outcome.as_deref(), Some("failed"));
+        let t3 = manager.start_turn(&tid, "普通取消回合", &[]).unwrap();
+        manager.cancel(&t3);
+        wait_turn(&manager, &t3, 8).await;
+        assert_eq!(manager.store.get_thread(&tid).unwrap().unwrap().last_turn_outcome.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
     async fn steer_state_is_persisted_from_queue_to_consumed() {
         let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
@@ -6168,8 +6226,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         manager.store.create_thread(&thread).unwrap();
 
         manager
@@ -6259,8 +6316,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             parent_ref: None,
             overlay_ref: String::new(),
             pinned: false,
-            emoji: None,
-        };
+            emoji: None, last_read_timeline_seq: 0, last_turn_outcome: None};
         manager.store.create_thread(&thread).unwrap();
         // 直接造一条「已切到 native 投递方式」的插话行（不经过 send_steer 的派发路径，
         // 免得派发成功与否影响断言）

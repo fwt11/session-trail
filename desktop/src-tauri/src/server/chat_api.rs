@@ -140,6 +140,27 @@ pub async fn chat_capabilities_real(State(state): State<SharedState>) -> Respons
     json_response(serde_json::json!({ "agents": agents }))
 }
 
+pub async fn chat_threads_read(
+    State(state): State<SharedState>,
+    body: axum::extract::Json<Value>,
+) -> Response {
+    let Some(thread_id) = body.get("thread_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return json_response(serde_json::json!({ "error": "invalid thread_id", "code": "invalid_request" }));
+    };
+    let Some(chat) = state.runtime.chat.as_ref() else { return chat_unavailable(); };
+    if chat.get_thread(thread_id).is_err() {
+        return chat_error("thread not found");
+    }
+    let up_to = body.get("up_to_seq").and_then(Value::as_i64);
+    if up_to.map(|n| n < 0).unwrap_or(false) {
+        return json_response(serde_json::json!({ "error": "invalid up_to_seq", "code": "invalid_request" }));
+    }
+    match state.runtime.store.mark_thread_read(thread_id, up_to) {
+        Ok((seq, unread)) => json_response(serde_json::json!({ "last_read_timeline_seq": seq, "unread": unread })),
+        Err(_) => json_response(serde_json::json!({ "error": "store error" })),
+    }
+}
+
 pub async fn chat_threads(
     State(state): State<SharedState>,
     RawQuery(raw): RawQuery,
