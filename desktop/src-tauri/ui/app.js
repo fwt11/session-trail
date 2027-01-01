@@ -2365,7 +2365,7 @@ function ingestConversations(items) {
 function getConversation(key) { return chatState.conversationByKey instanceof Map ? chatState.conversationByKey.get(key) : undefined; }
 function refreshConversationViews() {
   const wrap = document.getElementById("project-conversations-wrap");
-  if (wrap && chatState.mode === "project") renderProjectConversationRows(wrap, projectState.selectedRoot);
+  if (wrap && chatState.mode === "project") { renderProjectConversationRows(wrap, projectState.selectedRoot); updateProjectConversationsTabLabel(); }
   if (projectState.enabled && projectState.sidebarConvByRoot && Object.keys(projectState.sidebarConvByRoot).length) renderThreadList();
 }
 function patchConversationMetaByThread(threadId, patch) {
@@ -2407,7 +2407,11 @@ async function setConversationHiddenByKey(key, hidden) {
   await api("/api/conversations/hide", { method: "POST", body: JSON.stringify({ key, hidden }) });
   const current = getConversation(key);
   if (current) chatState.conversationByKey.set(key, { ...current, hidden });
-  if (hidden) projectState.conversationKeys = (projectState.conversationKeys || []).filter((k) => k !== key);
+  if (hidden) {
+    const had = (projectState.conversationKeys || []).includes(key);
+    projectState.conversationKeys = (projectState.conversationKeys || []).filter((k) => k !== key);
+    if (had && projectState.conversationTotal != null) projectState.conversationTotal = Math.max(0, projectState.conversationTotal - 1);
+  }
   showToast(t(hidden ? "conversation.hidden_toast" : "conversation.restored_toast"));
   refreshConversationViews();
   return true;
@@ -2417,7 +2421,11 @@ async function deleteUnifiedAppThread(item) {
   await api("/api/chat/threads/delete", { method: "POST", body: JSON.stringify({ thread_id: item.thread_id, hide_native: true }) });
   chatState.conversationByKey?.delete(item.key);
   chatState.threads = (chatState.threads || []).filter((t) => t.id !== item.thread_id);
-  projectState.conversationKeys = (projectState.conversationKeys || []).filter((k) => k !== item.key);
+  {
+    const had = (projectState.conversationKeys || []).includes(item.key);
+    projectState.conversationKeys = (projectState.conversationKeys || []).filter((k) => k !== item.key);
+    if (had && projectState.conversationTotal != null) projectState.conversationTotal = Math.max(0, projectState.conversationTotal - 1);
+  }
   showToast(t("conversation.hidden_toast")); refreshConversationViews();
 }
 function openUnifiedRenameDialog(item) {
@@ -2456,14 +2464,14 @@ function sidebarConvRowsFor(root) {
     keys = [];
     if (chatState.conversationByKey instanceof Map) {
       for (const [k, item] of chatState.conversationByKey) {
-        if (item?.thread_id && !item.hidden && (item.project_root || "none") === root) keys.push(k);
+        if (item && (item.thread_id || item.native) && !item.hidden && (item.project_root || "none") === root) keys.push(k);
       }
     }
   }
   const out = [];
   for (const k of keys) {
     const item = getConversation(k);
-    if (item && item.thread_id && !item.hidden) out.push(item);
+    if (item && (item.thread_id || item.native) && !item.hidden) out.push(item);
   }
   return out;
 }
@@ -2474,9 +2482,9 @@ function loadSidebarProjectConversations(rootPath) {
   if (!projectState.sidebarConvByRoot) projectState.sidebarConvByRoot = {};
   if (!projectState.sidebarConvInflight) projectState.sidebarConvInflight = {};
   if (projectState.sidebarConvInflight[root]) return projectState.sidebarConvInflight[root];
-  const p = api(`/api/conversations?project=${encodeURIComponent(root)}&origin=app&limit=200`).then((result) => {
+  const p = api(`/api/conversations?project=${encodeURIComponent(root)}&origin=all&limit=200`).then((result) => {
     const items = Array.isArray(result.items) ? result.items : [];
-    const keys = ingestConversations(items).filter((k) => Boolean(getConversation(k)?.thread_id));
+    const keys = ingestConversations(items).filter((k) => { const it = getConversation(k); return Boolean(it && (it.thread_id || it.native)); });
     projectState.sidebarConvByRoot[root] = keys;
     if (!projectState.sidebarConvTotal) projectState.sidebarConvTotal = {};
     projectState.sidebarConvTotal[root] = Number(result.total ?? keys.length);
@@ -2512,13 +2520,36 @@ function renderProjectConversationRows(wrap, root) {
     list.append(row);
   }
 }
+let projectConvLoadToken = 0;
+
+function updateProjectConversationsTabLabel() {
+  const btn = document.getElementById("project-tab-threads");
+  if (!btn) return;
+  const base = t("project.tab_conversations");
+  btn.textContent = projectState.conversationTotal != null ? `${base} (${projectState.conversationTotal})` : base;
+  btn.title = btn.textContent;
+}
+
 async function loadProjectConversationsInto(wrap, root, append = false) {
-  const offset = append ? (projectState.conversationKeys || []).length : 0, origin = projectState.originFilter || "all";
+  const origin = projectState.originFilter || "all";
+  const token = append ? projectConvLoadToken : ++projectConvLoadToken;
+  if (!append) {
+    projectState.conversationRoot = root;
+    projectState.conversationOrigin = origin;
+    projectState.conversationKeys = [];
+    projectState.conversationTotal = null;
+    updateProjectConversationsTabLabel();
+    renderProjectConversationRows(wrap, root);
+  }
+  const offset = append ? (projectState.conversationKeys || []).length : 0;
   const result = await api(`/api/conversations?project=${encodeURIComponent(root)}&origin=${encodeURIComponent(origin)}&limit=50&offset=${offset}`);
+  // 过期响应丢弃：用户已切到别的项目或改了来源筛选，旧结果不得覆盖当前 keys/total/标签
+  if (token !== projectConvLoadToken || projectState.conversationRoot !== root || (projectState.originFilter || "all") !== origin) return;
   const keys = ingestConversations(result.items || []);
   projectState.conversationKeys = append ? [...(projectState.conversationKeys || []), ...keys] : keys;
   projectState.conversationTotal = result.total ?? projectState.conversationKeys.length;
   renderProjectConversationRows(wrap, root);
+  updateProjectConversationsTabLabel();
   wrap.querySelector(".conversation-load-more")?.remove();
   if (result.has_more) {
     const more = element("button", "chip-toggle conversation-load-more", t("chat.threads_load_more")); more.type = "button";
@@ -2533,6 +2564,7 @@ async function renderUnifiedProjectConversations(wrap, root) {
     const b = element("button", "chip-toggle" + ((projectState.originFilter || "all") === key ? " is-on" : ""), t(labelKey));
     b.type = "button"; b.dataset.origin = key;
     b.addEventListener("click", () => {
+      if ((projectState.originFilter || "all") === key) return;
       projectState.originFilter = key;
       for (const sibling of originBar.querySelectorAll("button")) sibling.classList.toggle("is-on", sibling === b);
       wrap.querySelector(".conversation-load-more")?.remove();
@@ -4047,11 +4079,11 @@ async function removeWorktreeFlow(parentRoot, wtPath) {
 }
 
 function makeSidebarConversationRow(item) {
-  const active = item.thread_id === chatState.activeThreadId;
+  const active = Boolean(item.thread_id) && item.thread_id === chatState.activeThreadId;
   const row = element("div", "thread-item sidebar-conv-item" + (active ? " is-active" : ""));
   row.tabIndex = 0;
   row.setAttribute("role", "button");
-  row.dataset.threadId = item.thread_id;
+  if (item.thread_id) row.dataset.threadId = item.thread_id;
   row.dataset.conversationKey = item.key || "";
   row.title = `${item.title || t("chat.title")}${item.workdir ? "\n" + item.workdir : ""}`;
   row.append(makeToolMark(item.source), element("span", "sidebar-conv-title", item.title || t("chat.title")));
@@ -4568,6 +4600,12 @@ async function copyText(text) {
 async function openProject(root, options = {}) {
   const changed = projectState.selectedRoot !== root;
   projectState.selectedRoot = root;
+  if (changed) {
+    projectConvLoadToken += 1; // 立即作废旧项目的在途响应
+    projectState.conversationKeys = [];
+    projectState.conversationTotal = null;
+    projectState.conversationRoot = root;
+  }
   if (changed) projectState.memoryEditing = false;
   projectState.tab = options.tab || (changed || root === "none" ? "threads" : projectState.tab);
   if (root === "none") projectState.tab = "threads";
@@ -4575,9 +4613,9 @@ async function openProject(root, options = {}) {
   setChatMode("project");
   setSidebarDrawerOpen(false);
   renderThreadList();
-  // P1-3：对话页签走分页明细（project_root 是派生值，服务端按项目过滤后切片）
-  if (projectState.tab === "threads") await loadProjectThreadsPage(root);
-  await renderProjectWorkspace();
+  // P1-3：旧分页并行拉，与统一会话骨架渲染并发，openProject 返回时首轮数据已就位
+  const legacyThreads = projectState.tab === "threads" ? loadProjectThreadsPage(root) : Promise.resolve();
+  await Promise.all([renderProjectWorkspace(), legacyThreads]);
 }
 
 async function renderProjectWorkspace() {
@@ -4681,7 +4719,7 @@ async function renderProjectWorkspace() {
   const tabDefs = isInbox
     ? [["threads", `${t("project.tab_threads")} (${projectThreadsFor("none").length})`]]
     : [
-        ["threads", `${t("project.tab_conversations")} (${projectState.conversationTotal ?? projectThreadsFor(root).length})`],
+        ["threads", projectState.conversationTotal != null && projectState.conversationRoot === root ? `${t("project.tab_conversations")} (${projectState.conversationTotal})` : t("project.tab_conversations")],
         ["memory", t("project.tab_memory")],
       ];
   for (const [key, label] of tabDefs) {
@@ -4715,7 +4753,7 @@ async function renderProjectTabBody(host, root, isInbox) {
     const approvalsWrap = element("div", "project-section"); approvalsWrap.id = "project-approvals-wrap"; approvalsWrap.hidden = true;
     const convWrap = element("div", "project-section"); convWrap.id = "project-conversations-wrap";
     host.append(approvalsWrap, convWrap);
-    renderUnifiedProjectConversations(convWrap, root).catch(() => {});
+    await renderUnifiedProjectConversations(convWrap, root).catch(() => {});
     loadProjectApprovalsInto(approvalsWrap, root).catch(() => {});
     return;
   }
