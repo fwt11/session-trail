@@ -659,6 +659,9 @@ mod tests {
             steer_kind: None,
             steer_state: None,
             steer_consumed_at: None,
+            timeline_seq: Some(id),
+            turn_id: None,
+            segment_closed: true,
         }
     }
 

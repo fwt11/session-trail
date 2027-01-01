@@ -229,6 +229,28 @@ impl Store {
              WHERE TRIM(COALESCE(acp_session_id, '')) = ''",
             [],
         )?;
+        let timeline_added = connection.execute("ALTER TABLE chat_messages ADD COLUMN timeline_seq INTEGER", []).is_ok();
+        let _ = connection.execute("ALTER TABLE chat_messages ADD COLUMN turn_id TEXT", []);
+        let _ = connection.execute("ALTER TABLE chat_messages ADD COLUMN segment_closed INTEGER NOT NULL DEFAULT 1", []);
+        if timeline_added {
+            connection.execute("UPDATE chat_messages SET timeline_seq = id WHERE timeline_seq IS NULL", [])?;
+        } else {
+            let tx = connection.transaction()?;
+            let pending_ids: Vec<i64> = {
+                let mut stmt = tx.prepare("SELECT id FROM chat_messages WHERE timeline_seq IS NULL AND steer_kind IS NULL ORDER BY id")?;
+                let ids = stmt.query_map([], |row| row.get(0))?.collect::<Result<Vec<_>, _>>()?;
+                ids
+            };
+            for id in pending_ids {
+                let seq = next_timeline_seq_tx(&tx)?;
+                tx.execute("UPDATE chat_messages SET timeline_seq=? WHERE id=?", rusqlite::params![seq, id])?;
+            }
+            tx.commit()?;
+        }
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_timeline ON chat_messages(thread_id, timeline_seq) WHERE timeline_seq IS NOT NULL",
+            [],
+        )?;
         self.fts_available = create_fts(&mut connection);
         Ok(())
     }
@@ -1231,37 +1253,130 @@ impl Store {
     ) -> Result<i64, rusqlite::Error> {
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
+        let seq = next_timeline_seq_tx(&transaction)?;
         transaction.execute(
-            "INSERT INTO chat_messages (thread_id, role, text, created_at, attachments_json, thinking, blocks_json) \
-             VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO chat_messages (thread_id, role, text, created_at, attachments_json, thinking, blocks_json, timeline_seq, segment_closed) \
+             VALUES (?,?,?,?,?,?,?,?,1)",
             params_from_iter([
-                SqlValue::from(thread_id.to_string()),
-                SqlValue::from(role.to_string()),
-                SqlValue::from(text.to_string()),
+                SqlValue::from(thread_id.to_string()), SqlValue::from(role.to_string()), SqlValue::from(text.to_string()),
                 SqlValue::from(created_at.to_string()),
-                SqlValue::from(attachments.filter(|value| !value.is_null()).map(|value| {
-                    serde_json::to_string(value).unwrap_or_default()
-                })),
-                SqlValue::from(if thinking.is_empty() {
-                    None
-                } else {
-                    Some(thinking.to_string())
-                }),
-                SqlValue::from(blocks.filter(|value| !value.is_null()).map(|value| {
-                    serde_json::to_string(value).unwrap_or_default()
-                })),
+                SqlValue::from(attachments.filter(|v| !v.is_null()).map(|v| serde_json::to_string(v).unwrap_or_default())),
+                SqlValue::from(if thinking.is_empty() { None } else { Some(thinking.to_string()) }),
+                SqlValue::from(blocks.filter(|v| !v.is_null()).map(|v| serde_json::to_string(v).unwrap_or_default())),
+                SqlValue::from(seq),
             ]),
         )?;
         let message_id = transaction.last_insert_rowid();
-        transaction.execute(
-            "UPDATE chat_threads SET updated_at=? WHERE id=?",
-            params_from_iter([
-                SqlValue::from(created_at.to_string()),
-                SqlValue::from(thread_id.to_string()),
-            ]),
-        )?;
+        transaction.execute("UPDATE chat_threads SET updated_at=? WHERE id=?", rusqlite::params![created_at, thread_id])?;
         transaction.commit()?;
         Ok(message_id)
+    }
+
+    pub fn append_steer_message(
+        &self,
+        thread_id: &str,
+        text: &str,
+        created_at: &str,
+        attachments: Option<&Value>,
+    ) -> Result<i64, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "INSERT INTO chat_messages (thread_id, role, text, created_at, attachments_json, thinking, timeline_seq, segment_closed, steer_kind, steer_state) \
+             VALUES (?, 'user', ?, ?, ?, '', NULL, 1, 'queue_turn', 'queued')",
+            params_from_iter([
+                SqlValue::from(thread_id.to_string()), SqlValue::from(text.to_string()), SqlValue::from(created_at.to_string()),
+                SqlValue::from(attachments.filter(|v| !v.is_null()).map(|v| serde_json::to_string(v).unwrap_or_default())),
+            ]),
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn append_segment_message(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+        created_at: &str,
+        thinking: &str,
+        blocks: Option<&Value>,
+        closed: bool,
+    ) -> Result<(i64, i64), rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        let seq = next_timeline_seq_tx(&transaction)?;
+        transaction.execute(
+            "INSERT INTO chat_messages (thread_id, role, text, created_at, thinking, blocks_json, timeline_seq, turn_id, segment_closed) \
+             VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?)",
+            params_from_iter([
+                SqlValue::from(thread_id.to_string()), SqlValue::from(text.to_string()), SqlValue::from(created_at.to_string()),
+                SqlValue::from(if thinking.is_empty() { None } else { Some(thinking.to_string()) }),
+                SqlValue::from(blocks.filter(|v| !v.is_null()).map(|v| serde_json::to_string(v).unwrap_or_default())),
+                SqlValue::from(seq), SqlValue::from(turn_id.to_string()), SqlValue::from(closed),
+            ]),
+        )?;
+        let id = transaction.last_insert_rowid();
+        transaction.commit()?;
+        Ok((id, seq))
+    }
+
+    pub fn place_message_in_timeline(&self, message_id: i64) -> Result<(i64, bool), rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        let result = place_one_tx(&transaction, message_id)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    pub fn place_messages_in_timeline(&self, message_ids: &[i64]) -> Result<(), rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        for id in message_ids { place_one_tx(&transaction, *id)?; }
+        transaction.commit()
+    }
+
+    pub fn place_steer_and_close_segment(
+        &self,
+        steer_message_id: i64,
+        open_segment_id: Option<i64>,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        let (seq, newly) = place_one_tx(&transaction, steer_message_id)?;
+        if !newly { transaction.commit()?; return Ok(None); }
+        if let Some(segment_id) = open_segment_id {
+            transaction.execute("UPDATE chat_messages SET segment_closed=1 WHERE id=?", [segment_id])?;
+        }
+        transaction.commit()?;
+        Ok(Some(seq))
+    }
+
+    pub fn finalize_chat_segment(
+        &self,
+        message_id: i64,
+        text: &str,
+        thinking: &str,
+        blocks: Option<&Value>,
+        duration_ms: i64,
+        closed: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "UPDATE chat_messages SET text=?, thinking=?, blocks_json=?, duration_ms=?, segment_closed=? WHERE id=?",
+            params_from_iter([
+                SqlValue::from(text.to_string()),
+                SqlValue::from(if thinking.is_empty() { None } else { Some(thinking.to_string()) }),
+                SqlValue::from(blocks.filter(|v| !v.is_null()).map(|v| serde_json::to_string(v).unwrap_or_default())),
+                SqlValue::from(duration_ms), SqlValue::from(closed), SqlValue::from(message_id),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    pub fn get_chat_message(&self, message_id: i64) -> Result<Option<crate::models::ChatMessage>, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(&format!("SELECT {CHAT_MESSAGE_COLS} FROM chat_messages WHERE id=?"))?;
+        let mut rows = stmt.query_map([message_id], chat_message_from_row)?;
+        match rows.next() { Some(row) => Ok(Some(row?)), None => Ok(None) }
     }
 
     /// 回合内增量 checkpoint：原地更新该回合 assistant 行的内容
@@ -1326,36 +1441,15 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<crate::models::ChatMessage>, rusqlite::Error> {
         let connection = self.connection.lock().unwrap();
-        let mut statement = connection.prepare(
-            "SELECT id, thread_id, role, text, created_at, attachments_json, thinking, blocks_json, duration_ms, \
-             steer_kind, steer_state, steer_consumed_at \
-             FROM chat_messages WHERE thread_id=? ORDER BY id LIMIT ?",
-        )?;
+        let sql = format!(
+            "SELECT {CHAT_MESSAGE_COLS} FROM chat_messages WHERE thread_id=? AND timeline_seq IS NOT NULL \
+             AND (role <> 'assistant' OR TRIM(COALESCE(text,'')) <> '' OR (blocks_json IS NOT NULL AND TRIM(blocks_json) NOT IN ('','[]')) OR TRIM(COALESCE(thinking,'')) <> '') \
+             ORDER BY timeline_seq ASC LIMIT ?"
+        );
+        let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(
             params_from_iter([SqlValue::from(thread_id.to_string()), SqlValue::from(limit)]),
-            |row| {
-                let attachments_json: Option<String> = row.get(5)?;
-                let thinking: Option<String> = row.get(6)?;
-                let blocks_json: Option<String> = row.get(7)?;
-                Ok(crate::models::ChatMessage {
-                    id: row.get(0)?,
-                    thread_id: row.get(1)?,
-                    role: row.get(2)?,
-                    text: row.get(3)?,
-                    created_at: row.get(4)?,
-                    attachments: attachments_json
-                        .and_then(|raw| serde_json::from_str(&raw).ok())
-                        .unwrap_or_default(),
-                    thinking: thinking.unwrap_or_default(),
-                    blocks: blocks_json
-                        .and_then(|raw| serde_json::from_str(&raw).ok())
-                        .unwrap_or_default(),
-                    duration_ms: row.get(8)?,
-                    steer_kind: row.get(9)?,
-                    steer_state: row.get(10)?,
-                    steer_consumed_at: row.get(11)?,
-                })
-            },
+            chat_message_from_row,
         )?;
         rows.collect()
     }
@@ -1929,6 +2023,34 @@ fn row_to_record_with_overlay(row: &rusqlite::Row<'_>) -> rusqlite::Result<Activ
     record.title = row.get("display_title")?;
     record.group_id = row.get("overlay_group")?;
     Ok(record)
+}
+
+const CHAT_MESSAGE_COLS: &str = "id, thread_id, role, text, created_at, attachments_json, thinking, blocks_json, duration_ms, steer_kind, steer_state, steer_consumed_at, timeline_seq, turn_id, segment_closed";
+
+fn chat_message_from_row(row: &rusqlite::Row<'_>) -> Result<crate::models::ChatMessage, rusqlite::Error> {
+    let attachments_json: Option<String> = row.get(5)?;
+    let thinking: Option<String> = row.get(6)?;
+    let blocks_json: Option<String> = row.get(7)?;
+    Ok(crate::models::ChatMessage {
+        id: row.get(0)?, thread_id: row.get(1)?, role: row.get(2)?, text: row.get(3)?, created_at: row.get(4)?,
+        attachments: attachments_json.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
+        thinking: thinking.unwrap_or_default(),
+        blocks: blocks_json.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
+        duration_ms: row.get(8)?, steer_kind: row.get(9)?, steer_state: row.get(10)?, steer_consumed_at: row.get(11)?,
+        timeline_seq: row.get(12)?, turn_id: row.get(13)?, segment_closed: row.get::<_, i64>(14)? != 0,
+    })
+}
+
+fn next_timeline_seq_tx(tx: &rusqlite::Transaction<'_>) -> Result<i64, rusqlite::Error> {
+    tx.query_row("SELECT COALESCE(MAX(timeline_seq),0)+1 FROM chat_messages", [], |row| row.get(0))
+}
+
+fn place_one_tx(tx: &rusqlite::Transaction<'_>, message_id: i64) -> Result<(i64, bool), rusqlite::Error> {
+    let existing: Option<i64> = tx.query_row("SELECT timeline_seq FROM chat_messages WHERE id=?", [message_id], |row| row.get(0))?;
+    if let Some(seq) = existing { return Ok((seq, false)); }
+    let seq = next_timeline_seq_tx(tx)?;
+    tx.execute("UPDATE chat_messages SET timeline_seq=? WHERE id=? AND timeline_seq IS NULL", rusqlite::params![seq, message_id])?;
+    Ok((seq, true))
 }
 
 #[cfg(test)]
@@ -2602,6 +2724,76 @@ mod tests {
         rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         let got_ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(got_ids, vec!["ap1", "ap3"], "含隐藏线程 t3 的 ap3；已决议 ap2 排除；>500 分批不报错");
+    }
+
+    #[test]
+    fn timeline_seq_places_old_id_steer_after_newer_assistant() {
+        let (_dir, store) = temp_store("index.sqlite");
+        let tid = "ts-1";
+        store.append_chat_message(tid, "user", "先问", "2026-01-01T00:00:01+00:00", None, "", None).unwrap();
+        let steer = store.append_steer_message(tid, "插话", "2026-01-01T00:00:02+00:00", None).unwrap();
+        assert!(store.thread_messages(tid, 50).unwrap().iter().all(|m| m.id != steer));
+        let a1 = store.append_chat_message(tid, "assistant", "后段甲", "2026-01-01T00:00:03+00:00", None, "", None).unwrap();
+        let (seq_before, newly1) = store.place_message_in_timeline(steer).unwrap();
+        let (seq_again, newly2) = store.place_message_in_timeline(steer).unwrap();
+        assert!(newly1 && !newly2 && seq_before == seq_again);
+        let msgs = store.thread_messages(tid, 50).unwrap();
+        let pos_a = msgs.iter().position(|m| m.id == a1).unwrap();
+        let pos_s = msgs.iter().position(|m| m.id == steer).unwrap();
+        assert!(pos_s > pos_a && msgs[pos_s].timeline_seq.unwrap() > msgs[pos_a].timeline_seq.unwrap());
+        assert_eq!(msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), vec!["先问", "后段甲", "插话"]);
+    }
+
+    #[test]
+    fn timeline_seq_batch_placement_uses_given_fifo_order() {
+        let (_dir, store) = temp_store("index.sqlite");
+        let m1 = store.append_steer_message("ts-2", "第一", "t1", None).unwrap();
+        let m2 = store.append_steer_message("ts-2", "第二", "t2", None).unwrap();
+        store.place_messages_in_timeline(&[m2, m1]).unwrap();
+        let msgs = store.thread_messages("ts-2", 10).unwrap();
+        assert_eq!(msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), vec!["第二", "第一"]);
+        assert!(msgs[0].timeline_seq.unwrap() < msgs[1].timeline_seq.unwrap());
+    }
+
+    #[test]
+    fn timeline_seq_empty_segment_hidden_until_filled_and_created_at_kept() {
+        let (_dir, store) = temp_store("index.sqlite");
+        let steer = store.append_steer_message("ts-3", "插话A", "t0", None).unwrap();
+        let (seg, reserved_seq) = store.append_segment_message("ts-3", "turn-x", "", "2026-01-01T00:00:10+00:00", "", None, false).unwrap();
+        assert!(store.thread_messages("ts-3", 20).unwrap().is_empty());
+        assert!(store.place_steer_and_close_segment(steer, Some(seg)).unwrap().is_some());
+        assert_eq!(store.place_steer_and_close_segment(steer, Some(seg)).unwrap(), None);
+        store.finalize_chat_segment(seg, "前半", "", None, 120, true).unwrap();
+        let msgs = store.thread_messages("ts-3", 20).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text, "前半");
+        assert_eq!(msgs[0].timeline_seq, Some(reserved_seq));
+        assert_eq!(msgs[0].created_at, "2026-01-01T00:00:10+00:00");
+        assert!(msgs[0].segment_closed);
+        assert_eq!(msgs[1].text, "插话A");
+        assert!(msgs[1].timeline_seq.unwrap() > msgs[0].timeline_seq.unwrap());
+    }
+
+    #[test]
+    fn timeline_seq_reopen_does_not_backfill_queued_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reopen.sqlite");
+        let store = Store::open(&path).unwrap();
+        let queued = store.append_steer_message("ts-4", "重启前排队", "t0", None).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_chat_message(queued).unwrap().unwrap().timeline_seq, None);
+        assert!(reopened.thread_messages("ts-4", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn timeline_seq_unique_index_rejects_duplicate_for_same_thread() {
+        let (_dir, store) = temp_store("index.sqlite");
+        store.append_chat_message("ts-5", "user", "a", "t1", None, "", None).unwrap();
+        store.append_chat_message("ts-5", "user", "b", "t2", None, "", None).unwrap();
+        let conn = store.connection.lock().unwrap();
+        let result = conn.execute("UPDATE chat_messages SET timeline_seq = 1 WHERE thread_id='ts-5' AND text='b'", []);
+        assert!(result.is_err(), "same thread duplicate timeline_seq must violate unique index");
     }
 }
 

@@ -192,6 +192,12 @@ pub struct ChatMessage {
     /// 插话被 agent 接收的时刻（ISO）；None=尚未送达
     #[serde(default)]
     pub steer_consumed_at: Option<String>,
+    #[serde(default)]
+    pub timeline_seq: Option<i64>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub segment_closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
