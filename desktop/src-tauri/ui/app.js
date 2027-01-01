@@ -2008,23 +2008,6 @@ function messageSteer(item) {
 // 22:40 的新回复之后，用户看到的是时间倒置。
 // 旧实现按落库 id 排：助手回合行在回合开始就插入，于是回合进行中发的插话
 // 会排在该回合回复之后（视觉时间倒置，用户看不出插话进了哪一轮）。
-function isLiveCheckpoint(item) {
-  return item.role === "assistant"
-    && item.duration_ms == null
-    && Boolean(chatState.streams[item.thread_id]);
-}
-
-function compareMessageTime(a, b) {
-  const aLive = isLiveCheckpoint(a);
-  const bLive = isLiveCheckpoint(b);
-  if (aLive !== bLive) return aLive ? 1 : -1;
-  const ta = a.created_at || "";
-  const tb = b.created_at || "";
-  if (ta !== tb) return ta < tb ? -1 : 1;
-  return (Number(a.id) || 0) - (Number(b.id) || 0);
-}
-
-// 消息时间行：跨天显示 日期+时间，当天只显示 HH:mm；title 悬浮完整时间
 function makeMsgTimeLine(role, ts, durationMs) {
   const date = new Date(ts);
   const valid = !Number.isNaN(date.getTime());
@@ -5197,7 +5180,7 @@ function threadMessagesFingerprint(result) {
   for (const m of msgs) {
     // 压缩点现在会渲染成可见条目，纳入指纹（跳过会导致新增压缩点不重绘）
     const blocksText = Array.isArray(m.blocks) ? JSON.stringify(m.blocks) : "";
-    parts.push(`${m.id}:${m.role}:${(m.text || "").length}:${(m.thinking || "").length}:${m.duration_ms ?? ""}:${blocksText.length}:${(m.attachments || []).length}`);
+    parts.push(`${m.id}:${m.timeline_seq ?? ""}:${m.segment_closed ? 1 : 0}:${m.role}:${m.text || ""}:${m.steer_state || ""}:${m.duration_ms ?? ""}:${blocksText}:${(m.attachments || []).length}`);
   }
   return parts.join("|");
 }
@@ -5206,18 +5189,52 @@ function threadMessagesFingerprint(result) {
 // 已下发的（sending / dispatched）已经在 agent 手里，按用户的要求就该进聊天历史，
 // 而且之后的模型回复要排在它后面——继续把它挡在历史外，用户看到的顺序就成了
 // 「模型回复在前、插话在后」，插话像是跑到了回合末尾。
-function pendingSteerMessageIds(threadId) {
-  const list = chatState.steers?.[threadId];
-  const ids = new Set();
-  for (const item of Array.isArray(list) ? list : []) {
-    if (item.state && item.state !== "queued") continue;
-    if (item.message_id != null) ids.add(String(item.message_id));
-  }
-  return ids;
+const messageRenderSigs = new WeakMap();
+
+function ensureStreamSegments(stream) {
+  if (!stream) return { segmentOrder: [], segments: {} };
+  if (!Array.isArray(stream.segmentOrder)) stream.segmentOrder = [];
+  if (!stream.segments || typeof stream.segments !== "object") stream.segments = {};
+  if (!Array.isArray(stream.blocks)) stream.blocks = [];
+  if (!stream.segments["legacy-live"]) stream.segments["legacy-live"] = stream.blocks;
+  else if (stream.segments["legacy-live"] !== stream.blocks) stream.blocks = stream.segments["legacy-live"];
+  return stream;
 }
 
-// 插话队列指纹（id + 状态）：状态一变就说明「这条插话的去向变了」，
-// 消息流要跟着重排（它进历史的位置按真实时间算）。
+function segmentBucketForEvent(stream, event) {
+  const s = ensureStreamSegments(stream);
+  const key = event && event.segment_message_id != null ? String(event.segment_message_id) : "legacy-live";
+  if (!Object.prototype.hasOwnProperty.call(s.segments, key) || !Array.isArray(s.segments[key])) s.segments[key] = [];
+  if (!s.segmentOrder.includes(key)) s.segmentOrder.push(key);
+  if (key === "legacy-live") s.segments[key] = s.blocks;
+  return s.segments[key];
+}
+
+function mergePersistedAndLiveSegments(messages, stream) {
+  const s = ensureStreamSegments(stream);
+  const ordered = [...(Array.isArray(messages) ? messages : [])]
+    .sort((a, b) => Number(a.timeline_seq ?? a.id ?? 0) - Number(b.timeline_seq ?? b.id ?? 0));
+  const out = [];
+  const seen = new Set();
+  for (const msg of ordered) {
+    if (!msg || msg.id == null) continue;
+    const key = String(msg.id);
+    seen.add(key);
+    const bucket = s.segments[key];
+    const liveBlocks = Array.isArray(bucket) && bucket.length ? bucket : null;
+    out.push({ nodeKey: "m:" + key, messageId: msg.id, msg, liveBlocks, isLive: Boolean(liveBlocks), ts: msg.timeline_seq });
+  }
+  for (const rawKey of s.segmentOrder) {
+    const key = String(rawKey);
+    if (seen.has(key)) continue;
+    const bucket = s.segments[key];
+    if (Array.isArray(bucket) && bucket.length) {
+      out.push({ nodeKey: "m:" + key, messageId: key, msg: null, liveBlocks: bucket, isLive: true, ts: null });
+    }
+  }
+  return out;
+}
+
 function steerFingerprint(list) {
   return (Array.isArray(list) ? list : [])
     .map((item) => `${item.id}:${item.state || ""}`)
@@ -5225,14 +5242,8 @@ function steerFingerprint(list) {
 }
 
 function viewMessagesFingerprint(result, threadId) {
-  const pending = pendingSteerMessageIds(threadId);
-  const visible = {
-    ...result,
-    messages: (Array.isArray(result.messages) ? result.messages : []).filter((m) => !pending.has(String(m.id))),
-  };
-  return `${threadMessagesFingerprint(visible)}|q:${[...pending].sort().join(",")}`;
+  return `${threadMessagesFingerprint(result)}|seq:${(result.messages || []).map((m) => `${m.timeline_seq ?? m.id}:${m.segment_closed ? 1 : 0}:${m.steer_state || ""}`).join(",")}`;
 }
-
 function syncPostTurnMessagesToView(map) {
   const viewId = chatState.activeThreadId;
   for (const id of Object.keys(postTurnSyncTrack)) {
@@ -5280,76 +5291,49 @@ function syncPostTurnMessagesToView(map) {
   }
 }
 
-async function refreshThreadMessagesFromPostTurn(threadId) {
-  const notViewing = () => chatState.activeThreadId !== threadId || chatState.mode !== "thread";
-  if (notViewing()) return "skip";
-  if (chatState.streams[threadId]) return "skip";
-  let result;
-  try {
-    result = await api(`/api/chat/thread?id=${encodeURIComponent(threadId)}`);
-  } catch (error) {
-    return "defer";
-  }
-  if (notViewing()) return "skip";
-  if (chatState.streams[threadId]) return "skip";
+async function applyThreadHistoryResult(threadId, result) {
+  if (chatState.activeThreadId !== threadId || chatState.mode !== "thread") return "skip";
   const container = document.getElementById("chat-messages");
   if (!container) return "skip";
-  const fp = viewMessagesFingerprint(result, threadId);
-  if (container.dataset.messagesFingerprint === fp) return "ok";
-  // 用户正在消息流里划选文字时先别重建 DOM，下一轮再补
-  const sel = window.getSelection ? window.getSelection() : null;
-  if (sel && !sel.isCollapsed && sel.anchorNode && container.contains(sel.anchorNode)) {
-    return "defer";
-  }
-  const openDetails = [];
-  container.querySelectorAll("details").forEach((d, i) => { if (d.open) openDetails.push(i); });
-  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
-  const prevScrollTop = container.scrollTop;
   const thread = result.thread || chatState.activeThread;
+  const prevScrollTop = container.scrollTop;
+  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
   renderThreadMessageList(container, thread, result);
-  container.querySelectorAll("details").forEach((d, i) => {
-    if (openDetails.includes(i)) d.open = true;
-  });
+  keepTypingIndicatorLast();
   if (nearBottom) container.scrollTop = container.scrollHeight;
   else container.scrollTop = prevScrollTop;
   return "ok";
 }
 
-// 回合进行中重排消息流：把直播气泡摘下来 → 重排持久化消息 → 原样接回直播气泡。
-// 直播气泡不能重建（打字机动画与增量更新都挂在那个节点上），所以摘下来再接回去，
-// 保持同一个 DOM 身份。
-async function refreshThreadMessagesDuringStream(threadId) {
+async function refreshThreadMessagesFromPostTurn(threadId) {
+  if (chatState.activeThreadId !== threadId || chatState.mode !== "thread") return "skip";
+  let result;
+  try { result = await api(`/api/chat/thread?id=${encodeURIComponent(threadId)}`); }
+  catch (error) { return "defer"; }
   if (chatState.activeThreadId !== threadId || chatState.mode !== "thread") return "skip";
   const container = document.getElementById("chat-messages");
-  if (!container) return "skip";
+  if (container && container.dataset.messagesFingerprint === viewMessagesFingerprint(result, threadId)) return "ok";
+  return applyThreadHistoryResult(threadId, result);
+}
+
+
+async function refreshThreadMessagesDuringStream(threadId) {
+  if (chatState.activeThreadId !== threadId) return "skip";
+  return fetchThreadAndApply(threadId);
+}
+
+async function fetchThreadAndApply(threadId) {
   let result;
-  try {
-    result = await api(`/api/chat/thread?id=${encodeURIComponent(threadId)}`);
-  } catch (error) {
-    return "defer";
-  }
-  if (chatState.activeThreadId !== threadId || chatState.mode !== "thread") return "skip";
-  // 摘下直播期间临时插入的节点（直播气泡 / 打字指示 / 系统提示条 / 错误条）：
-  // 它们不在持久化消息里，重排后必须原样接回去，不能被重建冲掉。
-  // 白名单而不是「非消息节点都留」——视图分割线与压缩点提示也是非消息节点，
-  // 但它们由 renderThreadMessageList 重建，留着会变成两份。
-  const keep = [...container.children].filter((node) => {
-    if (node.dataset.liveStream === "1") return true;
-    return ["chat-typing", "chat-system-note", "chat-error"].some((cls) =>
-      node.classList.contains(cls)
-    );
-  });
-  for (const node of keep) node.remove();
-  const prevScrollTop = container.scrollTop;
-  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
-  const thread = result.thread || chatState.activeThread;
-  renderThreadMessageList(container, thread, result);
-  // 回合进行中的 checkpoint 行与直播气泡展示同一份内容，去重
-  if (keep.some((node) => node.dataset.liveStream === "1")) removeUnfinishedCheckpoint(container);
-  for (const node of keep) container.append(node);
-  if (nearBottom) container.scrollTop = container.scrollHeight;
-  else container.scrollTop = prevScrollTop;
-  return "ok";
+  try { result = await api(`/api/chat/thread?id=${encodeURIComponent(threadId)}`); }
+  catch (error) { return "defer"; }
+  return applyThreadHistoryResult(threadId, result);
+}
+const boundaryRefreshChains = new Map();
+function scheduleBoundaryRefresh(threadId) {
+  const prev = boundaryRefreshChains.get(threadId) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => fetchThreadAndApply(threadId));
+  boundaryRefreshChains.set(threadId, run);
+  run.finally(() => { if (boundaryRefreshChains.get(threadId) === run) boundaryRefreshChains.delete(threadId); });
 }
 
 // 侧栏条目上的「后台运行中」标记（增量改 DOM，不重建列表——重建会打断行内改名）
@@ -5910,35 +5894,17 @@ async function selectThread(threadId) {
   document.getElementById("chat-context").textContent =
     `${sourceLabel(thread.source)} · ${formatTime(thread.updated_at)}`;
   const container = document.getElementById("chat-messages");
-  container.replaceChildren();
+  if (container.dataset.threadId !== thread.id) container.replaceChildren();
   chatState.thoughtNode = null;
   chatState.stepsNode = null;
   document.getElementById("chat-approvals").replaceChildren();
   if (!chatState.steers) chatState.steers = {};
   chatState.steers[threadId] = Array.isArray(result.steers) ? result.steers : [];
   renderSteerQueue();
-  // 打开线程即轮询审批（此前只在发消息时启动——挂着审批的线程重开后
-  // 卡片永远不出现，正是 2026-12-08 事故里用户看不见审批的洞之一）
   startApprovalPolling(threadId);
-  const prevSpeaker = renderThreadMessageList(container, thread, result);
+  renderThreadMessageList(container, thread, result);
   container.scrollTop = container.scrollHeight;
-  // 该线程回合进行中：把累计的有序过程块（思考/工具/正文）接回视图，
-  // 后续流式事件从这里继续增量渲染。
-  const stream = chatState.streams[threadId];
-  if (stream) {
-    if (stream.blocks && stream.blocks.length) {
-      removeUnfinishedCheckpoint(container);
-      const bubble = makeAssistantBlocksNode(stream.blocks, {
-        streaming: true,
-        agent: thread.source,
-        showMeta: prevSpeaker !== thread.source,
-      });
-      container.append(bubble);
-    }
-    // 回合还在跑：状态条常驻（圈一直转 + 已运行时长），
-    // 切回线程时也要有——用户靠它判断「这轮没结束，会等」。
-    showTypingIndicator();
-  }
+  if (chatState.streams[threadId]) showTypingIndicator();
   syncComposerState();
   updateComposerPlaceholder();
   loadThreadConfig(thread).catch(() => {});
@@ -5948,83 +5914,106 @@ async function selectThread(threadId) {
 
 // 会话视图与本线程消息按时间归并混排渲染（selectThread 初开与回合外增量补显共用同一管线）
 function renderThreadMessageList(container, thread, result) {
+  const threadId = thread?.id || chatState.activeThreadId;
+  const stream = chatState.streams[threadId] || null;
   const underlay = Array.isArray(result.underlay) ? result.underlay : [];
-  const pending = pendingSteerMessageIds(thread.id);
-  const ownMessages = (Array.isArray(result.messages) ? result.messages : [])
-    .filter((m) => !pending.has(String(m.id)))
-    .sort(compareMessageTime);
-  // 顺序按真实时间排（见 compareMessageTime）：插话落在它发出的那一刻，
-  // 而不是被回合行的插入时刻挤到后面。underlay 属于本线程之前的会话视图，
-  // 固定排在最前并以分割线隔开。
-  const merged = [
-    ...underlay.map((item) => ({ ...item, kind: "underlay", ts: item.timestamp || "" })),
-    ...ownMessages.map((item) => ({ ...item, kind: "own", ts: item.created_at || "" })),
-  ];
-  const frag = document.createDocumentFragment();
-  let dividerDone = !underlay.length;
-  let prevSpeaker = null;
-  let lastOwnUser = null;
-  for (const item of merged) {
-    if (item.kind === "underlay") {
-      const source = item.source || thread.source;
-      const node = makeMessageNode(item.role, markdownToHtml(item.text), {
-        agent: source,
-        showMeta: !(item.role === "assistant" && prevSpeaker === source),
-        ts: item.ts || "",
-      });
-      node.classList.add("is-underlay");
-      frag.append(node);
-      prevSpeaker = item.role === "assistant" ? source : "user";
-      continue;
-    }
-    if (!dividerDone) {
-      dividerDone = true;
-      frag.append(element("div", "chat-view-divider", t("overlay.divider")));
-      prevSpeaker = null;
-    }
-    if (item.role === "system" && String(item.text || "").startsWith("[compaction-point]")) {
-      frag.append(makeCompactionNoteNode(item));
-      prevSpeaker = null;
-      continue;
-    }
-    const showMeta = !(item.role === "assistant" && prevSpeaker === thread.source);
-    let node;
-    if (item.role === "assistant") {
-      const blocks = normalizeMessageBlocks(item);
-      node = makeAssistantBlocksNode(blocks, {
-        agent: thread.source,
-        showMeta,
-        ts: item.ts || "",
-        durationMs: item.duration_ms,
-      });
-      // 回合进行中的 5s checkpoint 行（duration_ms 尚未写入）可能与直播气泡
-      // 展示同一份内容，打标记让直播气泡接管时移除，避免整段回复重复显示。
-      if (item.duration_ms == null) node.dataset.unfinishedCheckpoint = "1";
+  const specs = [];
+  underlay.forEach((item, i) => specs.push({ renderKey: "u:" + i, type: "underlay", item }));
+  if (underlay.length) specs.push({ renderKey: "underlay-divider", type: "divider" });
+  for (const d of mergePersistedAndLiveSegments(result.messages || [], stream)) {
+    const item = d.msg;
+    if (item && item.role === "system" && String(item.text || "").startsWith("[compaction-point]")) {
+      specs.push({ ...d, renderKey: "m:" + item.id, type: "compaction", item });
     } else {
-      node = makeMessageNode(item.role, markdownToHtml(item.text), {
-        agent: thread.source,
-        showMeta,
-        ts: item.ts || "",
-        steer: messageSteer(item),
-      });
-    }
-    const prevOwnUser = (item.role === "assistant" && lastOwnUser) ? { ...lastOwnUser } : null;
-    if (item.id) {
-      node.dataset.messageId = String(item.id);
-      node.append(messageActionRow(thread, item, prevOwnUser));
-    }
-    frag.append(node);
-    prevSpeaker = item.role === "assistant" ? thread.source : "user";
-    if (item.role === "user" && item.id) {
-      lastOwnUser = { id: item.id, text: item.text, attachments: item.attachments || [] };
-    }
-    if (item.attachments && item.attachments.length) {
-      renderMessageAttachments(node, item.attachments, { previewByUrl: true });
+      specs.push({ ...d, type: "message", item });
     }
   }
-  container.replaceChildren(frag);
-  container.dataset.threadId = thread.id;
-  container.dataset.messagesFingerprint = viewMessagesFingerprint(result, thread.id);
+
+  let prevSpeaker = null;
+  let lastOwnUser = null;
+  const prepared = specs.map((spec) => {
+    spec.renderKey = spec.renderKey || spec.nodeKey;
+    const item = spec.item;
+    let showMeta = true;
+    if (spec.type === "divider" || spec.type === "compaction") { prevSpeaker = null; }
+    else if (spec.type === "underlay") {
+      showMeta = !(item.role === "assistant" && prevSpeaker === (item.source || thread.source));
+      prevSpeaker = item.role === "assistant" ? (item.source || thread.source) : "user";
+    } else {
+      const role = item ? item.role : "assistant";
+      showMeta = !(role === "assistant" && prevSpeaker === thread.source);
+      spec.prevOwnUser = (role === "assistant" && lastOwnUser) ? { ...lastOwnUser } : null;
+      prevSpeaker = role === "assistant" ? thread.source : "user";
+      if (role === "user" && item?.id) lastOwnUser = { id: item.id, text: item.text, attachments: item.attachments || [] };
+    }
+    spec.showMeta = showMeta;
+    return spec;
+  });
+
+  const buildNode = (spec) => {
+    const item = spec.item;
+    let node;
+    if (spec.type === "underlay") {
+      const source = item.source || thread.source;
+      node = makeMessageNode(item.role, markdownToHtml(item.text), { agent: source, showMeta: spec.showMeta, ts: item.timestamp || "" });
+      node.classList.add("is-underlay");
+    } else if (spec.type === "divider") {
+      node = element("div", "chat-view-divider", t("overlay.divider"));
+    } else if (spec.type === "compaction") {
+      node = makeCompactionNoteNode(item);
+    } else if (item && item.role !== "assistant") {
+      node = makeMessageNode(item.role, markdownToHtml(item.text), { agent: thread.source, showMeta: spec.showMeta, ts: item.created_at || item.ts || "", steer: messageSteer(item) });
+    } else {
+      const blocks = spec.liveBlocks || (item ? normalizeMessageBlocks(item) : []);
+      node = makeAssistantBlocksNode(blocks, { streaming: spec.isLive, agent: thread.source, showMeta: spec.showMeta, ts: item?.created_at || "", durationMs: item?.duration_ms ?? null });
+    }
+    node.dataset.nodeKey = spec.renderKey;
+    if (spec.messageId != null) {
+      node.dataset.messageId = String(spec.messageId);
+      const seq = item?.timeline_seq ?? spec.ts;
+      if (seq != null) node.dataset.timelineSeq = String(seq);
+    }
+    if (item?.id && spec.type === "message") node.append(messageActionRow(thread, item, spec.prevOwnUser || null));
+    if (item?.attachments?.length && spec.type === "message") renderMessageAttachments(node, item.attachments, { previewByUrl: true });
+    return node;
+  };
+
+  const sigOf = (spec) => JSON.stringify([
+    spec.type, spec.showMeta, spec.item?.text || "", spec.item?.duration_ms ?? null, spec.item?.steer_state || "",
+    spec.prevOwnUser?.id || null, spec.isLive, spec.liveBlocks || (spec.item?.blocks || null),
+  ]);
+  const desiredNodes = prepared.map((spec) => {
+    const sig = sigOf(spec);
+    let node = [...container.children].find((el) => el.dataset.nodeKey === spec.renderKey);
+    if (!node) node = buildNode(spec);
+    else if (messageRenderSigs.get(node) !== sig) {
+      const host = spec.type === "message" && node.querySelector(".chat-msg-blocks");
+      const blocks = spec.liveBlocks || (spec.item ? normalizeMessageBlocks(spec.item) : []);
+      if (host && (spec.item ? spec.item.role === "assistant" : !spec.item)) {
+        renderBlocksInto(host, blocks, { streaming: spec.isLive });
+        node.classList.toggle("is-streaming", Boolean(spec.isLive));
+      } else {
+        node = buildNode(spec);
+      }
+    }
+    messageRenderSigs.set(node, sig);
+    return node;
+  });
+
+  const typing = container.querySelector(".chat-typing");
+  typing?.remove();
+  const keepKeys = new Set(prepared.map((s) => s.renderKey));
+  for (const child of [...container.children]) {
+    if (!child.dataset.nodeKey || !keepKeys.has(child.dataset.nodeKey)) child.remove();
+  }
+  let cursor = container.firstChild;
+  for (const node of desiredNodes) {
+    if (cursor === node) cursor = cursor.nextSibling;
+    else container.insertBefore(node, cursor);
+  }
+  if (typing) container.append(typing);
+  container.dataset.threadId = threadId;
+  container.dataset.messagesFingerprint = viewMessagesFingerprint(result, threadId);
   return prevSpeaker;
 }
 
@@ -7347,98 +7336,68 @@ function handleChatEvent(threadId, event) {
     }
     return;
   }
+  if (event.type === "segment_boundary") {
+    if (threadId) scheduleBoundaryRefresh(threadId);
+    return;
+  }
   const stream = chatState.streams[threadId];
   if (!stream) return;
-  if (!Array.isArray(stream.blocks)) stream.blocks = [];
+  ensureStreamSegments(stream);
   const displayed = chatState.activeThreadId === threadId;
   const container = document.getElementById("chat-messages");
-  // 回合没结束就保留「运行中」状态条：agent 安静时那圈要继续转，
-  // 用户看到圈就知道这轮还在跑（不再弹「无流式内容」那种像故障的提示）。
-  // 回合收束类事件不挂：那时状态条要撤掉。
   if (displayed && event.type !== "done" && event.type !== "error") showTypingIndicator();
   if (event.type === "title" && event.text) {
     if (displayed) document.getElementById("chat-title").textContent = event.text;
     loadChatThreads().catch(() => {});
     return;
   }
-  if (event.type === "system") {
-    appendStreamBlock(stream.blocks, event);
-    if (!displayed) {
-      showToast(systemNoteText(event));
-      return;
+
+  const patchBucketNode = (key, bucket) => {
+    if (!displayed || !container) return;
+    let node = [...container.querySelectorAll(".chat-msg[data-node-key]")].find((n) => n.dataset.nodeKey === "m:" + key);
+    const sig = JSON.stringify(bucket);
+    if (!node) {
+      const agent = chatState.activeThread?.source || chatState.threads.find((t) => t.id === threadId)?.source;
+      node = makeAssistantBlocksNode(bucket, { streaming: true, agent, showMeta: true });
+      node.dataset.nodeKey = "m:" + key;
+      if (key !== "legacy-live") { node.dataset.messageId = key; if (Number.isFinite(Number(key))) node.dataset.timelineSeq = String(event.timeline_seq ?? ""); }
+      messageRenderSigs.set(node, sig);
+      const typing = container.querySelector(".chat-typing");
+      if (typing) container.insertBefore(node, typing); else container.append(node);
+    } else if (messageRenderSigs.get(node) !== sig) {
+      const host = node.querySelector(".chat-msg-blocks");
+      if (host) renderBlocksInto(host, bucket, { streaming: true });
+      messageRenderSigs.set(node, sig);
     }
-    removeUnfinishedCheckpoint(container);
-    const bubble = liveStreamBubble(container);
-    if (bubble) {
-      const blocksHost = bubble.querySelector(".chat-msg-blocks");
-      if (blocksHost) renderBlocksInto(blocksHost, stream.blocks, { streaming: true });
-    } else {
-      const note = element("div", "chat-system-note", systemNoteText(event));
-      container.append(note);
-      if (displayed) keepTypingIndicatorLast();
-    }
+    keepTypingIndicatorLast();
     if (chatNearBottom()) container.scrollTop = container.scrollHeight;
+  };
+
+  if (event.type === "system" && event.segment_message_id == null) {
+    if (!displayed) { showToast(systemNoteText(event)); return; }
+    const note = element("div", "chat-system-note", systemNoteText(event));
+    container.append(note);
+    keepTypingIndicatorLast();
     return;
   }
-  if (event.type === "thought" || event.type === "tool" || event.type === "text") {
-    if (event.type === "thought" && event.text) stream.thinking += event.text;
-    if (event.type === "text" && event.text) {
-      if (event.replace) {
-        const boundary = stream.text.lastIndexOf("\n\n");
-        stream.text = boundary >= 0 ? stream.text.slice(0, boundary + 2) + event.text : event.text;
-      } else if (event.delta && stream.text) {
-        stream.text += event.text;
-      } else {
-        stream.text += (stream.text ? "\n\n" : "") + event.text;
-      }
-    }
-    appendStreamBlock(stream.blocks, event);
-    if (!displayed) return;
-    removeUnfinishedCheckpoint(container);
-    let bubble = liveStreamBubble(container);
-    if (!bubble) {
-      const thread = chatState.threads.find((item) => item.id === threadId);
-      bubble = makeAssistantBlocksNode(stream.blocks, {
-        streaming: true,
-        agent: thread ? thread.source : null,
-      });
-      container.append(bubble);
-      if (displayed) keepTypingIndicatorLast();
-    } else {
-      const blocksHost = bubble.querySelector(".chat-msg-blocks");
-      renderBlocksInto(blocksHost, stream.blocks, { streaming: true });
-    }
-    if (chatNearBottom()) container.scrollTop = container.scrollHeight;
+  if (event.type === "thought" || event.type === "tool" || event.type === "text" || event.type === "system") {
+    const bucket = segmentBucketForEvent(stream, event);
+    appendStreamBlock(bucket, event);
+    if (displayed) patchBucketNode(event.segment_message_id != null ? String(event.segment_message_id) : "legacy-live", bucket);
     return;
   }
   if (event.type === "error") {
     if (threadId) chatState.outcome[threadId] = "failed";
     if (displayed) {
-      const bubble = liveStreamBubble(container);
-      if (bubble) {
-        bubble.classList.remove("is-streaming");
-        delete bubble.dataset.liveStream;
-        const blocksHost = bubble.querySelector(".chat-msg-blocks");
-        if (blocksHost) renderBlocksInto(blocksHost, stream.blocks, { streaming: false });
-      }
       const note = element("div", "chat-error", event.text || t("chat.agent_error"));
       container.append(note);
       if (chatNearBottom()) container.scrollTop = container.scrollHeight;
-    } else {
-      showToast(event.text || t("chat.agent_error"));
-    }
+    } else showToast(event.text || t("chat.agent_error"));
+    return;
   }
   if (event.type === "done") {
     if (threadId) chatState.outcome[threadId] = event.cancelled ? "cancelled" : "completed";
-    if (displayed) {
-      const bubble = liveStreamBubble(container);
-      if (bubble) {
-        bubble.classList.remove("is-streaming");
-        delete bubble.dataset.liveStream;
-        const blocksHost = bubble.querySelector(".chat-msg-blocks");
-        if (blocksHost) renderBlocksInto(blocksHost, stream.blocks, { streaming: false });
-      }
-    }
+    if (displayed) container.querySelectorAll(".chat-msg.is-streaming").forEach((n) => n.classList.remove("is-streaming"));
   }
 }
 
@@ -7637,12 +7596,7 @@ async function sendPrompt() {
     showToast(t("chat.attachment_failed"));
     return;
   }
-  const bubble = makeMessageNode("user", markdownToHtml(prompt), {
-    ts: new Date().toISOString(),
-  });
-  renderMessageAttachments(bubble, attachmentsPayload.map((item) => ({ ...item, kind: item.kind })), { previewByUrl: false });
   const container = document.getElementById("chat-messages");
-  container.append(bubble);
   container.scrollTop = container.scrollHeight;
   input.value = "";
   releaseAttachments(chatState.attachments);
@@ -7669,6 +7623,7 @@ async function sendPrompt() {
     container.append(element("div", "chat-error", message));
     return;
   }
+  await refreshThreadMessagesFromPostTurn(threadId).catch(() => {});
   await consumeTaskStream(threadId);
 }
 
