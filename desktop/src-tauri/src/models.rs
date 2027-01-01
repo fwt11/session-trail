@@ -194,6 +194,36 @@ pub struct ChatMessage {
     pub steer_consumed_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub key: String,
+    pub thread_id: Option<String>,
+    pub native_session_id: Option<String>,
+    pub native: Option<ActivitySession>,
+    pub source: String,
+    pub origin: String,
+    pub title: String,
+    pub workdir: String,
+    pub project_root: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub hidden: bool,
+    pub pinned: bool,
+    pub emoji: Option<String>,
+    pub group_id: Option<String>,
+    pub additions: Option<i64>,
+    pub deletions: Option<i64>,
+    pub files_changed: Option<i64>,
+    pub approvals_pending: i64,
+    pub is_running: bool,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub last_turn_outcome: Option<String>,
+    #[serde(default)]
+    pub attention_reasons: Vec<String>,
+}
+
 /// models.SessionFilter
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionFilter {

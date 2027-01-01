@@ -1176,6 +1176,49 @@ impl Store {
     }
 
     /// store.append_chat_message；返回消息 id（cursor.lastrowid）。
+    pub fn set_conversation_hidden(
+        &self,
+        thread_id: Option<&str>,
+        native_key: Option<(&str, &str)>,
+        hidden: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        if let Some(id) = thread_id {
+            transaction.execute("UPDATE chat_threads SET hidden=? WHERE id=?", rusqlite::params![hidden, id])?;
+        }
+        if let Some((source, session_id)) = native_key {
+            transaction.execute(
+                "INSERT INTO session_overlays (source, session_id, title_override, hidden, group_id, updated_at) \
+                 VALUES (?, ?, NULL, ?, NULL, ?) ON CONFLICT(source, session_id) DO UPDATE SET hidden=excluded.hidden, updated_at=excluded.updated_at",
+                rusqlite::params![source, session_id, hidden, utc_now()],
+            )?;
+        }
+        transaction.commit()
+    }
+
+    pub fn rename_conversation(
+        &self,
+        thread_id: Option<&str>,
+        native_key: Option<(&str, &str)>,
+        title: &str,
+        now: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        if let Some(id) = thread_id {
+            transaction.execute("UPDATE chat_threads SET title=?, updated_at=? WHERE id=?", rusqlite::params![title, now, id])?;
+        }
+        if let Some((source, session_id)) = native_key {
+            transaction.execute(
+                "INSERT INTO session_overlays (source, session_id, title_override, hidden, group_id, updated_at) \
+                 VALUES (?, ?, ?, 0, NULL, ?) ON CONFLICT(source, session_id) DO UPDATE SET title_override=excluded.title_override, updated_at=excluded.updated_at",
+                rusqlite::params![source, session_id, title, now],
+            )?;
+        }
+        transaction.commit()
+    }
+
     pub fn append_chat_message(
         &self,
         thread_id: &str,
@@ -2766,4 +2809,36 @@ mod linked_filter_tests {
             "打开老库时应清理残留的空 acp_session_id"
         );
     }
+
+    #[test]
+    fn conversation_hidden_and_rename_sync_both_stores_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("index.sqlite")).unwrap();
+        let th = serde_json::from_value::<crate::models::ChatThread>(serde_json::json!({
+            "id":"ct1","source":"kimi-code","title":"旧线程名","workdir":"/repo",
+            "created_at":"2026-01-01T00:00:00+00:00","updated_at":"2026-01-01T00:00:00+00:00","acp_session_id":"ns1"
+        })).unwrap();
+        store.create_thread(&th).unwrap();
+        let s1: crate::models::ActivitySession = serde_json::from_value(serde_json::json!({
+            "source":"kimi-code","session_id":"ns1","workdir":"/repo","workdir_normalized":"/repo",
+            "updated_at":"2026-01-02T00:00:00+00:00","title":"原生旧名"
+        })).unwrap();
+        store.replace_source("kimi-code", &[s1], Some("fp"), "2026-01-02T00:00:00+00:00").unwrap();
+        {
+            let conn = store.connection.lock().unwrap();
+            conn.execute("INSERT INTO session_overlays (source,session_id,title_override,hidden,group_id,updated_at) VALUES ('kimi-code','ns1',NULL,0,'grp-keep','t') ON CONFLICT(source,session_id) DO UPDATE SET group_id='grp-keep'", []).unwrap();
+        }
+        store.set_conversation_hidden(Some("ct1"), Some(("kimi-code", "ns1")), true).unwrap();
+        assert!(store.list_threads(100).unwrap().iter().all(|t| t.id != "ct1"));
+        assert_eq!(store.list_sessions(&SessionFilter { hidden: Some(true), limit: 50, ..Default::default() }).unwrap().len(), 1);
+        store.set_conversation_hidden(Some("ct1"), Some(("kimi-code", "ns1")), false).unwrap();
+        assert!(store.list_threads(100).unwrap().iter().any(|t| t.id == "ct1"));
+        assert!(store.list_sessions(&SessionFilter { hidden: Some(false), limit: 50, ..Default::default() }).unwrap().iter().any(|s| s.session_id == "ns1"));
+        store.rename_conversation(Some("ct1"), Some(("kimi-code", "ns1")), "统一新名", "2026-01-03T00:00:00+00:00").unwrap();
+        assert_eq!(store.get_thread("ct1").unwrap().unwrap().title, "统一新名");
+        let got = store.get_session("kimi-code", "ns1").unwrap().unwrap();
+        assert_eq!(got.title.as_deref(), Some("统一新名"));
+        assert_eq!(got.group_id.as_deref(), Some("grp-keep"));
+    }
+
 }

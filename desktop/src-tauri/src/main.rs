@@ -9,6 +9,7 @@ mod agent_index;
 mod app;
 mod chat;
 mod content;
+mod conversations;
 mod handoff;
 mod launcher;
 mod logging;
