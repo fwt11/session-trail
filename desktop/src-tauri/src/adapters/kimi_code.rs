@@ -201,7 +201,7 @@ impl Adapter for KimiCodeAdapter {
                 continue;
             }
             let title = state_field("title").and_then(|value| match value {
-                Value::String(text) if !text.is_empty() => Some(text),
+                Value::String(text) if !text.is_empty() && !crate::conversations::is_injected_context_title(&text) => Some(text),
                 Value::String(_) => None,
                 other if !other.is_null() => Some(other.to_string()),
                 _ => None,
@@ -597,5 +597,22 @@ mod tests {
         let fingerprint = result.fingerprint.unwrap();
         let second = adapter.scan(Some(&fingerprint), "now2").expect("unchanged rescan must succeed");
         assert!(!second.changed);
+    }
+
+    #[test]
+    fn injected_context_title_rejected_by_kimi_adapter() {
+        let home = tempfile::tempdir().unwrap();
+        let adapter = KimiCodeAdapter::new(home.path());
+        let session_dir = home.path().join(".kimi-code/sessions/wm_injected");
+        write_lines(&adapter.index_path(), &[serde_json::json!({"sessionId":"wm_injected","sessionDir":"sessions/wm_injected","workDir":"/home/u/proj"}).to_string()]);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(&session_dir.join("state.json"), serde_json::json!({
+            "id":"wm_injected","cwd":"/home/u/proj","title":"（系统说明：以下是本机提供的项目记忆）",
+            "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T01:00:00Z"
+        }).to_string()).unwrap();
+        let result = adapter.scan(None, "now").unwrap();
+        assert_eq!(result.sessions.len(), 1);
+        assert_eq!(result.sessions[0].title, None);
+        assert_eq!(result.sessions[0].title_source, "fallback");
     }
 }

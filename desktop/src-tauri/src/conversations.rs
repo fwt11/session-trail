@@ -1,4 +1,8 @@
-use crate::models::{ActivitySession, ChatThread, ConversationSummary};
+use crate::chat::manager::ChatManager;
+use crate::models::{ActivitySession, ChatThread, ConversationSummary, SessionFilter};
+use crate::store::Store;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationKey {
@@ -158,6 +162,109 @@ pub fn merge_conversations(threads: Vec<ThreadCandidate>, natives: Vec<NativeCan
     }
     out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at)).then_with(|| a.key.cmp(&b.key)));
     out
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversationQuery {
+    pub project: Option<String>,
+    pub origin: String,
+    pub hidden: bool,
+    pub source: Option<String>,
+    pub sources: Vec<String>,
+    pub workdir: Option<String>,
+    pub group: Option<String>,
+    pub query: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub attention_only: bool,
+    pub running_only: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+pub(crate) fn path_within(child: &str, root: &str) -> bool {
+    if child.trim().is_empty() || root.trim().is_empty() { return false; }
+    let child_c: Vec<_> = Path::new(child).components().collect();
+    let root_c: Vec<_> = Path::new(root).components().collect();
+    child_c.starts_with(&root_c)
+}
+
+pub fn collect_conversation_summaries(store: &Store, chat: &ChatManager) -> Vec<ConversationSummary> {
+    let visible_threads = chat.list_threads(None).unwrap_or_default();
+    let hidden_threads = chat.list_threads(Some(true)).unwrap_or_default();
+    let mut seen_threads = HashSet::new();
+    let mut all_threads = Vec::new();
+    for t in visible_threads { if seen_threads.insert(t.id.clone()) { all_threads.push((t, false)); } }
+    for t in hidden_threads { if seen_threads.insert(t.id.clone()) { all_threads.push((t, true)); } }
+
+    let filter_for = |hidden: bool| SessionFilter {
+        hidden: Some(hidden), limit: 1_000_000, offset: 0, exclude_linked_threads: false, ..Default::default()
+    };
+    let visible_native = store.list_sessions(&filter_for(false)).unwrap_or_default();
+    let hidden_native = store.list_sessions(&filter_for(true)).unwrap_or_default();
+
+    let manual_roots = crate::projects::load_manual_roots(store).unwrap_or_default();
+    let hidden_roots = crate::projects::load_hidden_roots(store).unwrap_or_default();
+    let home_norm = crate::projects::home_normalized();
+    let mut git_cache: HashMap<String, Option<String>> = HashMap::new();
+    let root_of = |wd: &str, cache: &mut HashMap<String, Option<String>>| {
+        crate::projects::resolve_project_root_filtered(wd, &home_norm, &manual_roots, &hidden_roots, cache)
+    };
+
+    let mut thread_lookup = HashMap::new();
+    let thread_candidates = all_threads.into_iter().map(|(t, hidden)| {
+        let root = root_of(&t.workdir, &mut git_cache);
+        thread_lookup.insert(t.id.clone(), t.clone());
+        ThreadCandidate { thread: t, project_root: root, hidden }
+    }).collect();
+    let mut native_candidates = Vec::new();
+    for s in visible_native { let root = root_of(&s.workdir, &mut git_cache); native_candidates.push(NativeCandidate { session: s, project_root: root, hidden: false }); }
+    for s in hidden_native { let root = root_of(&s.workdir, &mut git_cache); native_candidates.push(NativeCandidate { session: s, project_root: root, hidden: true }); }
+
+    let approvals = store.pending_approval_counts().unwrap_or_default();
+    let mut summaries = merge_conversations(thread_candidates, native_candidates);
+    for item in &mut summaries {
+        if let Some(tid) = item.thread_id.as_deref() {
+            item.approvals_pending = approvals.get(tid).copied().unwrap_or(0);
+            item.is_running = chat.active_task_id_for(tid).is_some();
+        }
+    }
+    summaries
+}
+
+pub fn filter_conversations(all: Vec<ConversationSummary>, q: &ConversationQuery) -> (Vec<ConversationSummary>, usize) {
+    let query_lower = q.query.as_deref().map(|s| s.to_lowercase()).filter(|s| !s.is_empty());
+    let filtered: Vec<ConversationSummary> = all.into_iter().filter(|item| {
+        if item.hidden != q.hidden { return false; }
+        if let Some(p) = q.project.as_deref() {
+            if p == "none" { if item.project_root.is_some() { return false; } }
+            else if item.project_root.as_deref() != Some(p) { return false; }
+        }
+        if q.origin != "all" && item.origin != q.origin { return false; }
+        if let Some(src) = q.source.as_deref() { if item.source != src { return false; } }
+        if !q.sources.is_empty() && !q.sources.iter().any(|s| s == &item.source) { return false; }
+        if let Some(wd) = q.workdir.as_deref() { if !path_within(&item.workdir, wd) { return false; } }
+        if let Some(group) = q.group.as_deref() {
+            if group == "none" { if item.group_id.is_some() { return false; } }
+            else if item.group_id.as_deref() != Some(group) { return false; }
+        }
+        if let Some(ql) = &query_lower {
+            if !item.title.to_lowercase().contains(ql) && !item.workdir.to_lowercase().contains(ql) { return false; }
+        }
+        if let Some(since) = q.since.as_deref() { if item.updated_at.as_str() < since { return false; } }
+        if let Some(until) = q.until.as_deref() { if item.updated_at.as_str() >= until { return false; } }
+        if q.running_only && !item.is_running { return false; }
+        if q.attention_only {
+            let actionable = item.attention_reasons.iter().any(|r| matches!(r.as_str(), "approval" | "failed" | "unread"));
+            if !actionable { return false; }
+        }
+        true
+    }).collect();
+    let total = filtered.len();
+    // project_root 是派生值：内存过滤后切片只减少传输与 DOM，不宣称 SQL 分页。
+    let start = q.offset.min(total);
+    let end = start.saturating_add(q.limit).min(total);
+    (filtered[start..end].to_vec(), total)
 }
 
 #[cfg(test)]

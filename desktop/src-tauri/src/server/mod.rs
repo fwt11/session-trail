@@ -11,6 +11,7 @@
 pub mod api;
 pub mod auth;
 pub mod chat_api;
+pub mod conversations_api;
 pub mod embed;
 pub mod projects_api;
 
@@ -141,6 +142,9 @@ fn router(state: SharedState) -> Router {
     Router::new()
         .route("/api/chat/capabilities", get(chat_api::chat_capabilities_real))
         .route("/api/chat/threads", get(chat_api::chat_threads))
+        .route("/api/conversations", get(conversations_api::list_conversations))
+        .route("/api/conversations/hide", post(conversations_api::hide_conversation))
+        .route("/api/conversations/rename", post(conversations_api::rename_conversation))
         .route("/api/chat/thread", get(chat_api::chat_thread))
         .route("/api/chat/new", post(chat_api::chat_new))
         .route("/api/chat/send", post(chat_api::chat_send).layer(axum::extract::DefaultBodyLimit::max(15 * 1024 * 1024)))
@@ -3156,6 +3160,88 @@ for line in sys.stdin:
             body["threads"][0]["project_root"].is_null(),
             "project_root 字段仍须存在：{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn conversations_api_dedupes_and_hides_renames_atomically() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let repo = home.path().join("repo");
+        let repo2 = home.path().join("repo2");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(&repo2).unwrap();
+        let repo_s = repo.to_string_lossy().to_string();
+        let th: crate::models::ChatThread = serde_json::from_value(serde_json::json!({
+            "id":"t-linked","source":"kimi-code","title":"（系统说明：以下是本机…","workdir":format!("{}/sub", repo_s),
+            "created_at":"2026-01-01T00:00:00+00:00","updated_at":"2026-01-01T00:00:00+00:00","acp_session_id":"n1"
+        })).unwrap();
+        rt.store.create_thread(&th).unwrap();
+        let mut s1 = proj_test_session("n1", &format!("{}/sub", repo_s));
+        s1.title = Some("正常原生标题".into());
+        let s2 = proj_test_session("n2", &format!("{}/only-native", repo_s));
+        let s3 = proj_test_session("n3", &repo2.to_string_lossy());
+        rt.store.replace_source("kimi-code", &[s1, s2, s3], Some("fp"), "2026-01-03T00:00:00+00:00").unwrap();
+        let c = HttpClient::new(rt.clone()).await;
+        let (st, _) = c.post("/api/projects/add", serde_json::json!({"path": repo_s})).await;
+        assert_eq!(st, 200);
+
+        let (st, body) = c.get(&format!("/api/conversations?project={}", enc(&repo_s))).await;
+        assert_eq!(st, 200, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.iter().filter(|i| i["thread_id"].as_str() == Some("t-linked")).count(), 1, "{body}");
+        let linked = items.iter().find(|i| i["thread_id"].as_str() == Some("t-linked")).unwrap();
+        assert_eq!(linked["native_session_id"].as_str(), Some("n1"));
+        assert_eq!(linked["origin"].as_str(), Some("app"));
+        assert_eq!(linked["title"].as_str(), Some("正常原生标题"));
+        assert!(!items.iter().any(|i| i["native_session_id"].as_str() == Some("n1") && i["thread_id"].is_null()));
+        let (_, native_only) = c.get(&format!("/api/conversations?project={}&origin=native", enc(&repo_s))).await;
+        assert!(native_only["items"].as_array().unwrap().iter().all(|i| i["thread_id"].is_null()));
+
+        let (st, _) = c.post("/api/conversations/hide", serde_json::json!({"key":"thread:t-linked","hidden":true})).await;
+        assert_eq!(st, 200);
+        let (_, visible) = c.get(&format!("/api/conversations?project={}", enc(&repo_s))).await;
+        assert!(!visible["items"].as_array().unwrap().iter().any(|i| i["key"] == "thread:t-linked"));
+        let (_, hid) = c.get("/api/conversations?hidden=true").await;
+        let hid_items = hid["items"].as_array().unwrap();
+        let found = hid_items.iter().find(|i| i["key"] == "thread:t-linked").unwrap();
+        assert_eq!(found["native_session_id"].as_str(), Some("n1"));
+
+        // 恢复后模拟旧库单边隐藏（只隐藏 thread，native 仍可见）：统一列表也不能“复活”
+        c.post("/api/conversations/hide", serde_json::json!({"key":"thread:t-linked","hidden":false})).await;
+        let (st, _) = c.post("/api/chat/threads/hide", serde_json::json!({"thread_id":"t-linked","hidden":true})).await;
+        assert_eq!(st, 200);
+        let (_, vis2) = c.get(&format!("/api/conversations?project={}", enc(&repo_s))).await;
+        assert!(!vis2["items"].as_array().unwrap().iter().any(|i| i["key"] == "thread:t-linked"), "单边隐藏不得复活: {vis2}");
+        let (_, hid2) = c.get("/api/conversations?hidden=true").await;
+        assert!(hid2["items"].as_array().unwrap().iter().any(|i| i["key"] == "thread:t-linked"));
+        c.post("/api/conversations/hide", serde_json::json!({"key":"thread:t-linked","hidden":false})).await;
+        assert!(rt.store.list_sessions(&crate::models::SessionFilter { hidden: Some(false), limit: 100, ..Default::default() }).unwrap().iter().any(|s| s.session_id == "n1"));
+
+        let (st, _) = c.post("/api/conversations/rename", serde_json::json!({"key":"thread:t-linked","title":"统一新名"})).await;
+        assert_eq!(st, 200);
+        assert_eq!(rt.store.get_thread("t-linked").unwrap().unwrap().title, "统一新名");
+        assert_eq!(rt.store.get_session("kimi-code", "n1").unwrap().unwrap().title.as_deref(), Some("统一新名"));
+        let (st, _) = c.post("/api/conversations/rename", serde_json::json!({"key":"thread:t-linked","title":""})).await;
+        assert_eq!(st, 400);
+        let (st, _) = c.post("/api/conversations/rename", serde_json::json!({"key":"thread:missing","title":"x"})).await;
+        assert_eq!(st, 409);
+        assert_eq!(body_of_code(&c, "POST", "/api/conversations/rename", serde_json::json!({"key":"thread:missing","title":"x"})).await, "conversation_not_found");
+
+        // native-only 键与 workdir 边界、分页 total
+        c.post("/api/conversations/rename", serde_json::json!({"key":"native:kimi-code:n2","title":"原生改名"})).await;
+        assert_eq!(rt.store.get_session("kimi-code", "n2").unwrap().unwrap().title.as_deref(), Some("原生改名"));
+        let (_, bound) = c.get(&format!("/api/conversations?workdir={}", enc(&repo_s))).await;
+        assert!(bound["items"].as_array().unwrap().iter().all(|i| i["workdir"].as_str().unwrap() != repo2.to_string_lossy()));
+        let (_, page1) = c.get("/api/conversations?limit=1").await;
+        assert_eq!(page1["items"].as_array().unwrap().len(), 1);
+        assert!(page1["total"].as_i64().unwrap() > 1 && page1["has_more"].as_bool().unwrap());
+    }
+
+    async fn body_of_code(c: &HttpClient, method: &str, path: &str, body: serde_json::Value) -> String {
+        let raw = c.raw(method, path, Some(&body.to_string()), true, true).await;
+        let (_, value) = HttpClient::parse(&raw);
+        value["code"].as_str().unwrap_or("").to_string()
     }
 }
 
