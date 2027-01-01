@@ -2275,7 +2275,9 @@ for line in sys.stdin:
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (_, s_c) = c.get(&format!("/api/chat/steers?thread_id={tid_c}")).await;
         assert_eq!(s_c["steers"].as_array().unwrap().len(), 0, "并发 prompt 回应后卡片撤下");
-        assert!(full_c["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains("CLAUDE_MAIN_DONE")));
+        assert!(full_c["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains("FOLLOWUP:CLAUDE_STEER_BODY")));
+        let full_main = thread_has_assistant_text(&c, &tid_c, "CLAUDE_MAIN_DONE").await.expect("claude 主回合回复随后落库");
+        assert!(full_main["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant" && m["text"].as_str().unwrap_or("").contains("CLAUDE_MAIN_DONE")));
 
         // 2) kimi-code：不支持并发 → 本地多条排队，主回合结束后合并为新回合且用户消息不重复落库
         let proj_kimi = base.path().join("proj-kimi");
@@ -2292,15 +2294,14 @@ for line in sys.stdin:
             .filter_map(|s| s["message_id"].as_i64())
             .collect();
         assert_eq!(queued_ids.len(), 2, "排队项应带落库 message_id 供用户消息去重: {body}");
+        let q0 = rt.store.get_chat_message(queued_ids[0]).unwrap().unwrap();
+        let q1 = rt.store.get_chat_message(queued_ids[1]).unwrap().unwrap();
+        assert_eq!(q0.text, "KIMI_QUEUE_A");
+        assert_eq!(q1.text, "KIMI_QUEUE_B");
+        assert_eq!(q0.timeline_seq, None);
+        assert_eq!(q1.timeline_seq, None);
         let (_, detail_k0) = c.get(&format!("/api/chat/thread?id={tid_k}")).await;
-        let by_id: std::collections::HashMap<i64, &serde_json::Value> = detail_k0["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|m| m["id"].as_i64().map(|id| (id, m)))
-            .collect();
-        assert_eq!(by_id[&queued_ids[0]]["text"], "KIMI_QUEUE_A");
-        assert_eq!(by_id[&queued_ids[1]]["text"], "KIMI_QUEUE_B");
+        assert!(!detail_k0["messages"].as_array().unwrap().iter().any(|m| m["id"].as_i64() == Some(queued_ids[0])), "未下发插话只应在投递队列，不进主历史");
 
         let full_k = thread_has_assistant_text(&c, &tid_k, "FOLLOWUP:KIMI_QUEUE_A").await.expect("本地排队自动发出并回复");
         // 等二轮收束落盘完
@@ -2383,10 +2384,11 @@ for line in sys.stdin:
             !msgs.iter().any(|m| m["text"] == "RECALL_ME_A"),
             "撤回的消息不应残留在历史里: {msgs:?}"
         );
-        assert!(
-            msgs.iter().any(|m| m["text"] == "KEEP_ME_B"),
-            "未撤回的那条用户行应保留: {msgs:?}"
-        );
+        let keep_message_id = left[0]["message_id"].as_i64().unwrap();
+        assert!(rt.store.get_chat_message(target_message_id).unwrap().is_none(), "撤回目标行在库中也要删掉");
+        let kept_row = rt.store.get_chat_message(keep_message_id).unwrap().expect("未撤回的那条用户行在库中保留");
+        assert_eq!(kept_row.text, "KEEP_ME_B");
+        assert_eq!(kept_row.timeline_seq, None, "未撤回项仍在本地排队时保持未下发（不进主历史）");
 
         // 撤回不存在的 steer → 409 + 稳定错误码
         let (status, missing) = c
