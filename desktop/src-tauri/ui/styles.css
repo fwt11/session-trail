@@ -2433,3 +2433,14 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 }
 .chat-protocol-note, .chat-typing-quiet { color: var(--muted); font-size: calc(11px * var(--font-scale)); }
 .chat-protocol-note:empty, .chat-typing-quiet:empty { display: none; }
+
+.chat-sidebar .project-item { display: grid; grid-template-columns: 20px 20px minmax(0, 1fr) auto; column-gap: 6px; align-items: center; }
+.chat-sidebar .project-item .project-chevron { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; }
+.chat-sidebar .project-item .project-chevron:hover { background: var(--hover-line); color: var(--ink); }
+.chat-sidebar .project-item .project-chevron-spacer { display: inline-block; width: 20px; height: 20px; }
+.chat-sidebar .project-item .row-menu-btn { align-self: center; }
+.chat-sidebar .project-item .project-mark { margin: 0; }
+/* 实测 margin-left 26 时子图标仅比父 folder 右缘 +3px；28 时 +5px，满足 ≥4px 树层级 */
+.chat-sidebar .project-children { margin: 2px 0 4px 28px; padding-left: 0; }
+.project-meta-config { display: inline-flex; align-items: center; gap: 6px; }
+.project-meta-config select { max-width: 140px; }

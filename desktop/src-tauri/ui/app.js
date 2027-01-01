@@ -3730,6 +3730,43 @@ function projectDisplayName(root) {
   return tail || root || "";
 }
 
+function projectMenuEntries(project, { includeOpenActions = true } = {}) {
+  if (!project) return [];
+  const root = project.root_path;
+  const manage = [
+    {
+      label: project.pinned ? t("project.unpin") : t("project.pin"),
+      run: () => updateProjectMeta(root, { pinned: !project.pinned }).catch(() => {}),
+    },
+    { label: t("project.rename"), run: () => openProjectNameDialog(project) },
+    {
+      label: project.archived ? t("project.unarchive") : t("project.archive"),
+      run: () => {
+        if (project.archived) updateProjectMeta(root, { archived: false }).catch(() => {});
+        else archiveProjectByRoot(root).catch(() => {});
+      },
+    },
+    { label: t("project.delete_project"), run: () => deleteProjectByRoot(root, project.name).catch(() => {}) },
+  ];
+  if (!includeOpenActions) return manage;
+  return [
+    { label: t("project.open_in_fm"), run: () => openProjectDirInFileManager(root).catch(() => {}) },
+    manage[0],
+    manage[1],
+    { label: t("project.new_worktree"), run: () => openNewWorktreeDialog(root).catch(() => {}) },
+    manage[2],
+    manage[3],
+  ];
+}
+
+function worktreeMenuEntries(parent, wt) {
+  return [
+    { label: t("chat.new"), run: () => startNewThreadInProject(wt.root_path) },
+    { label: t("project.open_in_fm"), run: () => openProjectDirInFileManager(wt.root_path).catch(() => {}) },
+    { label: t("project.remove_worktree"), run: () => removeWorktreeFlow(parent.root_path, wt.root_path).catch(() => {}) },
+  ];
+}
+
 function makeProjectSidebarItem(opts) {
   const item = element("div", "thread-item project-item" + (opts.isInbox ? " is-inbox" : ""));
   item.tabIndex = 0;
@@ -3755,35 +3792,36 @@ function makeProjectSidebarItem(opts) {
     body.append(pathLine);
   }
   if (badges.children.length) body.append(badges);
-  const markIcon = opts.isInbox ? "inbox" : opts.expandable && !opts.collapsed ? "folder-open" : "folder";
-  const projectMark = element(opts.expandable ? "button" : "span", "project-mark");
-  projectMark.append(iconNode(markIcon));
+
+  // 固定四列网格：chevron → folder → 标题 body → ⋯ 菜单。点击区互不抢事件。
+  let chevronEl;
   if (opts.expandable) {
-    projectMark.type = "button";
+    chevronEl = element("button", "project-chevron");
+    chevronEl.type = "button";
     const toggleLabel = t(opts.collapsed ? "project.expand_worktrees" : "project.collapse_worktrees");
-    projectMark.title = toggleLabel;
-    projectMark.setAttribute("aria-label", toggleLabel);
-    projectMark.setAttribute("aria-expanded", String(!opts.collapsed));
-    projectMark.addEventListener("click", (event) => {
+    chevronEl.title = toggleLabel;
+    chevronEl.setAttribute("aria-label", toggleLabel);
+    chevronEl.setAttribute("aria-expanded", String(!opts.collapsed));
+    chevronEl.append(iconNode(opts.collapsed ? "chevron-right" : "chevron-down"));
+    chevronEl.addEventListener("click", (event) => {
       event.stopPropagation();
       projectState.treeCollapsed[opts.root] = !projectState.treeCollapsed[opts.root];
       renderThreadList();
     });
+  } else {
+    chevronEl = element("span", "project-chevron-spacer");
+    chevronEl.setAttribute("aria-hidden", "true");
   }
-  item.append(projectMark, body);
+  const markIcon = opts.isInbox ? "inbox" : opts.expandable && !opts.collapsed ? "folder-open" : "folder";
+  const projectMark = element("span", "project-mark project-folder-mark");
+  projectMark.append(iconNode(markIcon));
+
+  const sideMenu = opts.project
+    ? makeRowMenuButton(() => projectMenuEntries(opts.project), t("session.actions"))
+    : element("span", "project-side-spacer");
+  item.append(chevronEl, projectMark, body, sideMenu);
+
   const open = () => openProject(opts.root).catch(() => {});
-  if (opts.project) {
-    const side = element("span", "project-row-side");
-    const delBtn = element("button", "chip-toggle row-delete-btn project-row-del", t("project.delete_item"));
-    delBtn.type = "button";
-    delBtn.title = t("project.delete_project");
-    delBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      deleteProjectByRoot(opts.project.root_path, opts.project.name).catch(() => {});
-    });
-    side.append(delBtn);
-    item.append(side);
-  }
   item.addEventListener("click", (event) => {
     if (event.target.closest("button")) return;
     open();
@@ -3806,7 +3844,9 @@ function makeWorktreeChildItem(parent, wt) {
   row.dataset.projectRoot = wt.root_path;
   row.dataset.worktreeChild = "1";
   if (wt.last_activity_at) row.title = t("project.last_active", { time: formatFullTime(wt.last_activity_at) });
-  const mark = element("span", "project-wt-mark");
+  const spacer = element("span", "project-chevron-spacer");
+  spacer.setAttribute("aria-hidden", "true");
+  const mark = element("span", "project-wt-mark project-wt-icon");
   mark.append(iconNode("git-branch"));
   const body = element("span", "thread-body");
   const label = worktreeBranchLabel(wt);
@@ -3817,18 +3857,8 @@ function makeWorktreeChildItem(parent, wt) {
   if (wt.approvals_pending > 0) badges.append(element("span", "project-badge-approval", t("chat.approvals_pending_badge", { n: wt.approvals_pending })));
   if (wt.background_count > 0) badges.append(element("span", "project-badge-bg", t("chat.background_badge")));
   if (badges.children.length) body.append(badges);
-  row.append(mark, body);
-
-  const side = element("span", "project-row-side");
-  const rmBtn = element("button", "chip-toggle row-delete-btn project-row-del", t("project.delete_item"));
-  rmBtn.type = "button";
-  rmBtn.title = t("project.remove_worktree");
-  rmBtn.addEventListener("click", (event) => {
-    event.stopPropagation();
-    removeWorktreeFlow(parent.root_path, wt.root_path).catch(() => {});
-  });
-  side.append(rmBtn);
-  row.append(side);
+  const menuBtn = makeRowMenuButton(() => worktreeMenuEntries(parent, wt), t("session.actions"));
+  row.append(spacer, mark, body, menuBtn);
 
   const open = () => openProject(wt.root_path).catch(() => {});
   row.addEventListener("click", (event) => {
@@ -3845,11 +3875,7 @@ function makeWorktreeChildItem(parent, wt) {
   row.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openThreadMenu(event.clientX, event.clientY, [
-      { label: t("chat.new"), run: () => startNewThreadInProject(wt.root_path) },
-      { label: t("project.open_in_fm"), run: () => openProjectDirInFileManager(wt.root_path).catch(() => {}) },
-      { label: t("project.remove_worktree"), run: () => removeWorktreeFlow(parent.root_path, wt.root_path).catch(() => {}) },
-    ]);
+    openThreadMenu(event.clientX, event.clientY, worktreeMenuEntries(parent, wt));
   });
   return row;
 }
@@ -3983,33 +4009,10 @@ function renderProjectSidebarList() {
 }
 
 function attachProjectContextMenu(item, project) {
-  const entries = () => [
-    {
-      label: t("project.open_in_fm"),
-      run: () => openProjectDirInFileManager(project.root_path).catch(() => {}),
-    },
-    {
-      label: project.pinned ? t("project.unpin") : t("project.pin"),
-      run: () => updateProjectMeta(project.root_path, { pinned: !project.pinned }).catch(() => {}),
-    },
-    { label: t("project.rename"), run: () => openProjectNameDialog(project) },
-    {
-      label: t("project.new_worktree"),
-      run: () => openNewWorktreeDialog(project.root_path).catch(() => {}),
-    },
-    {
-      label: t("project.archive"),
-      run: () => archiveProjectByRoot(project.root_path).catch(() => {}),
-    },
-    {
-      label: t("project.delete_project"),
-      run: () => deleteProjectByRoot(project.root_path, project.name).catch(() => {}),
-    },
-  ];
   item.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openThreadMenu(event.clientX, event.clientY, entries());
+    openThreadMenu(event.clientX, event.clientY, projectMenuEntries(project));
   });
 }
 
@@ -4361,7 +4364,7 @@ async function renderProjectWorkspace() {
     hero.append(element("p", "project-section-hint", t("project.inbox_hint")));
   }
 
-  const actions = element("div", "project-hero-actions");
+  const actions = element("div", "project-hero-actions project-hero-primary");
   const newBtn = element("button", "button button-accent", isInbox ? t("chat.new") : t("project.new_in_project"));
   newBtn.type = "button";
   newBtn.addEventListener("click", () => startNewThreadInProject(isInbox ? null : root));
@@ -4372,24 +4375,32 @@ async function renderProjectWorkspace() {
     wtBtn.addEventListener("click", () => openNewWorktreeDialog(root).catch(() => {}));
     actions.append(wtBtn);
   }
-  if (!isInbox && project?.is_worktree_child) {
-    const rmWt = element("button", "chip-toggle row-delete-btn", t("project.remove_worktree"));
-    rmWt.type = "button";
-    rmWt.addEventListener("click", () => removeWorktreeFlow(project.worktree_parent, root).catch(() => {}));
-    actions.append(rmWt);
-  } else if (!isInbox) {
-    const pinBtn = element("button", "chip-toggle", project?.pinned ? t("project.unpin") : t("project.pin"));
-    pinBtn.type = "button";
-    pinBtn.addEventListener("click", () => updateProjectMeta(root, { pinned: !project?.pinned }).catch(() => {}));
-    const renameBtn = element("button", "chip-toggle", t("project.rename"));
-    renameBtn.type = "button";
-    renameBtn.addEventListener("click", () => openProjectNameDialog(project || { root_path: root, alias: null }));
-    const archiveBtn = element("button", "chip-toggle", project?.archived ? t("project.unarchive") : t("project.archive"));
-    archiveBtn.type = "button";
-    archiveBtn.addEventListener("click", async () => {
-      if (project?.archived) await updateProjectMeta(root, { archived: false }).catch(() => {});
-      else await archiveProjectByRoot(root).catch(() => {});
+  if (!isInbox) {
+    const moreBtn = element("button", "chip-toggle project-hero-more", t("project.more_actions"));
+    moreBtn.type = "button";
+    moreBtn.setAttribute("aria-haspopup", "menu");
+    moreBtn.setAttribute("aria-expanded", "false");
+    moreBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeThreadMenu();
+      const entries = project?.is_worktree_child
+        ? [{ label: t("project.remove_worktree"), run: () => removeWorktreeFlow(project.worktree_parent, root).catch(() => {}) }]
+        : projectMenuEntries(project || { root_path: root, name }, { includeOpenActions: false });
+      if (!entries.length) return;
+      const rect = moreBtn.getBoundingClientRect();
+      openThreadMenu(rect.left, rect.bottom + 4, entries);
+      moreBtn.setAttribute("aria-expanded", "true");
     });
+    actions.append(moreBtn);
+  }
+  hero.append(actions);
+  if (!isInbox && project) {
+    const strip = element("div", "project-stat-strip");
+    strip.append(
+      element("span", "", t("project.thread_count", { n: projectThreadsFor(root).length || project.thread_count })),
+      element("span", "", t("project.session_count", { n: project.session_count })),
+    );
+    const metaConfig = element("span", "project-meta-config");
     const agentLabel = element("label", "project-default-agent");
     agentLabel.append(element("span", "", t("project.default_agent")));
     const select = document.createElement("select");
@@ -4409,20 +4420,8 @@ async function renderProjectWorkspace() {
       updateProjectMeta(root, { default_source: select.value || null }, { rerender: false }).catch(() => {});
     });
     agentLabel.append(select);
-    const delBtn = element("button", "chip-toggle row-delete-btn", t("project.delete_project"));
-    delBtn.type = "button";
-    delBtn.addEventListener("click", () => {
-      deleteProjectByRoot(root, project?.name || root).catch(() => {});
-    });
-    actions.append(pinBtn, renameBtn, archiveBtn, delBtn, agentLabel);
-  }
-  hero.append(actions);
-  if (!isInbox && project) {
-    const strip = element("div", "project-stat-strip");
-    strip.append(
-      element("span", "", t("project.thread_count", { n: projectThreadsFor(root).length || project.thread_count })),
-      element("span", "", t("project.session_count", { n: project.session_count })),
-    );
+    metaConfig.append(agentLabel);
+    strip.append(metaConfig);
     hero.append(strip);
   }
   frag.append(hero);
@@ -5919,6 +5918,7 @@ let threadMenuPos = { x: 0, y: 0 };
 function closeThreadMenu() {
   if (threadMenu) threadMenu.hidden = true;
   for (const btn of document.querySelectorAll('.row-menu-btn[aria-expanded="true"]')) btn.setAttribute("aria-expanded", "false");
+  for (const btn of document.querySelectorAll('.project-hero-more[aria-expanded="true"]')) btn.setAttribute("aria-expanded", "false");
 }
 function openThreadMenu(x, y, entries) {
   threadMenuPos = { x, y };
