@@ -488,20 +488,37 @@ fn trust_required_response(workdir: &str) -> Response {
 
 /// 目录信任门禁：必须放在建线程、写 .session-trail、保存附件、start_turn 等任何副作用之前。
 fn ensure_trusted_or_409(state: &SharedState, workdir: &str, payload: &serde_json::Map<String, Value>) -> Result<(), Response> {
+    ensure_workdirs_trusted_or_409(state, &[workdir.to_string()], payload)
+}
+
+/// 同一批副作用前需要触达的所有目录根（如 handoff 目标目录与源项目记忆根）一起过门禁。
+fn ensure_workdirs_trusted_or_409(state: &SharedState, workdirs: &[String], payload: &serde_json::Map<String, Value>) -> Result<(), Response> {
     let data_dir = state.runtime.data_dir.as_deref();
-    if crate::settings::is_workdir_trusted(data_dir, workdir) {
+    let mut pending: Vec<String> = Vec::new();
+    for wd in workdirs {
+        if wd.is_empty() || pending.contains(wd) || crate::settings::is_workdir_trusted(data_dir, wd) {
+            continue;
+        }
+        pending.push(wd.clone());
+    }
+    if pending.is_empty() {
         return Ok(());
     }
     let trust_dir = payload.get("trust_dir").and_then(Value::as_bool).unwrap_or(false);
     if !trust_dir {
-        return Err(trust_required_response(workdir));
+        return Err(trust_required_response(&pending[0]));
     }
     let trust_parent = payload.get("trust_parent").and_then(Value::as_bool).unwrap_or(false);
-    let parent = trust_parent_of(workdir);
-    let chosen = if trust_parent && !parent.is_empty() { parent } else { workdir.to_string() };
-    match crate::settings::add_trusted_dirs(data_dir, &[chosen]) {
-        Ok(_) if crate::settings::is_workdir_trusted(data_dir, workdir) => Ok(()),
-        Ok(_) => Err(trust_required_response(workdir)),
+    let chosen: Vec<String> = pending.iter().map(|wd| {
+        let parent = trust_parent_of(wd);
+        if trust_parent && !parent.is_empty() { parent } else { wd.clone() }
+    }).collect();
+    match crate::settings::add_trusted_dirs(data_dir, &chosen) {
+        Ok(_) if pending.iter().all(|wd| crate::settings::is_workdir_trusted(data_dir, wd)) => Ok(()),
+        Ok(_) => {
+            let first = pending.iter().find(|wd| !crate::settings::is_workdir_trusted(data_dir, wd)).cloned().unwrap_or(pending[0].clone());
+            Err(trust_required_response(&first))
+        }
         Err(error) => {
             let mut response = (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1352,22 +1369,31 @@ pub async fn chat_handoff(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let resolved_workdir = workdir
+    let source_workdir: Option<String> = if let Some(tid) = source_session.strip_prefix("__thread__:") {
+        chat.get_thread(tid).ok().map(|t| t.workdir)
+    } else if let Some((src, sid)) = source_session.split_once(':') {
+        state.runtime.store.get_session(src, sid).ok().flatten().map(|s| s.workdir)
+    } else {
+        None
+    };
+    let target_workdir = workdir
         .map(str::to_string)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            if let Some(tid) = source_session.strip_prefix("__thread__:") {
-                chat.get_thread(tid).ok().map(|t| t.workdir)
-            } else if let Some((src, sid)) = source_session.split_once(':') {
-                state.runtime.store.get_session(src, sid).ok().flatten().map(|s| s.workdir)
-            } else {
-                None
-            }
-        });
-    let Some(target_workdir) = resolved_workdir else {
+        .or_else(|| source_workdir.clone());
+    let Some(target_workdir) = target_workdir else {
         return chat_error("session not found");
     };
-    if let Err(resp) = ensure_trusted_or_409(&state, &target_workdir, payload) {
+    // create_handoff_thread 会先向「源项目根」ensure_handoff_memory 写三件套，再建目标线程；
+    // 因此源记忆落盘根本身也必须已信任（防显式可信目标目录绕过未信任源根写盘）。
+    let mut gate_dirs = vec![target_workdir.clone()];
+    if chat.memory_enabled {
+        if let Some(src_wd) = source_workdir.as_deref() {
+            if let Some(mem_root) = chat.project_root_for_workdir(src_wd) {
+                gate_dirs.push(mem_root);
+            }
+        }
+    }
+    if let Err(resp) = ensure_workdirs_trusted_or_409(&state, &gate_dirs, payload) {
         return resp;
     }
     let polish = payload.get("polish").and_then(Value::as_bool).unwrap_or(false);

@@ -1126,6 +1126,23 @@ impl ChatManager {
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
         manager.load_config_cache();
+        // 重启恢复未 drain 的本地排队插话：只回内存队列卡，不回填主历史（timeline_seq 仍 NULL）。
+        if let Ok(rows) = manager.store.list_queued_steer_messages() {
+            let mut steers = manager.steers.lock().unwrap();
+            for msg in rows {
+                let thread_id = msg.thread_id.clone();
+                steers.entry(thread_id).or_default().push(SteerItem {
+                    id: format!("db-queued-{}", msg.id),
+                    thread_id: msg.thread_id,
+                    text: msg.text,
+                    attachments: msg.attachments,
+                    state: "queued".to_string(),
+                    kind: msg.steer_kind.unwrap_or_else(|| "queue_turn".to_string()),
+                    created_at: msg.created_at,
+                    message_id: Some(msg.id),
+                });
+            }
+        }
         // 进程重启后残留的 pending 审批行：内存等待者已随进程消失，这些行既不会
         // 被决策也不会被超时收束——前端每 2s 的轮询把卡片反复加回来（点了又弹，
         // 2026-12-23 现场）。启动即收束为 orphaned，侧栏徽标同步消失。
@@ -1334,6 +1351,11 @@ impl ChatManager {
         chat_backends()
             .remove(source)
             .ok_or_else(|| ChatError("chat unsupported for source".to_string()))
+    }
+
+    /// 只读解析 workdir 所属项目根（供 HTTP 门禁预判 ensure_handoff_memory 实际写入根）。
+    pub fn project_root_for_workdir(&self, workdir: &str) -> Option<String> {
+        self.project_root_of_workdir(workdir)
     }
 
     fn project_root_of_workdir(&self, workdir: &str) -> Option<String> {
@@ -3146,6 +3168,18 @@ impl ChatManager {
             self.enqueue_fallback_steer(&item);
             return;
         };
+        // concurrent_prompt 的回答 chunk 会在 session/prompt RPC 返回前就到达并写进当前段；
+        // 必须在发出请求前先把插话落进时间线并切段，否则回复会排到插话前面（RPC 完成时的再次
+        // place 走 place_one_tx 幂等分支无副作用）。若后续 RPC 失败转本地队列，行位置保持不变。
+        if let Some(mid) = item.message_id {
+            if let Some(turn) = self.active_turn_for(&item.thread_id) {
+                turn.place_steer_and_roll_segment(&self.store, &item.thread_id, mid);
+            } else {
+                let _ = self.store.place_message_in_timeline(mid);
+            }
+            let sending = SteerItem { kind: "native_prompt".to_string(), state: "sending".to_string(), ..item.clone() };
+            self.persist_steer_state(&sending, "sending", None);
+        }
         let blocks = content_blocks(&item.text, &item.attachments, client.supports_image_prompt());
         let resp = client
             .request(
@@ -7740,6 +7774,28 @@ for line in sys.stdin:
             .join("\n");
         assert!(assistant.contains("重试成功"), "重试回复应落库: {assistant}");
         assert!(!assistant.contains("Session not found"), "不应把 ACP 错误当最终回复: {assistant}");
+    }
+
+    #[test]
+    fn queued_steer_survives_restart_in_queue_not_history() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let m1 = make_manager(home.path(), data.path());
+        let thread = create_kimi_thread(&m1, home.path());
+        let mid = m1.store.append_steer_message(&thread.id, "重启后仍需可见的排队插话", &crate::store::utc_now(), None).unwrap();
+        let store2 = m1.store.clone();
+        drop(m1);
+        let m2 = ChatManager::new(store2, Some(data.path().join("chat_uploads")), true, false);
+        let restored = m2.steers_for(&thread.id);
+        assert_eq!(restored.len(), 1, "重启后未 drain 的排队插话应恢复到队列卡");
+        assert_eq!(restored[0].message_id, Some(mid));
+        assert_eq!(restored[0].state, "queued");
+        assert_eq!(restored[0].kind, "queue_turn");
+        assert!(m2.store.thread_messages(&thread.id, 100).unwrap().iter().all(|m| m.id != mid), "未下发插话不得回填进主历史");
+        m2.recall_steer(&thread.id, &restored[0].id).unwrap();
+        assert!(m2.steers_for(&thread.id).is_empty());
+        assert!(m2.store.get_chat_message(mid).unwrap().is_none(), "撤回恢复项应删除对应 DB 行");
     }
 
     #[test]

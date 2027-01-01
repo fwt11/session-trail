@@ -3378,6 +3378,125 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn handoff_trust_gates_source_memory_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let kimi = bin.join("kimi");
+        std::fs::write(&kimi, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+
+        let data = tempfile::tempdir().unwrap();
+        let src_root = tempfile::tempdir().unwrap();
+        let src_sub = src_root.path().join("sub");
+        std::fs::create_dir_all(&src_sub).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let target_str = target.path().to_string_lossy().into_owned();
+        let src_sub_str = src_sub.to_string_lossy().into_owned();
+        let src_root_str = src_root.path().to_string_lossy().into_owned();
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        rt.chat.as_ref().unwrap().test_acp_override.lock().unwrap().replace(vec![kimi.to_string_lossy().into_owned()]);
+        rt.store.create_thread(&proj_test_thread("tid-src-mem", &src_sub_str)).unwrap();
+        let c = HttpClient::new(rt.clone()).await;
+        let (st, b) = c.post("/api/projects/add", serde_json::json!({ "path": src_root_str })).await;
+        assert_eq!(st, 200, "{b}");
+        c.trust_dirs(&[target.path()]).await;
+
+        let (st, body) = c.post("/api/chat/handoff", serde_json::json!({
+            "source_session": "__thread__:tid-src-mem", "target_source": "kimi-code", "workdir": target_str, "polish": false
+        })).await;
+        assert_eq!((st, body["code"].as_str().unwrap_or("")), (409, "directory_untrusted"), "未信任源项目根必须 409 拒绝: {st} {body}");
+        assert!(!src_root.path().join(".session-trail").exists(), "未信任源项目根绝不写 .session-trail");
+
+        let (st, body) = c.post("/api/chat/handoff", serde_json::json!({
+            "source_session": "__thread__:tid-src-mem", "target_source": "kimi-code", "workdir": target_str, "polish": false, "trust_dir": true
+        })).await;
+        assert_ne!(body["code"].as_str().unwrap_or(""), "directory_untrusted", "确认信任重试后应过门禁: {st} {body}");
+        assert!(src_root.path().join(".session-trail").exists(), "授权后源记忆根可建三件套");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_prompt_steer_placed_before_its_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let bin = base.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = base.path().join("fake_claude");
+        let py = r#"#!/usr/bin/env python3
+import json, sys, threading, time
+lock = threading.Lock()
+def send(o):
+    with lock:
+        sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def chunk(txt):
+    send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":txt}}}})
+def work(rid, p):
+    txt = "".join(b.get("text","") for b in p.get("prompt",[]) if b.get("type")=="text")
+    if "SLOW_MAIN" in txt:
+        chunk("MAIN_FIRST")
+        time.sleep(1.3)
+        chunk("MAIN_TAIL")
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif "CONC_STEER" in txt:
+        time.sleep(0.15)
+        chunk("CONC_REPLY")
+        time.sleep(0.9)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    else:
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line); meth = m.get("method"); rid = m.get("id")
+    if meth == "initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif meth == "session/new": send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"s1"}})
+    elif meth == "session/load": send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif meth == "session/prompt": threading.Thread(target=work, args=(rid, m.get("params",{})), daemon=True).start()
+    elif rid is not None: send({"jsonrpc":"2.0","id":rid,"result":{}})
+"#;
+        std::fs::write(&script, py).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = bin.join("claude");
+        std::fs::copy(&script, &claude).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt.clone()).await;
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        rt.chat.as_ref().unwrap().test_acp_override.lock().unwrap().replace(vec![claude.to_string_lossy().into_owned()]);
+
+        let proj = base.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tid = start_steer_thread(&c, "claude-code", &proj, "SLOW_MAIN").await;
+        assert!(thread_has_assistant_text(&c, &tid, "MAIN_FIRST").await.is_some(), "主回合先吐 A1");
+        let (st, _) = c.post("/api/chat/steer", serde_json::json!({"thread_id": tid, "prompt": "CONC_STEER"})).await;
+        assert_eq!(st, 200);
+        assert!(thread_has_assistant_text(&c, &tid, "CONC_REPLY").await.is_some(), "并发插话回答先落库");
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        let (_, detail) = c.get(&format!("/api/chat/thread?id={tid}")).await;
+        let msgs = detail["messages"].as_array().cloned().unwrap_or_default();
+        let user_pos = msgs.iter().position(|m| m["role"] == "user" && m["text"].as_str() == Some("CONC_STEER")).expect("插话用户行在主历史");
+        let reply_pos = msgs.iter().position(|m| m["role"] == "assistant" && (m["text"].as_str().unwrap_or("").contains("CONC_REPLY") || m["blocks"].to_string().contains("CONC_REPLY"))).expect("CONC_REPLY 助手段");
+        assert_eq!(msgs.iter().filter(|m| m["role"] == "user" && m["text"].as_str() == Some("CONC_STEER")).count(), 1, "插话用户行唯一");
+        assert!(user_pos < reply_pos, "因果顺序必须 插话(seq {:?}) 在回复(seq {:?}) 之前: {msgs:?}", msgs[user_pos]["timeline_seq"], msgs[reply_pos]["timeline_seq"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn directory_trust_gate_blocks_side_effects_and_revokes() {
         use std::os::unix::fs::PermissionsExt;
         let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());

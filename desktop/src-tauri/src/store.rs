@@ -1475,6 +1475,18 @@ impl Store {
     }
 
     /// store.thread_messages：attachments/blocks_json 反序列化为 JSON。
+    /// 重启恢复用：仍处于本地排队、尚未分配 timeline_seq 的插话行。
+    pub fn list_queued_steer_messages(&self) -> Result<Vec<crate::models::ChatMessage>, rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        let sql = format!(
+            "SELECT {CHAT_MESSAGE_COLS} FROM chat_messages WHERE role='user' AND steer_kind IS NOT NULL \
+             AND steer_state='queued' AND timeline_seq IS NULL ORDER BY id ASC"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([], chat_message_from_row)?;
+        rows.collect()
+    }
+
     pub fn thread_messages(
         &self,
         thread_id: &str,

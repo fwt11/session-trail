@@ -2557,6 +2557,7 @@ function removeAttentionUnreadLocal(threadId) {
 
 function markThreadRead(threadId, upToSeq) {
   if (!threadId) return Promise.resolve(null);
+  if (typeof document !== "undefined" && document.visibilityState !== "visible") return Promise.resolve(null);
   const key = String(threadId);
   if (!chatState.readSeqSent) chatState.readSeqSent = {};
   const prev = chatState.readSeqSent[key] || 0;
@@ -9279,6 +9280,11 @@ async function initialize() {
   document.getElementById("theme-toggle").addEventListener("click", cycleTheme);
   applyTheme();
   applyMotionStyle(loadMotionStyle());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && chatState.activeThreadId && chatState.mode === "thread" && document.body.dataset.view === "chat") {
+      markThreadRead(chatState.activeThreadId);
+    }
+  });
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     if ((localStorage.getItem(THEME_KEY) || "auto") === "auto") applyTheme();
   });
