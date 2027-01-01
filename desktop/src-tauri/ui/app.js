@@ -2334,11 +2334,45 @@ async function openSessionFromSearch(hit) {
   showDetails(partial, { autoLoadMessages: true });
 }
 
+function syncSkipLink(viewName) {
+  const safe = ["chat", "timeline", "skills"].includes(viewName) ? viewName : "chat";
+  const link = document.querySelector(".skip-link");
+  if (!link) return;
+  link.setAttribute("href", `#view-${safe}`);
+  link.textContent = t("skip.content");
+}
+
+function bindTabListKeyboard(root) {
+  if (!root || root.dataset.tabKeysBound === "1") return;
+  root.dataset.tabKeysBound = "1";
+  root.addEventListener("keydown", (event) => {
+    const tab = event.target?.closest?.('[role="tab"]');
+    if (!tab || !root.contains(tab) || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const list = tab.closest('[role="tablist"]');
+    if (!list) return;
+    const tabs = [...list.querySelectorAll('[role="tab"]')].filter((el) => !el.hidden);
+    const index = tabs.indexOf(tab);
+    if (index < 0 || tabs.length === 0) return;
+    let next = index;
+    if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    event.preventDefault();
+    const nextId = tabs[next].id;
+    tabs[next].click();
+    const freshTabs = [...root.querySelectorAll('[role="tab"]')].filter((el) => !el.hidden);
+    const focusTarget = (nextId && freshTabs.find((el) => el.id === nextId)) || freshTabs[next];
+    focusTarget?.focus();
+  });
+}
+
 // ---- 视图切换 ----
 
 function switchView(view) {
   try { window.localStorage.setItem("session-trail.view", view); } catch (error) { /* 隐私模式 */ }
   document.body.dataset.view = view;
+  syncSkipLink(view);
   document.getElementById("view-timeline").hidden = view !== "timeline";
   document.getElementById("view-chat").hidden = view !== "chat";
   const skillsView = document.getElementById("view-skills");
@@ -2927,6 +2961,10 @@ function renderDock() {
     btn.type = "button";
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", String(dockState.tab === key));
+    btn.id = `dock-tab-${key}`;
+    btn.setAttribute("aria-controls", "chat-dock-panel");
+    btn.tabIndex = dockState.tab === key ? 0 : -1;
+    btn.title = label;
     btn.addEventListener("click", () => {
       dockState.tab = key;
       saveDockState();
@@ -2935,6 +2973,9 @@ function renderDock() {
     tabs.append(btn);
   }
   const body = element("div", "chat-dock-body");
+  body.id = "chat-dock-panel";
+  body.setAttribute("role", "tabpanel");
+  body.setAttribute("aria-labelledby", `dock-tab-${dockState.tab}`);
   host.append(tabs, body);
   if (dockState.tab === "todos") renderDockTodos(body, thread);
   else if (dockState.tab === "plan") renderDockPlan(body, thread);
@@ -4075,6 +4116,10 @@ async function renderProjectWorkspace() {
     btn.type = "button";
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", String(projectState.tab === key));
+    btn.id = `project-tab-${key}`;
+    btn.setAttribute("aria-controls", "project-tab-panel");
+    btn.tabIndex = projectState.tab === key ? 0 : -1;
+    btn.title = label;
     btn.addEventListener("click", () => {
       projectState.tab = key;
       projectState.memoryEditing = false;
@@ -4084,6 +4129,9 @@ async function renderProjectWorkspace() {
   }
   frag.append(tabsBar);
   const body = element("div", "project-tab-body");
+  body.id = "project-tab-panel";
+  body.setAttribute("role", "tabpanel");
+  body.setAttribute("aria-labelledby", `project-tab-${projectState.tab}`);
   frag.append(body);
   container.replaceChildren(frag);
   await renderProjectTabBody(body, root, isInbox);
@@ -8666,6 +8714,8 @@ async function initialize() {
   for (const target of ["data", "uploads", "backups"]) {
     document.getElementById(`open-${target}`).addEventListener("click", () => openPath(target));
   }
+  bindTabListKeyboard(document.getElementById("project-workspace"));
+  bindTabListKeyboard(document.getElementById("chat-dock"));
   // 主题：三态循环 + 跟随系统变化
   document.getElementById("theme-toggle").addEventListener("click", cycleTheme);
   applyTheme();

@@ -24,7 +24,7 @@
   <script src="/app.js" defer></script>
 </head>
 <body data-view="chat">
-  <a class="skip-link" href="#timeline" data-i18n="skip.timeline">跳至时间线</a>
+  <a class="skip-link" href="#view-chat" data-i18n="skip.content">跳至时间线</a>
   <header class="topbar">
     <div class="brand" aria-label="Agent 足迹" data-i18n-attr="aria-label:brand.aria">
       <span class="brand-mark" aria-hidden="true">AT</span>
@@ -56,7 +56,7 @@
     </div>
   </header>
 
-  <main class="shell" id="view-timeline" hidden>
+  <main class="shell" id="view-timeline" tabindex="-1" hidden>
     <aside class="sidebar">
       <section class="intro">
         <p class="eyebrow">PERSONAL WORK MEMORY</p>
@@ -147,7 +147,7 @@
     </section>
   </main>
 
-  <main class="shell shell-chat" id="view-chat">
+  <main class="shell shell-chat" id="view-chat" tabindex="-1">
     <aside class="chat-sidebar">
       <section class="chat-new">
         <button id="project-add" class="button chat-new-button project-add-button" type="button" hidden>
@@ -248,7 +248,7 @@
     </section>
   </main>
 
-  <main class="shell shell-skills" id="view-skills" hidden>
+  <main class="shell shell-skills" id="view-skills" tabindex="-1" hidden>
     <section class="skills-area" aria-labelledby="skills-heading">
       <header class="skills-header">
         <div>
