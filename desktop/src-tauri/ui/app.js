@@ -437,9 +437,11 @@ async function loadTimeline({ quiet = false } = {}) {
   if (state.query) params.set("query", state.query);
   if (state.group) params.set("group", state.group);
   try {
-    const result = await api(`/api/sessions?${params}`);
+    const result = await api(`/api/conversations?${params}`);
     if (sequence !== requestSequence) return;
-    state.sessions = result.sessions;
+    const keys = ingestConversations(result.items || []);
+    state.timelineTotal = result.total ?? keys.length;
+    state.sessions = keys.map((key) => conversationToViewSession(getConversation(key)));
     document.getElementById("error-banner").hidden = true;
     // 指纹未变则跳过全量重建（30s 心跳多数是白重建，还会摧毁展开的工作段与打开中的菜单）
     const fingerprint = timelineFingerprint(state.sessions);
@@ -695,51 +697,20 @@ async function loadGroups() {
 
 // 侧栏「已隐藏会话」：列出隐藏集并支持一键恢复（session_actions 能力；跨时间范围全量列出）
 async function loadHiddenSessions() {
-  const panel = document.getElementById("hidden-panel");
-  if (!panel || !state.workbench.session_actions) return;
-  let result;
-  try {
-    result = await api("/api/sessions?hidden=true&limit=1000");
-  } catch (error) {
-    return;
-  }
-  const sessions = result.sessions || [];
-  const count = document.getElementById("hidden-count");
-  count.textContent = sessions.length ? String(sessions.length) : "";
-  const empty = document.getElementById("hidden-empty");
-  const list = document.getElementById("hidden-list");
-  list.replaceChildren();
-  empty.hidden = sessions.length !== 0;
-  for (const session of sessions) {
-    const row = element("div", "hidden-row");
-    const main = element("button", "hidden-main");
-    main.type = "button";
-    main.title = session.workdir || "";
-    main.append(
-      element("span", "hidden-title", sessionTitle(session)),
-      element("span", "hidden-meta", `${sourceLabel(session.source)} · ${formatTime(session.updated_at)}`),
-    );
-    main.addEventListener("click", () => showDetails(session));
-    const restore = element("button", "text-button hidden-restore", t("hidden.restore"));
-    restore.type = "button";
-    restore.addEventListener("click", async () => {
-      restore.disabled = true;
-      try {
-        await api("/api/sessions/hide", {
-          method: "POST",
-          body: JSON.stringify({ source: session.source, session_id: session.session_id, hidden: false }),
-        });
-        showToast(t("toast.session_restored"));
-        await Promise.all([loadTimeline({ quiet: true }), loadHiddenSessions()]);
-        loadFilterOptions().catch(() => {});
-        loadGroups();
-      } catch (error) {
-        restore.disabled = false;
-        showToast(t("toast.session_restore_failed"));
-      }
-    });
-    row.append(main, restore);
-    list.append(row);
+  const panel = document.getElementById("hidden-panel"); if (!panel) return;
+  let result; try { result = await api("/api/conversations?hidden=true&limit=1000"); } catch (error) { return; }
+  const items = result.items || []; ingestConversations(items);
+  document.getElementById("hidden-count").textContent = items.length ? String(items.length) : "";
+  document.getElementById("hidden-empty").hidden = items.length !== 0;
+  const list = document.getElementById("hidden-list"); list.replaceChildren();
+  for (const item of items) {
+    const row = element("div", "hidden-row"), main = element("button", "hidden-main");
+    main.type = "button"; main.title = item.workdir || "";
+    main.append(element("span", "hidden-title", item.title || t("session.unnamed")), element("span", "hidden-meta", `${sourceLabel(item.source)} · ${formatTime(item.updated_at)}`));
+    main.addEventListener("click", () => openConversationItem(item).catch(() => {}));
+    const restore = element("button", "text-button hidden-restore", t("hidden.restore")); restore.type = "button";
+    restore.addEventListener("click", async () => { restore.disabled = true; try { await setConversationHiddenByKey(item.key, false); await Promise.all([loadTimeline({ quiet: true }), loadHiddenSessions()]); } catch (error) { restore.disabled = false; } });
+    row.append(main, restore); list.append(row);
   }
 }
 
@@ -821,13 +792,18 @@ function makeSessionButton(session, child = false) {
   appendStats(footer, session);
   if (!child) footer.append(element("span", "open-hint", t("card.open_hint")));
   button.append(footer);
-  button.addEventListener("click", () => showDetails(session));
+  button.addEventListener("click", () => { if (session.conversation_key) openConversationItem(session.conversation_key).catch(() => {}); else showDetails(session); });
   return button;
 }
 
 // 卡片动作菜单（⋯）：重命名 / 移动到分组 / 隐藏。仅 session_actions 能力开启时渲染
 // （Rust 后端专属能力；Python 版无此端点，前端自动退化为无动作按钮）
 function attachSessionActions(container, session) {
+  if (session.conversation_key) {
+    const item = getConversation(session.conversation_key);
+    if (item) container.append(makeRowMenuButton(() => conversationMenuEntries(item), t("session.actions")));
+    return;
+  }
   if (!state.workbench.session_actions) return;
   const more = element("button", "session-more");
   more.type = "button";
@@ -1176,7 +1152,7 @@ async function applySessionGroup() {
 // 渲染指纹：只取影响时间线呈现的字段。任何一条会话的标题/分组/时间/集合变化都会改变指纹。
 function timelineFingerprint(sessions) {
   return sessions
-    .map((s) => `${s.source}:${s.session_id}:${s.updated_at}:${s.title ?? ""}:${s.group_id ?? ""}`)
+    .map((s) => `${s.conversation_key || s.session_id}:${s.updated_at}:${s.title ?? ""}:${s.group_id ?? ""}`)
     .join("|");
 }
 
@@ -1271,7 +1247,7 @@ function renderTimeline() {
   const groups = state.collapse
     ? groupWorkSegments(state.sessions)
     : state.sessions.map((session) => ({ day: localDay(session.updated_at), sessions: [session], source: session.source }));
-  document.getElementById("result-count").textContent = state.sessions.length;
+  document.getElementById("result-count").textContent = state.timelineTotal ?? state.sessions.length;
   const emptyPanel = document.getElementById("empty");
   emptyPanel.hidden = state.sessions.length !== 0;
   // 首次运行引导：全部时间段也扫不到任何会话时，给出支持的 Agent 清单与隐私说明
@@ -2370,6 +2346,178 @@ function bindTabListKeyboard(root) {
 
 // ---- 视图切换 ----
 
+function ingestConversations(items) {
+  if (!(chatState.conversationByKey instanceof Map)) chatState.conversationByKey = new Map();
+  for (const item of Array.isArray(items) ? items : []) if (item?.key) chatState.conversationByKey.set(item.key, item);
+  return (Array.isArray(items) ? items : []).map((item) => item.key).filter(Boolean);
+}
+function getConversation(key) { return chatState.conversationByKey instanceof Map ? chatState.conversationByKey.get(key) : undefined; }
+function refreshConversationViews() {
+  const wrap = document.getElementById("project-conversations-wrap");
+  if (wrap && chatState.mode === "project") renderProjectConversationRows(wrap, projectState.selectedRoot);
+}
+function patchConversationMetaByThread(threadId, patch) {
+  if (chatState.conversationByKey instanceof Map) for (const [key, item] of chatState.conversationByKey) if (item.thread_id === threadId) chatState.conversationByKey.set(key, { ...item, ...patch });
+  for (const thread of chatState.threads || []) if (thread.id === threadId) Object.assign(thread, patch);
+  refreshConversationViews();
+}
+function makeRowMenuButton(entriesFn, label) {
+  const btn = element("button", "chip-toggle row-menu-btn");
+  btn.type = "button"; btn.title = label; btn.setAttribute("aria-label", label);
+  btn.setAttribute("aria-haspopup", "menu"); btn.setAttribute("aria-expanded", "false");
+  btn.append(iconNode("ellipsis"));
+  btn.addEventListener("click", (event) => {
+    event.stopPropagation(); closeThreadMenu();
+    const rect = btn.getBoundingClientRect(); const entries = entriesFn();
+    if (!entries.length) return;
+    openThreadMenu(rect.left, rect.bottom + 4, entries); btn.setAttribute("aria-expanded", "true");
+  });
+  return btn;
+}
+function conversationMenuEntries(item) {
+  if (!item) return [];
+  const entries = [];
+  if (item.thread_id) entries.push({ label: t("conversation.open"), run: () => { openConversationItem(item).catch(() => {}); } });
+  else if (item.native) entries.push({ label: t("conversation.view_native"), run: () => showDetails(item.native) });
+  entries.push({ label: t("session.rename"), run: () => { openUnifiedRenameDialog(item).catch(() => {}); } });
+  entries.push({ label: t("conversation.hide"), run: () => { setConversationHiddenByKey(item.key, true).catch(() => {}); } });
+  if (item.thread_id) entries.push({ label: t("conversation.delete_action"), run: () => { deleteUnifiedAppThread(item).catch(() => {}); } });
+  return entries;
+}
+async function openConversationItem(itemOrKey) {
+  const item = typeof itemOrKey === "string" ? getConversation(itemOrKey) : itemOrKey;
+  if (!item) return;
+  if (item.thread_id) { if (document.body.dataset.view !== "chat") switchView("chat"); await selectThread(item.thread_id); }
+  else if (item.native) showDetails(item.native);
+}
+async function setConversationHiddenByKey(key, hidden) {
+  await api("/api/conversations/hide", { method: "POST", body: JSON.stringify({ key, hidden }) });
+  const current = getConversation(key);
+  if (current) chatState.conversationByKey.set(key, { ...current, hidden });
+  if (hidden) projectState.conversationKeys = (projectState.conversationKeys || []).filter((k) => k !== key);
+  showToast(t(hidden ? "conversation.hidden_toast" : "conversation.restored_toast"));
+  refreshConversationViews();
+  return true;
+}
+async function deleteUnifiedAppThread(item) {
+  if (!(await confirmDialog(t("project.thread_delete_confirm", { title: item.title || t("chat.title") })))) return;
+  await api("/api/chat/threads/delete", { method: "POST", body: JSON.stringify({ thread_id: item.thread_id, hide_native: true }) });
+  chatState.conversationByKey?.delete(item.key);
+  chatState.threads = (chatState.threads || []).filter((t) => t.id !== item.thread_id);
+  projectState.conversationKeys = (projectState.conversationKeys || []).filter((k) => k !== item.key);
+  showToast(t("conversation.hidden_toast")); refreshConversationViews();
+}
+function openUnifiedRenameDialog(item) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog"); dialog.className = "confirm-dialog conversation-rename-dialog";
+    dialog.innerHTML = '<h3 class="section-title"></h3><input type="text" maxlength="200" style="width:100%;margin-top:12px" /><div class="dialog-actions"><button type="button" class="button rename-cancel"></button><button type="button" class="button button-accent rename-save"></button></div>';
+    dialog.querySelector("h3").textContent = t("session.rename_title");
+    const input = dialog.querySelector("input"); input.value = item.title || "";
+    dialog.querySelector(".rename-cancel").textContent = t("dialog.cancel");
+    dialog.querySelector(".rename-save").textContent = t("session.rename_save");
+    let settled = false;
+    const finish = (value) => { if (settled) return; settled = true; resolve(value); dialog.close(); };
+    dialog.querySelector(".rename-cancel").addEventListener("click", () => finish(false));
+    dialog.querySelector(".rename-save").addEventListener("click", async () => {
+      const title = input.value.trim(); if (!title) return;
+      const saveBtn = dialog.querySelector(".rename-save"); saveBtn.disabled = true;
+      try {
+        await api("/api/conversations/rename", { method: "POST", body: JSON.stringify({ key: item.key, title }) });
+        const old = getConversation(item.key);
+        if (old) chatState.conversationByKey.set(item.key, { ...old, title });
+        if (item.thread_id) patchConversationMetaByThread(item.thread_id, { title }); else refreshConversationViews();
+        finish(true);
+      } catch (error) { saveBtn.disabled = false; showToast(t("chat.send_failed")); }
+    });
+    dialog.addEventListener("close", () => { finish(false); dialog.remove(); });
+    document.body.append(dialog); dialog.showModal(); input.focus(); input.select();
+  });
+}
+function conversationToViewSession(item) {
+  return { source: item.source, session_id: item.native_session_id || item.thread_id, workdir: item.workdir, updated_at: item.updated_at, created_at: item.created_at, title: item.title, additions: item.additions, deletions: item.deletions, files_changed: item.files_changed, group_id: item.group_id || null, source_missing: false, conversation_key: item.key };
+}
+let contextRequestSeq = 0;
+function renderContextConversations() {
+  const section = document.getElementById("context-thread-section"), list = document.getElementById("context-thread-list");
+  if (!section || !list) return;
+  const show = projectState.enabled && chatState.mode === "thread" && Boolean(chatState.activeThreadId) && !chatState.threadQuery.trim();
+  if (!show) { section.hidden = true; list.replaceChildren(); return; }
+  const keys = (chatState.contextConversationKeys || []).filter((k) => getConversation(k)?.thread_id);
+  if (!keys.length) { section.hidden = true; list.replaceChildren(); return; }
+  section.hidden = false; list.replaceChildren();
+  for (const key of keys) {
+    const item = getConversation(key);
+    const row = element("div", "thread-item is-compact" + (item.thread_id === chatState.activeThreadId ? " is-active" : ""));
+    row.tabIndex = 0; row.setAttribute("role", "button"); row.dataset.threadId = item.thread_id;
+    const body = element("span", "thread-body");
+    body.append(element("span", "thread-title", item.title || t("chat.title")), element("span", "thread-meta", sourceLabel(item.source)));
+    row.append(makeToolMark(item.source), body);
+    const open = () => selectThread(item.thread_id).catch(() => {});
+    row.addEventListener("click", open);
+    row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); } });
+    list.append(row);
+  }
+}
+async function loadContextConversations(rootPath) {
+  const seq = ++contextRequestSeq;
+  if (!projectState.enabled || chatState.mode !== "thread" || !chatState.activeThreadId) { renderContextConversations(); return; }
+  const result = await api(`/api/conversations?project=${encodeURIComponent(rootPath || "none")}&origin=app&limit=6`);
+  if (seq !== contextRequestSeq || chatState.mode !== "thread") return;
+  chatState.contextConversationKeys = ingestConversations(result.items || []);
+  renderContextConversations();
+}
+function renderProjectConversationRows(wrap, root) {
+  let list = wrap.querySelector(".project-thread-list");
+  if (!list) { list = element("div", "project-thread-list"); wrap.append(list); }
+  list.replaceChildren();
+  for (const key of projectState.conversationKeys || []) {
+    const item = getConversation(key); if (!item || item.hidden) continue;
+    const row = element("div", "project-thread-row"); row.tabIndex = 0; row.setAttribute("role", "button");
+    const main = element("div", "project-thread-main");
+    main.append(element("span", "project-thread-title", item.title || t("session.unnamed")));
+    main.append(element("span", "project-thread-sub", [sourceLabel(item.source), t(item.origin === "app" ? "project.origin_app" : "project.origin_native"), formatTime(item.updated_at), item.workdir].filter(Boolean).join(" · ")));
+    const side = element("div", "project-thread-side");
+    if (item.approvals_pending > 0) side.append(makeStatusChip("warning", t("chat.approvals_pending_badge", { n: item.approvals_pending }), "warning"));
+    side.append(makeRowMenuButton(() => conversationMenuEntries(item), t("session.actions")));
+    row.append(main, side);
+    row.addEventListener("click", (ev) => { if (ev.target.closest("button")) return; openConversationItem(item).catch(() => {}); });
+    row.addEventListener("keydown", (ev) => { if (ev.target === row && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); openConversationItem(item).catch(() => {}); } });
+    row.addEventListener("contextmenu", (ev) => { ev.preventDefault(); ev.stopPropagation(); openThreadMenu(ev.clientX, ev.clientY, conversationMenuEntries(item)); });
+    list.append(row);
+  }
+}
+async function loadProjectConversationsInto(wrap, root, append = false) {
+  const offset = append ? (projectState.conversationKeys || []).length : 0, origin = projectState.originFilter || "all";
+  const result = await api(`/api/conversations?project=${encodeURIComponent(root)}&origin=${encodeURIComponent(origin)}&limit=50&offset=${offset}`);
+  const keys = ingestConversations(result.items || []);
+  projectState.conversationKeys = append ? [...(projectState.conversationKeys || []), ...keys] : keys;
+  projectState.conversationTotal = result.total ?? projectState.conversationKeys.length;
+  renderProjectConversationRows(wrap, root);
+  wrap.querySelector(".conversation-load-more")?.remove();
+  if (result.has_more) {
+    const more = element("button", "chip-toggle conversation-load-more", t("chat.threads_load_more")); more.type = "button";
+    more.addEventListener("click", () => { more.disabled = true; loadProjectConversationsInto(wrap, root, true).catch(() => { more.disabled = false; }); });
+    wrap.append(more);
+  }
+}
+async function renderUnifiedProjectConversations(wrap, root) {
+  wrap.replaceChildren();
+  const originBar = element("div", "conversation-origin-bar");
+  for (const [key, labelKey] of [["all", "project.origin_all"], ["app", "project.origin_app"], ["native", "project.origin_native"]]) {
+    const b = element("button", "chip-toggle" + ((projectState.originFilter || "all") === key ? " is-on" : ""), t(labelKey));
+    b.type = "button"; b.dataset.origin = key;
+    b.addEventListener("click", () => {
+      projectState.originFilter = key;
+      for (const sibling of originBar.querySelectorAll("button")) sibling.classList.toggle("is-on", sibling === b);
+      wrap.querySelector(".conversation-load-more")?.remove();
+      loadProjectConversationsInto(wrap, root, false).catch(() => showToast(t("error.load_failed")));
+    });
+    originBar.append(b);
+  }
+  wrap.append(originBar, element("div", "project-thread-list"));
+  await loadProjectConversationsInto(wrap, root, false);
+}
+
 function setSidebarDrawerOpen(open) {
   const on = Boolean(open) && window.innerWidth <= 1000 && document.body.dataset.view === "chat";
   const sidebar = document.querySelector(".chat-sidebar");
@@ -2421,6 +2569,8 @@ function switchView(view) {
 // ---- 对话（应用内聊天） ----
 
 const chatState = {
+  conversationByKey: new Map(),
+  contextConversationKeys: [],
   agents: [],
   threads: [],
   selectedAgent: null,
@@ -2504,6 +2654,7 @@ function setChatMode(mode) {
   }
   updateComposerPlaceholder();
   if (startMode) loadStartConfig().catch(() => {});
+  renderContextConversations();
   renderDock(); // P1-1：dock 只在有选中线程时可用
 }
 
@@ -4021,6 +4172,7 @@ async function openProject(root, options = {}) {
   if (changed) projectState.memoryEditing = false;
   projectState.tab = options.tab || (changed || root === "none" ? "threads" : projectState.tab);
   if (root === "none") projectState.tab = "threads";
+  if (projectState.tab === "history") projectState.tab = "threads";
   setChatMode("project");
   setSidebarDrawerOpen(false);
   renderThreadList();
@@ -4134,8 +4286,7 @@ async function renderProjectWorkspace() {
   const tabDefs = isInbox
     ? [["threads", `${t("project.tab_threads")} (${projectThreadsFor("none").length})`]]
     : [
-        ["threads", `${t("project.tab_threads")} (${projectThreadsFor(root).length})`],
-        ["history", t("project.tab_history")],
+        ["threads", `${t("project.tab_conversations")} (${projectState.conversationTotal ?? projectThreadsFor(root).length})`],
         ["memory", t("project.tab_memory")],
       ];
   for (const [key, label] of tabDefs) {
@@ -4166,18 +4317,11 @@ async function renderProjectWorkspace() {
 
 async function renderProjectTabBody(host, root, isInbox) {
   if (projectState.tab === "threads") {
-    const approvalsWrap = element("div", "project-section");
-    approvalsWrap.id = "project-approvals-wrap";
-    approvalsWrap.hidden = true;
-    const threadsWrap = element("div", "project-section");
-    threadsWrap.id = "project-threads-wrap";
-    host.append(approvalsWrap, threadsWrap);
-    renderProjectThreadsInto(threadsWrap, root);
+    const approvalsWrap = element("div", "project-section"); approvalsWrap.id = "project-approvals-wrap"; approvalsWrap.hidden = true;
+    const convWrap = element("div", "project-section"); convWrap.id = "project-conversations-wrap";
+    host.append(approvalsWrap, convWrap);
+    renderUnifiedProjectConversations(convWrap, root).catch(() => {});
     loadProjectApprovalsInto(approvalsWrap, root).catch(() => {});
-    return;
-  }
-  if (projectState.tab === "history") {
-    await loadProjectHistoryInto(host, root);
     return;
   }
   if (projectState.tab === "memory") {
@@ -5614,6 +5758,7 @@ let threadMenu = null;
 let threadMenuPos = { x: 0, y: 0 };
 function closeThreadMenu() {
   if (threadMenu) threadMenu.hidden = true;
+  for (const btn of document.querySelectorAll('.row-menu-btn[aria-expanded="true"]')) btn.setAttribute("aria-expanded", "false");
 }
 function openThreadMenu(x, y, entries) {
   threadMenuPos = { x, y };
@@ -5719,6 +5864,7 @@ async function selectThread(threadId) {
     projectState.selectedRoot = thread.project_root || "none";
     renderThreadList();
   }
+  loadContextConversations(thread.project_root || "none").catch(() => {});
   const breadcrumb = document.getElementById("chat-breadcrumb");
   if (breadcrumb) {
     breadcrumb.hidden = !projectState.enabled;
@@ -8140,6 +8286,7 @@ function bindControls() {
     threadSearch.addEventListener("input", (event) => {
       chatState.threadQuery = event.target.value;
       renderThreadList();
+      renderContextConversations();
     });
   }
   const hiddenPanel = document.getElementById("hidden-panel");
