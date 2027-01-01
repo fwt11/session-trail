@@ -81,6 +81,12 @@ pub struct ChatError(pub String);
 /// runtime 装配真实桌面通知；测试注入记录桩（无 OS 依赖）。
 pub type NotifyHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+struct PersistSegmentState {
+    row_id: Option<i64>,
+    row_seq: Option<i64>,
+    last_sig: (usize, usize, usize),
+}
+
 /// 一个聊天回合的共享事件流：按游标重放，不消费元素（SSE 断线重连安全）。
 pub struct Turn {
     pub task_id: String,
@@ -93,13 +99,25 @@ pub struct Turn {
     thought_text: Mutex<Vec<String>>,
     blocks: Mutex<Vec<Value>>,
     cancel: AtomicBool,
-    /// 本回合的 assistant 行 id（回合内增量 checkpoint 原地更新；None=尚未落过）
-    persisted_row: Mutex<Option<i64>>,
-    /// 上次落库时的内容指纹，缓冲未变时跳过 checkpoint
-    persist_sig: Mutex<(usize, usize, usize)>,
+    persist_state: Mutex<PersistSegmentState>,
+    segment_gate: Mutex<()>,
+    store_ref: std::sync::OnceLock<Arc<Store>>,
 }
 
 pub type TurnHandle = Arc<Turn>;
+
+fn segment_text_parts(blocks: &[Value]) -> (String, String) {
+    let mut texts = Vec::new();
+    let mut thoughts = String::new();
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        let value = block.get("text").and_then(Value::as_str).unwrap_or("");
+        if value.is_empty() { continue; }
+        if kind == "text" { texts.push(value.to_string()); }
+        else if kind == "thought" { thoughts.push_str(value); }
+    }
+    (texts.join("\n\n"), thoughts)
+}
 
 impl Turn {
     pub fn new() -> TurnHandle {
@@ -114,8 +132,9 @@ impl Turn {
             thought_text: Mutex::new(Vec::new()),
             blocks: Mutex::new(Vec::new()),
             cancel: AtomicBool::new(false),
-            persisted_row: Mutex::new(None),
-            persist_sig: Mutex::new((0, 0, 0)),
+            persist_state: Mutex::new(PersistSegmentState { row_id: None, row_seq: None, last_sig: (0, 0, 0) }),
+            segment_gate: Mutex::new(()),
+            store_ref: std::sync::OnceLock::new(),
         })
     }
 
@@ -132,7 +151,7 @@ impl Turn {
     }
 
     /// _record_block：按时间顺序记录 thought / tool（按 toolCallId 原地更新）/ text / system
-    fn record_block(&self, event: &Value) {
+    fn record_block_locked(&self, event: &Value) {
         let kind = event.get("type").and_then(Value::as_str);
         match kind {
             Some("system") => {
@@ -242,9 +261,43 @@ impl Turn {
     }
 
     /// _emit：记录块 + 追加事件 + 唤醒 SSE 订阅者
-    pub fn emit(&self, event: Value) {
-        self.record_block(&event);
+    pub fn attach_store(&self, store: Arc<Store>) {
+        let _ = self.store_ref.set(store);
+    }
+
+    /// 只发实时事件，不写 blocks/assistant_text（供协议态等瞬时状态使用）。
+    pub fn emit_live_only(&self, event: Value) {
         self.events.lock().unwrap().push(event);
+        self.notify.notify_waiters();
+    }
+
+    /// 先持久当前段、后推带 segment_message_id/timeline_seq 的 SSE 事件。
+    pub fn emit(&self, mut event: Value) {
+        let kind = event.get("type").and_then(Value::as_str).map(str::to_string);
+        let is_block = matches!(kind.as_deref(), Some("text" | "thought" | "tool" | "system"));
+        {
+            let _gate = self.segment_gate.lock().unwrap();
+            if is_block { self.record_block_locked(&event); }
+            let mut ids = None;
+            if let Some(store) = self.store_ref.get() {
+                if is_block {
+                    let blocks = self.blocks.lock().unwrap().clone();
+                    if !blocks.is_empty() {
+                        let (text, thinking) = segment_text_parts(&blocks);
+                        let tid = self.thread_id.lock().unwrap().clone();
+                        if !tid.is_empty() && self.persist_into_locked(store, &tid, &text, &thinking, Some(&blocks), false, None) {
+                            let st = self.persist_state.lock().unwrap();
+                            ids = st.row_id.zip(st.row_seq);
+                        }
+                    }
+                }
+            }
+            if let (Some((rid, rseq)), Some(obj)) = (ids, event.as_object_mut()) {
+                obj.insert("segment_message_id".into(), json!(rid));
+                obj.insert("timeline_seq".into(), json!(rseq));
+            }
+            self.events.lock().unwrap().push(event);
+        }
         self.notify.notify_waiters();
     }
 
@@ -294,38 +347,56 @@ impl Turn {
         tokio::time::timeout(Duration::from_secs(15), notified).await.ok();
     }
 
-    fn clear_buffers(&self) {
+    fn clear_buffers_locked(&self) {
         self.assistant_text.lock().unwrap().clear();
         self.thought_text.lock().unwrap().clear();
         self.blocks.lock().unwrap().clear();
     }
 
-    fn persist_assistant(
+    fn clear_buffers(&self) {
+        let _gate = self.segment_gate.lock().unwrap();
+        self.clear_buffers_locked();
+    }
+
+    fn persist_into_locked(
         &self,
         store: &Store,
         thread_id: &str,
         text: &str,
         thinking: &str,
         blocks: Option<&Vec<Value>>,
-    ) {
-        let _ = store.append_chat_message(
-            thread_id,
-            "assistant",
-            text,
-            &crate::store::utc_now(),
-            None,
-            thinking,
-            blocks
-                .filter(|blocks| !blocks.is_empty())
-                .map(|blocks| Value::Array(blocks.clone()))
-                .as_ref(),
-        );
+        finalize: bool,
+        duration_ms: Option<i64>,
+    ) -> bool {
+        let blocks_value = blocks.filter(|b| !b.is_empty()).map(|b| Value::Array(b.clone()));
+        let empty = text.trim().is_empty() && thinking.trim().is_empty()
+            && blocks_value.as_ref().and_then(|v| v.as_array()).map(Vec::is_empty).unwrap_or(true);
+        let now = crate::store::utc_now();
+        let mut state = self.persist_state.lock().unwrap();
+        let ok = if let Some(id) = state.row_id {
+            if finalize {
+                store.finalize_chat_segment(id, text, thinking, blocks_value.as_ref(), duration_ms.unwrap_or(0), true).is_ok()
+            } else {
+                store.update_chat_message_content(id, text, thinking, blocks_value.as_ref()).is_ok()
+            }
+        } else {
+            if empty { return false; }
+            match store.append_segment_message(thread_id, &self.task_id, text, &now, thinking, blocks_value.as_ref(), finalize) {
+                Ok((id, seq)) => { state.row_id = Some(id); state.row_seq = Some(seq); true }
+                Err(_) => false,
+            }
+        };
+        if ok {
+            if let Some(id) = state.row_id {
+                if state.row_seq.is_none() {
+                    state.row_seq = store.get_chat_message(id).ok().flatten().and_then(|m| m.timeline_seq);
+                }
+            }
+            state.last_sig = (text.len(), thinking.len(), blocks_value.as_ref().and_then(|v| v.as_array()).map(Vec::len).unwrap_or(0));
+        }
+        ok
     }
 
-    /// 把内容写进本回合的 assistant 行：已有 checkpoint 行则原地更新，否则新插入
-    /// 并记住行 id。finalize=true 表示回合收束：内容定稿、created_at 修正为结束
-    /// 时刻、落 duration_ms（checkpoint 首写的 created_at 是中途时间）。
-    /// 返回是否落了库。
     pub fn persist_into(
         &self,
         store: &Store,
@@ -336,121 +407,65 @@ impl Turn {
         finalize: bool,
         duration_ms: Option<i64>,
     ) -> bool {
-        let blocks_value = blocks
-            .filter(|blocks| !blocks.is_empty())
-            .map(|blocks| Value::Array(blocks.clone()));
-        let empty = text.trim().is_empty()
-            && thinking.trim().is_empty()
-            && blocks_value
-                .as_ref()
-                .and_then(|value| value.as_array())
-                .map(Vec::is_empty)
-                .unwrap_or(true);
-        let now = crate::store::utc_now();
-        let mut row = self.persisted_row.lock().unwrap();
-        match *row {
-            Some(id) => {
-                let ok = if finalize {
-                    store
-                        .finalize_chat_message(
-                            id,
-                            text,
-                            thinking,
-                            blocks_value.as_ref(),
-                            &now,
-                            duration_ms.unwrap_or(0),
-                        )
-                        .is_ok()
-                } else {
-                    store
-                        .update_chat_message_content(id, text, thinking, blocks_value.as_ref())
-                        .is_ok()
-                };
-                if ok {
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                if empty {
-                    return false;
-                }
-                match store.append_chat_message(
-                    thread_id,
-                    "assistant",
-                    text,
-                    &now,
-                    None,
-                    thinking,
-                    blocks_value.as_ref(),
-                ) {
-                    Ok(id) => {
-                        *row = Some(id);
-                        if finalize {
-                            let _ = store.finalize_chat_message(
-                                id,
-                                text,
-                                thinking,
-                                blocks_value.as_ref(),
-                                &now,
-                                duration_ms.unwrap_or(0),
-                            );
-                        }
-                        true
-                    }
-                    Err(_) => false,
-                }
-            }
-        }
+        let _gate = self.segment_gate.lock().unwrap();
+        self.persist_into_locked(store, thread_id, text, thinking, blocks, finalize, duration_ms)
     }
 
-    /// 回合收束统一出口：把已缓冲内容写进本回合行（成功/错误/取消都要冲刷）。
-    /// 返回是否落了库（缓冲为空且从未落过返回 false）。
-    pub fn flush_persist(
-        &self,
-        store: &Store,
-        thread_id: &str,
-        finalize: bool,
-        duration_ms: Option<i64>,
-    ) -> bool {
-        let text: String = self.assistant_text.lock().unwrap().join("");
-        let thinking: String = self.thought_text.lock().unwrap().join("");
-        let blocks_snapshot: Vec<Value> = self.blocks.lock().unwrap().clone();
-        self.persist_into(
-            store,
-            thread_id,
-            &text,
-            &thinking,
-            Some(&blocks_snapshot),
-            finalize,
-            duration_ms,
-        )
+    fn flush_persist_locked(&self, store: &Store, thread_id: &str, finalize: bool, duration_ms: Option<i64>) -> bool {
+        let (text, thinking) = segment_text_parts(&self.blocks.lock().unwrap());
+        let blocks = self.blocks.lock().unwrap().clone();
+        self.persist_into_locked(store, thread_id, &text, &thinking, Some(&blocks), finalize, duration_ms)
     }
 
-    /// 回合内增量 checkpoint（checkpoint 定时器每 5s 调一次）：缓冲有变化才写。
-    /// 对齐各 agent CLI 的逐事件落盘习惯——应用中途退出最多丢一个周期。
+    pub fn flush_persist(&self, store: &Store, thread_id: &str, finalize: bool, duration_ms: Option<i64>) -> bool {
+        let _gate = self.segment_gate.lock().unwrap();
+        self.flush_persist_locked(store, thread_id, finalize, duration_ms)
+    }
+
     pub fn checkpoint_tick(&self, store: &Store, thread_id: &str) {
-        if self.is_finished() {
-            return;
+        if self.is_finished() { return; }
+        let _gate = self.segment_gate.lock().unwrap();
+        let (text, thinking) = segment_text_parts(&self.blocks.lock().unwrap());
+        let blocks = self.blocks.lock().unwrap().clone();
+        let sig = (text.len(), thinking.len(), blocks.len());
+        {
+            let state = self.persist_state.lock().unwrap();
+            if state.last_sig == sig && state.row_id.is_some() { return; }
         }
-        let text: String = self.assistant_text.lock().unwrap().join("");
-        let thinking: String = self.thought_text.lock().unwrap().join("");
-        let blocks_len = self.blocks.lock().unwrap().len();
-        let sig = (text.len(), thinking.len(), blocks_len);
-        if *self.persist_sig.lock().unwrap() == sig && self.persisted_row.lock().unwrap().is_some() {
-            return; // 内容没变化（如工具长时间静默执行中）
-        }
-        let blocks_snapshot: Vec<Value> = self.blocks.lock().unwrap().clone();
-        if self.persist_into(store, thread_id, &text, &thinking, Some(&blocks_snapshot), false, None) {
-            *self.persist_sig.lock().unwrap() = sig;
+        if self.persist_into_locked(store, thread_id, &text, &thinking, Some(&blocks), false, None) {
+            self.persist_state.lock().unwrap().last_sig = sig;
         }
     }
 
-    /// 重试路径专用：已冲刷的旧尝试行与本回合脱钩，后续内容另起一行
     pub fn reset_persist_row(&self) {
-        *self.persisted_row.lock().unwrap() = None;
-        *self.persist_sig.lock().unwrap() = (0, 0, 0);
+        let _gate = self.segment_gate.lock().unwrap();
+        if let Some(store) = self.store_ref.get() {
+            let tid = self.thread_id.lock().unwrap().clone();
+            if !tid.is_empty() { self.flush_persist_locked(store, &tid, true, Some(0)); }
+        }
+        self.clear_buffers_locked();
+        *self.persist_state.lock().unwrap() = PersistSegmentState { row_id: None, row_seq: None, last_sig: (0, 0, 0) };
+    }
+
+    pub fn place_steer_and_roll_segment(&self, store: &Store, thread_id: &str, steer_message_id: i64) -> bool {
+        let _gate = self.segment_gate.lock().unwrap();
+        self.flush_persist_locked(store, thread_id, false, None);
+        let current_row = self.persist_state.lock().unwrap().row_id;
+        let placed = match store.place_steer_and_close_segment(steer_message_id, current_row) {
+            Ok(Some(_)) => true,
+            Ok(None) | Err(_) => false,
+        };
+        if !placed { return false; }
+        self.clear_buffers_locked();
+        *self.persist_state.lock().unwrap() = PersistSegmentState { row_id: None, row_seq: None, last_sig: (0, 0, 0) };
+        if let Ok(Some(msg)) = store.get_chat_message(steer_message_id) {
+            if let Ok(value) = serde_json::to_value(msg) {
+                self.events.lock().unwrap().push(json!({ "type": "segment_boundary", "message": value }));
+            }
+        }
+        drop(_gate);
+        self.notify.notify_waiters();
+        true
     }
 
     /// 回合异常收束：先冲刷已流式吐出的内容；缓冲为空时把错误文本落成一条
@@ -1580,6 +1595,17 @@ impl ChatManager {
         attachments: &[Value],
         record_user: bool,
     ) -> Result<String, ChatError> {
+        self.start_turn_with_options_internal(thread_id, prompt, attachments, record_user, &[])
+    }
+
+    fn start_turn_with_options_internal(
+        &self,
+        thread_id: &str,
+        prompt: &str,
+        attachments: &[Value],
+        record_user: bool,
+        initial_steer_ids: &[i64],
+    ) -> Result<String, ChatError> {
         let thread = self.get_thread(thread_id)?;
         let backend = self.backend(&thread.source)?;
         let executable = backend
@@ -1654,7 +1680,7 @@ impl ChatManager {
             .unwrap()
             .insert(thread_id.to_string());
 
-        let result = self.begin_turn(&thread, &backend, executable, prompt, user_attachments, record_user);
+        let result = self.begin_turn(&thread, &backend, executable, prompt, user_attachments, record_user, initial_steer_ids);
         if result.is_err() {
             self.starting_threads.lock().unwrap().remove(thread_id);
         }
@@ -1669,6 +1695,7 @@ impl ChatManager {
         prompt: &str,
         user_attachments: Vec<Value>,
         record_user: bool,
+        initial_steer_ids: &[i64],
     ) -> Result<String, ChatError> {
         let thread_id = thread.id.clone();
         // 区分「用户本轮附件」与「系统上下文种子附件」：
@@ -1771,6 +1798,9 @@ impl ChatManager {
                 )
                 .map_err(|error| ChatError(error.to_string()))?;
         }
+        if !initial_steer_ids.is_empty() {
+            self.store.place_messages_in_timeline(initial_steer_ids).map_err(|e| ChatError(e.to_string()))?;
+        }
         // 长会话治理：自上次 [compaction-point] 以来每满阈值条非系统消息记一次 marker
         let all_msgs = self
             .store
@@ -1825,6 +1855,18 @@ impl ChatManager {
         };
         let turn = Turn::new();
         *turn.thread_id.lock().unwrap() = thread_id.clone();
+        let (initial_row, initial_seq) = self.store
+            .append_segment_message(&thread_id, &turn.task_id, "", &crate::store::utc_now(), "", None, false)
+            .map_err(|e| {
+                self.starting_threads.lock().unwrap().remove(&thread_id);
+                ChatError(e.to_string())
+            })?;
+        turn.attach_store(self.store.clone());
+        {
+            let mut state = turn.persist_state.lock().unwrap();
+            state.row_id = Some(initial_row);
+            state.row_seq = Some(initial_seq);
+        }
         {
             let mut turns = self.turns.lock().unwrap();
             turns.insert(turn.task_id.clone(), turn.clone());
@@ -2803,6 +2845,13 @@ impl ChatManager {
         if self.remove_steer_item(thread_id, steer_id) {
             if let Some(item) = consumed.as_ref() {
                 self.persist_steer_state(item, "consumed", Some(&crate::store::utc_now()));
+                if let Some(mid) = item.message_id {
+                    if let Some(turn) = self.active_turn_for(thread_id) {
+                        turn.place_steer_and_roll_segment(&self.store, thread_id, mid);
+                    } else {
+                        let _ = self.store.place_message_in_timeline(mid);
+                    }
+                }
             }
             crate::logging::info(&format!(
                 "chat steer consumed: thread={thread_id} steer={steer_id}"
@@ -2912,14 +2961,11 @@ impl ChatManager {
         };
         let message_id = self
             .store
-            .append_chat_message(
+            .append_steer_message(
                 thread_id,
-                "user",
                 prompt,
                 &crate::store::utc_now(),
                 attachments_value.as_ref(),
-                "",
-                None,
             )
             .map_err(|error| ChatError(error.to_string()))?;
 
@@ -2962,8 +3008,8 @@ impl ChatManager {
 
         if busy {
             if let Some(client) = client {
-                match thread.source.as_str() {
-                    "codebuddy" => {
+                match Self::steer_delivery_mode(&thread.source) {
+                    "native_steer" => {
                         let mut updated = item.clone();
                         updated.kind = "native_steer".to_string();
                         updated.state = "sending".to_string();
@@ -2974,7 +3020,7 @@ impl ChatManager {
                             manager.run_codebuddy_steer(client, item).await;
                         });
                     }
-                    "claude-code" | "opencode" | "minimax-code" | "mimo-code" | "codex" => {
+                    "concurrent_prompt" => {
                         let mut updated = item.clone();
                         updated.kind = "native_prompt".to_string();
                         updated.state = "sending".to_string();
@@ -3179,7 +3225,8 @@ impl ChatManager {
             }
         }
         let prompt = texts.join("\n\n");
-        let task_id = self.start_turn_with_options(thread_id, &prompt, &atts, false)?;
+        let steer_ids: Vec<i64> = items.iter().filter_map(|i| i.message_id).collect();
+        let task_id = self.start_turn_with_options_internal(thread_id, &prompt, &atts, false, &steer_ids)?;
         // 回合确实起动了才落库 dispatched（前端据此显示「已作为下一轮发出」）；
         // 起失败会走 drain_local_steers 的回退分支把状态写回 queued，不谎报已发出。
         for item in items {
@@ -3191,6 +3238,14 @@ impl ChatManager {
         ));
         self.emit_steer_update(thread_id);
         Ok(task_id)
+    }
+
+    pub(crate) fn steer_delivery_mode(source: &str) -> &'static str {
+        match source {
+            "codebuddy" => "native_steer",
+            "claude-code" | "opencode" | "minimax-code" | "mimo-code" | "codex" => "concurrent_prompt",
+            _ => "queue_turn",
+        }
     }
 
     pub fn active_task_id_for(&self, thread_id: &str) -> Option<String> {
@@ -3789,16 +3844,16 @@ impl ChatManager {
         let message_id = match activity.message_id {
             Some(message_id) => message_id,
             None => {
-                match self.store.append_chat_message(
+                match self.store.append_segment_message(
                     thread_id,
-                    "assistant",
+                    &format!("post_turn:{}", activity.started_at_iso),
                     &activity.text,
                     &activity.started_at_iso,
-                    None,
                     &activity.thinking,
                     Some(&blocks),
+                    false,
                 ) {
-                    Ok(message_id) => message_id,
+                    Ok((message_id, _seq)) => message_id,
                     Err(error) => {
                         crate::logging::warn(&format!(
                             "chat post-turn persist failed: thread={thread_id} err={error}"
@@ -3809,13 +3864,13 @@ impl ChatManager {
             }
         };
         if settled {
-            let ok = self.store.finalize_chat_message(
+            let ok = self.store.finalize_chat_segment(
                 message_id,
                 &activity.text,
                 &activity.thinking,
                 Some(&blocks),
-                &activity.last_update_at,
                 duration_ms,
+                true,
             );
             if let Err(error) = ok {
                 crate::logging::warn(&format!(
@@ -6047,6 +6102,50 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
 
     /// 插话标记落库（manager 级）：send_steer 落 queued，消费后落 consumed + 送达时刻。
     /// 这条链路对应用户的真实困惑「插话到底有没有进 agent」——没有落库标记就无从判断。
+    #[tokio::test]
+    async fn steer_segment_local_queue_places_fifo_and_early_abort_keeps_null() {
+        let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let thread = create_kimi_thread(&manager, home.path());
+        manager.store.append_chat_message(&thread.id, "assistant", "上一轮回复", "t-old", None, "", None).unwrap();
+        let dummy = Turn::new();
+        *dummy.thread_id.lock().unwrap() = thread.id.clone();
+        let dummy_id = dummy.task_id.clone();
+        manager.turns.lock().unwrap().insert(dummy_id.clone(), dummy);
+        manager.send_steer(&thread.id, "排队一", &[]).await.unwrap();
+        manager.send_steer(&thread.id, "排队二", &[]).await.unwrap();
+        assert_eq!(manager.steers_for(&thread.id).len(), 2);
+        let before = manager.store.thread_messages(&thread.id, 50).unwrap();
+        assert!(!before.iter().any(|m| m.text == "排队一" || m.text == "排队二"), "未下发插话不得进主历史");
+        manager.turns.lock().unwrap().retain(|id, _| id != &dummy_id);
+        manager.drain_local_steers(&thread.id);
+        let task_id = manager.active_task_id_for(&thread.id).expect("drain starts turn");
+        wait_turn(&manager, &task_id, 10).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let msgs = manager.store.thread_messages(&thread.id, 100).unwrap();
+            if msgs.iter().any(|m| m.text == "排队二" && m.steer_state.as_deref() == Some("dispatched")) { break; }
+            if std::time::Instant::now() > deadline { panic!("steers not dispatched: {msgs:?}"); }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let msgs = manager.store.thread_messages(&thread.id, 100).unwrap();
+        let texts: Vec<&str> = msgs.iter().map(|m| m.text.as_str()).collect();
+        let p_old = texts.iter().position(|t| *t == "上一轮回复").unwrap();
+        let p1 = texts.iter().position(|t| *t == "排队一").unwrap();
+        let p2 = texts.iter().position(|t| *t == "排队二").unwrap();
+        let pa = msgs.iter().position(|m| m.role == "assistant" && m.text.contains("排队一")).unwrap();
+        assert!(p_old < p1 && p1 < p2 && p2 < pa, "FIFO order wrong: {texts:?}");
+
+        let early = manager.store.append_steer_message(&thread.id, "早退插话", "t-early", None).unwrap();
+        manager.starting_threads.lock().unwrap().insert(thread.id.clone());
+        let result = manager.start_turn_with_options_internal(&thread.id, "继续", &[], false, &[early]);
+        manager.starting_threads.lock().unwrap().remove(&thread.id);
+        assert!(result.is_err(), "starting_threads 占用应早退");
+        assert_eq!(manager.store.get_chat_message(early).unwrap().unwrap().timeline_seq, None);
+    }
+
     #[tokio::test]
     async fn steer_state_is_persisted_from_queue_to_consumed() {
         let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -9041,5 +9140,57 @@ mod available_commands_tests {
             &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}),
         );
         assert_eq!(manager.thread_available_commands("t1").len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod steer_segment_tests {
+    use super::*;
+
+    #[test]
+    fn steer_segment_splits_continuous_text_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("i.sqlite")).unwrap());
+        let th: ChatThread = serde_json::from_value(json!({
+            "id":"seg-t","source":"kimi-code","title":"段测试","workdir":"/tmp",
+            "created_at":"t0","updated_at":"t0"
+        })).unwrap();
+        store.create_thread(&th).unwrap();
+        store.append_chat_message(&th.id, "user", "主问题", "t1", None, "", None).unwrap();
+        let turn = Turn::new();
+        *turn.thread_id.lock().unwrap() = th.id.clone();
+        turn.attach_store(store.clone());
+        let (row_id, row_seq) = store.append_segment_message(&th.id, &turn.task_id, "", "t1", "", None, false).unwrap();
+        {
+            let mut st = turn.persist_state.lock().unwrap();
+            st.row_id = Some(row_id); st.row_seq = Some(row_seq);
+        }
+        turn.emit_text("前半", false, true);
+        assert!(store.thread_messages(&th.id, 20).unwrap().iter().any(|m| m.text.contains("前半")), "SSE 前必须已持久");
+        let steer_mid = store.append_steer_message(&th.id, "插话内容", "t2", None).unwrap();
+        assert!(turn.place_steer_and_roll_segment(&store, &th.id, steer_mid));
+        assert!(!turn.place_steer_and_roll_segment(&store, &th.id, steer_mid), "重复消费回调不得二次切段");
+        turn.emit_text("后半", false, true);
+        turn.emit_text("，继续", false, true);
+        turn.flush_persist(&store, &th.id, true, Some(100));
+        let msgs = store.thread_messages(&th.id, 30).unwrap();
+        let texts: Vec<&str> = msgs.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["主问题", "前半", "插话内容", "后半，继续"], "seq ordered texts: {texts:?}");
+        let seqs: Vec<i64> = msgs.iter().map(|m| m.timeline_seq.unwrap()).collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+        assert!(turn.blocks.lock().unwrap().len() >= 1, "切分后新段只含新段块");
+        assert!(turn.blocks.lock().unwrap().iter().all(|b| !b["text"].as_str().unwrap_or("").contains("前半")));
+    }
+
+    #[test]
+    fn steer_segment_delivery_mode_matrix() {
+        assert_eq!(ChatManager::steer_delivery_mode("codebuddy"), "native_steer");
+        assert_eq!(ChatManager::steer_delivery_mode("claude-code"), "concurrent_prompt");
+        assert_eq!(ChatManager::steer_delivery_mode("minimax-code"), "concurrent_prompt");
+        assert_eq!(ChatManager::steer_delivery_mode("mimo-code"), "concurrent_prompt");
+        assert_eq!(ChatManager::steer_delivery_mode("codex"), "concurrent_prompt");
+        assert_eq!(ChatManager::steer_delivery_mode("kimi-code"), "queue_turn");
+        assert_eq!(ChatManager::steer_delivery_mode("unknown-agent"), "queue_turn");
+        let _turn_live: fn(&Turn, Value) = Turn::emit_live_only; let _ = _turn_live;
     }
 }

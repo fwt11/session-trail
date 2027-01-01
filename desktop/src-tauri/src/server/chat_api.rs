@@ -130,6 +130,7 @@ pub async fn chat_capabilities_real(State(state): State<SharedState>) -> Respons
                 .and_then(Value::as_str)
                 .map(String::from);
             if let (Some(source), Some(object)) = (source, agent.as_object_mut()) {
+                object.insert("steer_mode".to_string(), Value::from(crate::chat::manager::ChatManager::steer_delivery_mode(&source)));
                 if let Some(entry) = snapshot.get(&source) {
                     object.insert("quota".to_string(), entry.clone());
                 }
@@ -409,6 +410,7 @@ pub async fn chat_thread(
         &hidden_roots,
         &mut git_cache,
     );
+    let steer_mode = crate::chat::manager::ChatManager::steer_delivery_mode(&thread.source);
     let mut thread_value = serde_json::to_value(thread).unwrap_or(Value::Null);
     if let Some(object) = thread_value.as_object_mut() {
         object.insert("project_root".to_string(), Value::from(project_root));
@@ -431,6 +433,7 @@ pub async fn chat_thread(
     }
     json_response(serde_json::json!({
         "thread": thread_value,
+        "steer_mode": steer_mode,
         "messages": messages_value,
         "underlay": underlay,
         "steers": serde_json::to_value(chat.steers_for(&thread_id)).unwrap_or(Value::Array(Vec::new())),

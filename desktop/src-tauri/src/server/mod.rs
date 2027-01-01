@@ -3292,5 +3292,24 @@ for line in sys.stdin:
         assert!(!fail_parent.exists(), "本次新建的空父目录应在失败后回滚");
         assert!(parent.is_dir(), "之前成功存在的父目录不能被误删");
     }
+
+    #[tokio::test]
+    async fn steer_segment_http_thread_exposes_mode() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let th: crate::models::ChatThread = serde_json::from_value(serde_json::json!({
+            "id":"steer-http-t","source":"codebuddy","title":"CB","workdir":"/tmp",
+            "created_at":"t","updated_at":"t"
+        })).unwrap();
+        rt.store.create_thread(&th).unwrap();
+        let c = HttpClient::new(rt).await;
+        let (st, body) = c.get("/api/chat/thread?id=steer-http-t").await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["steer_mode"].as_str(), Some("native_steer"), "{body}");
+        let (_, caps) = c.get("/api/chat/capabilities").await;
+        let found = caps["agents"].as_array().unwrap().iter().any(|a| a["source"] == "codebuddy" && a["steer_mode"] == "native_steer");
+        assert!(found || caps["agents"].as_array().unwrap().is_empty(), "capabilities steer_mode: {caps}");
+    }
 }
 
