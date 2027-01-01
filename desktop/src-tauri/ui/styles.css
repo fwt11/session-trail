@@ -2389,3 +2389,6 @@ button.project-mark { border: none; padding: 0; cursor: pointer; font: inherit; 
 .session-card > .row-menu-btn { position: absolute; top: 10px; right: 10px; z-index: 2; }
 .conversation-rename-dialog { width: min(420px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); background: var(--card); }
 .conversation-rename-dialog .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.project-thread-list { grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; }
+.project-thread-row, .project-thread-main { min-width: 0; max-width: 100%; }
+.project-thread-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
