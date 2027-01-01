@@ -1172,7 +1172,7 @@ body:not([data-view="chat"]) #mobile-sidebar-toggle { display: none !important; 
   right: 0;
   top: 0;
   height: 3px;
-  background: linear-gradient(90deg, #4c8569, #3b82c4, #8b5cf6, #d9773b, #eab308, #4c8569);
+  background: linear-gradient(90deg, var(--forest), var(--rust), var(--forest));
   background-size: 200% 100%;
   animation: chat-flow-gradient 2.6s linear infinite;
   pointer-events: none;
@@ -1186,13 +1186,13 @@ body:not([data-view="chat"]) #mobile-sidebar-toggle { display: none !important; 
   margin-left: 8px;
   vertical-align: -2px;
   border-radius: 50%;
-  background: conic-gradient(from 0deg, #4c8569, #3b82c4, #8b5cf6, #d9773b, #eab308, #4c8569);
+  background: conic-gradient(from 0deg, var(--forest), var(--rust), var(--forest));
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.6px), #000 calc(100% - 2.4px));
   mask: radial-gradient(farthest-side, transparent calc(100% - 2.6px), #000 calc(100% - 2.4px));
   animation: spin .9s linear infinite;
 }
 .chat-msg.is-streaming .chat-step:has(.chat-step-icon.status-in_progress) {
-  background-image: linear-gradient(100deg, rgba(76, 133, 105, 0) 22%, rgba(76, 133, 105, .12) 40%, rgba(124, 92, 231, .14) 52%, rgba(59, 130, 196, .12) 64%, rgba(76, 133, 105, 0) 78%);
+  background-image: linear-gradient(100deg, rgba(76, 133, 105, 0) 22%, rgba(76, 133, 105, .12) 45%, rgba(180, 83, 9, .10) 58%, rgba(76, 133, 105, 0) 78%);
   background-size: 240% 100%;
   animation: chat-flow-gradient 2.4s linear infinite;
 }
@@ -1201,7 +1201,7 @@ body:not([data-view="chat"]) #mobile-sidebar-toggle { display: none !important; 
   height: 14px;
   border: none;
   border-radius: 50%;
-  background: conic-gradient(from 0deg, #4c8569, #3b82c4, #8b5cf6, #d9773b, #eab308, #4c8569);
+  background: conic-gradient(from 0deg, var(--forest), var(--rust), var(--forest));
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.8px));
   mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.8px));
   animation: spin 1s linear infinite;
@@ -2419,3 +2419,17 @@ button.project-mark { border: none; padding: 0; cursor: pointer; font: inherit; 
 #attention-running-list { display: grid; gap: 6px; margin-top: 8px; }
 .skills-back-btn { margin-bottom: 8px; padding-left: 0; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
 @media (max-width: 1000px) { .view-tab { padding-left: 8px; padding-right: 8px; } .topbar { padding-left: 12px; padding-right: 12px; gap: 8px; } .topbar-actions { gap: 6px; } }
+
+/* 运行状态：默认简洁品牌色；选择活力时恢复彩虹动效 */
+html[data-motion-style="vivid"] .chat-process[data-running="1"]::before {
+  background: linear-gradient(90deg, #4c8569, #3b82c4, #8b5cf6, #d9773b, #eab308, #4c8569);
+}
+html[data-motion-style="vivid"] .chat-process[data-running="1"] > summary::after,
+html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step-icon.status-in_progress {
+  background: conic-gradient(from 0deg, #4c8569, #3b82c4, #8b5cf6, #d9773b, #eab308, #4c8569);
+}
+html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step-icon.status-in_progress) {
+  background-image: linear-gradient(100deg, rgba(76, 133, 105, 0) 22%, rgba(76, 133, 105, .12) 40%, rgba(124, 92, 231, .14) 52%, rgba(59, 130, 196, .12) 64%, rgba(76, 133, 105, 0) 78%);
+}
+.chat-protocol-note, .chat-typing-quiet { color: var(--muted); font-size: calc(11px * var(--font-scale)); }
+.chat-protocol-note:empty, .chat-typing-quiet:empty { display: none; }

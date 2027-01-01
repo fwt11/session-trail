@@ -2729,6 +2729,7 @@ const chatState = {
   approvalTimers: {},
   // 回合外活动：agent 在本回合结束后仍在继续工作的线程（后端为准，见 /api/chat/activity）
   activity: {},
+  protocolStateByThread: {},
   activityTimer: null,
   thoughtNode: null,
   stepsNode: null,
@@ -5315,6 +5316,16 @@ async function loadChatActivity() {
   chatState.activity = map;
   applyActivityBadges();
   renderBackgroundNotice();
+  if (result.active_quiet_secs && typeof result.active_quiet_secs === "object") {
+    runStatus.quietSecs = new Map(Object.entries(result.active_quiet_secs).map(([k, v]) => [k, Number(v) || 0]));
+  }
+  if (result.protocol_states && typeof result.protocol_states === "object") {
+    if (!chatState.protocolStateByThread) chatState.protocolStateByThread = {};
+    for (const [tid, snap] of Object.entries(result.protocol_states)) {
+      if (snap && snap.state_reported !== false) chatState.protocolStateByThread[tid] = snap;
+    }
+  }
+  renderRunningMetaExtras();
   syncPostTurnMessagesToView(map);
   attentionPollTick += 1;
   if (attentionPollTick % 2 === 0 && !document.hidden) refreshAttentionSummary().catch(() => {});
@@ -6065,7 +6076,9 @@ async function selectThread(threadId) {
     markThreadRead(threadId, seqs.length ? Math.max(...seqs) : undefined);
   }
   container.scrollTop = container.scrollHeight;
+  if (result.active_quiet_secs != null) runStatus.quietSecs.set(threadId, Number(result.active_quiet_secs) || 0);
   if (chatState.streams[threadId]) showTypingIndicator();
+  renderRunningMetaExtras();
   syncComposerState();
   updateComposerPlaceholder();
   loadThreadConfig(thread).catch(() => {});
@@ -7039,7 +7052,7 @@ function appendStreamingBubble() {
 // 那条提示看着像坏了，反而干扰：2026-12-27 用户明确要求——整轮会话没停时，
 // 就让 Running 左边的圈一直转，用户自己知道对话没结束、会等（参考客户端的做法）。
 // 所以这里改成常驻状态条：转动的圈 + 「运行中」+ 已运行时长，回合结束才撤。
-const runStatus = { startedAt: new Map(), timer: null };
+const runStatus = { startedAt: new Map(), timer: null, quietSecs: new Map() };
 
 function formatRunDuration(secs) {
   const total = Math.max(0, Math.floor(secs));
@@ -7066,6 +7079,8 @@ function showTypingIndicator() {
       element("span", "run-status-spinner"),
       element("span", "chat-typing-label", t("chat.running")),
       element("span", "chat-typing-elapsed", ""),
+      element("span", "chat-protocol-note", ""),
+      element("span", "chat-typing-quiet", ""),
     );
     container.append(node);
   }
@@ -7080,6 +7095,44 @@ function updateRunStatusElapsed() {
   const threadId = chatState.activeThreadId;
   const startedAt = runStatus.startedAt.get(threadId) || Date.now();
   el.textContent = formatRunDuration((Date.now() - startedAt) / 1000);
+  renderRunningMetaExtras();
+}
+
+function formatQuietNote(seconds) {
+  const n = Number(seconds) || 0;
+  if (n < 120) return "";
+  return t("chat.quiet_minutes", { m: Math.floor(n / 60) });
+}
+
+function protocolStateNoteText(state) {
+  if (!state || typeof state !== "object") return "";
+  if (state.phase === "requires_action") return t("chat.proto_requires_action");
+  if (state.phase === "unknown") return t("chat.proto_unknown");
+  if (state.phase === "idle" && Array.isArray(state.background) && state.background.length > 0) {
+    return t("chat.proto_bg_running", { n: state.background.length });
+  }
+  return "";
+}
+
+function applyProtocolStateSnapshot(threadId, state) {
+  if (!threadId || !state) return;
+  if (!chatState.protocolStateByThread) chatState.protocolStateByThread = {};
+  chatState.protocolStateByThread[threadId] = state;
+  if (chatState.activeThreadId === threadId) renderProtocolStateLine();
+}
+
+function renderRunningMetaExtras() {
+  const node = document.querySelector(".chat-typing");
+  if (!node) return;
+  const threadId = chatState.activeThreadId;
+  const quietEl = node.querySelector(".chat-typing-quiet");
+  if (quietEl) quietEl.textContent = formatQuietNote(runStatus.quietSecs?.get(threadId) || 0);
+  const protoEl = node.querySelector(".chat-protocol-note");
+  if (protoEl) protoEl.textContent = protocolStateNoteText(chatState.protocolStateByThread?.[threadId]);
+}
+
+function renderProtocolStateLine() {
+  renderRunningMetaExtras();
 }
 
 function startRunStatusTimer() {
@@ -7484,6 +7537,10 @@ function removeUnfinishedCheckpoint(container) {
 // 流式事件按线程路由：累计进该线程的 stream.blocks 缓冲，只有"正在查看这个线程"
 // 才写 DOM。切到别的线程时其他线程的回合照跑，切回来由 selectThread 用缓冲恢复。
 function handleChatEvent(threadId, event) {
+  if (event.type === "session_state" || (event.type === "system" && event.code === "session_state")) {
+    if (threadId) applyProtocolStateSnapshot(threadId, event);
+    return;
+  }
   if (event.type === "steer") {
     if (threadId) loadSteers(threadId).catch(() => {});
     return;
@@ -8932,6 +8989,22 @@ function saveFonts(fonts) {
   } catch (error) { /* 隐私模式：仅本次会话生效 */ }
 }
 
+const MOTION_KEY = "session-trail.motion-style";
+function loadMotionStyle() {
+  try { return localStorage.getItem(MOTION_KEY) === "vivid" ? "vivid" : "calm"; } catch (e) { return "calm"; }
+}
+function applyMotionStyle(style) {
+  document.documentElement.dataset.motionStyle = style === "vivid" ? "vivid" : "calm";
+}
+function renderMotionSettings() {
+  const current = loadMotionStyle();
+  document.querySelectorAll("#settings-motion-style [data-motion]").forEach((btn) => {
+    const on = btn.dataset.motion === current;
+    btn.classList.toggle("is-active", on);
+    btn.setAttribute("aria-checked", String(on));
+  });
+}
+
 // 设置弹窗里的四路字族下拉 + 五档字号
 function renderFontSettings() {
   const fonts = loadFonts();
@@ -8973,6 +9046,7 @@ function renderFontSettings() {
       scaleHost.append(button);
     }
   }
+  renderMotionSettings();
 }
 
 function bindFontSettings() {
@@ -8992,7 +9066,15 @@ function bindFontSettings() {
       saveFonts(next);
     });
   }
-}
+
+  document.querySelectorAll("#settings-motion-style [data-motion]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.motion === "vivid" ? "vivid" : "calm";
+      try { localStorage.setItem(MOTION_KEY, val); } catch (e) { /* ignore */ }
+      applyMotionStyle(val);
+      renderMotionSettings();
+    });
+  });}
 
 
 async function openPath(target) {
@@ -9124,6 +9206,7 @@ async function initialize() {
   // 主题：三态循环 + 跟随系统变化
   document.getElementById("theme-toggle").addEventListener("click", cycleTheme);
   applyTheme();
+  applyMotionStyle(loadMotionStyle());
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     if ((localStorage.getItem(THEME_KEY) || "auto") === "auto") applyTheme();
   });

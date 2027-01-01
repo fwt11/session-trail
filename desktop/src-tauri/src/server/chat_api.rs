@@ -452,9 +452,11 @@ pub async fn chat_thread(
             );
         }
     }
+    let active_quiet_secs = chat.active_quiet_secs_map().get(&thread_id).copied();
     json_response(serde_json::json!({
         "thread": thread_value,
         "steer_mode": steer_mode,
+        "active_quiet_secs": active_quiet_secs,
         "messages": messages_value,
         "underlay": underlay,
         "steers": serde_json::to_value(chat.steers_for(&thread_id)).unwrap_or(Value::Array(Vec::new())),
@@ -924,13 +926,18 @@ pub async fn chat_config_refresh(
 /// 丢弃，界面却显示「完成于 07:07」——用户完全不知道 agent 还在干活，很可能直接
 /// 关掉软件。这个端点就是给界面挂「后台仍在运行」提示用的。
 pub async fn chat_activity(State(state): State<SharedState>) -> Response {
-    let threads = state
-        .runtime
-        .chat
-        .as_ref()
-        .map(|chat| chat.post_turn_summaries())
-        .unwrap_or_default();
-    json_response(serde_json::json!({ "threads": threads }))
+    let Some(chat) = state.runtime.chat.as_ref() else {
+        return json_response(serde_json::json!({
+            "threads": [],
+            "active_quiet_secs": {},
+            "protocol_states": {},
+        }));
+    };
+    json_response(serde_json::json!({
+        "threads": chat.post_turn_summaries(),
+        "active_quiet_secs": chat.active_quiet_secs_map(),
+        "protocol_states": chat.protocol_state_map(),
+    }))
 }
 
 /// GET /api/chat/approvals?thread_id= 或 ?project=<root|none>（项目审批收件箱）

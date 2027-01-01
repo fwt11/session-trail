@@ -102,6 +102,7 @@ pub struct Turn {
     persist_state: Mutex<PersistSegmentState>,
     segment_gate: Mutex<()>,
     store_ref: std::sync::OnceLock<Arc<Store>>,
+    last_content_at: Mutex<Instant>,
 }
 
 pub type TurnHandle = Arc<Turn>;
@@ -135,7 +136,12 @@ impl Turn {
             persist_state: Mutex::new(PersistSegmentState { row_id: None, row_seq: None, last_sig: (0, 0, 0) }),
             segment_gate: Mutex::new(()),
             store_ref: std::sync::OnceLock::new(),
+            last_content_at: Mutex::new(Instant::now()),
         })
+    }
+
+    pub fn quiet_secs(&self) -> u64 {
+        self.last_content_at.lock().unwrap_or_else(|e| e.into_inner()).elapsed().as_secs()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -274,6 +280,14 @@ impl Turn {
     /// 先持久当前段、后推带 segment_message_id/timeline_seq 的 SSE 事件。
     pub fn emit(&self, mut event: Value) {
         let kind = event.get("type").and_then(Value::as_str).map(str::to_string);
+        let contentful = match kind.as_deref() {
+            Some("text" | "thought") => event.get("text").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false),
+            Some("tool") => true,
+            _ => false,
+        };
+        if contentful {
+            *self.last_content_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
         let is_block = matches!(kind.as_deref(), Some("text" | "thought" | "tool" | "system"));
         {
             let _gate = self.segment_gate.lock().unwrap();
@@ -948,11 +962,6 @@ impl PostTurnActivity {
             }
             _ => {}
         }
-    }
-
-    /// 记一条协议态事实（system 块）：回合外的事实也要落库，刷新后仍在
-    fn record_state_fact(&mut self, text: &str) {
-        self.record_system_fact("session_state", text);
     }
 
     /// 记一条系统事实（system 块）：回合外的事实也要落库，刷新后仍在
@@ -3679,22 +3688,17 @@ impl ChatManager {
             }
         }
         let event = json!({
-            "type": "system",
+            "type": "session_state",
             "code": "session_state",
             "text": text,
             "phase": state.phase,
             "background": state.background,
             "stop_reason": state.stop_reason,
         });
-        // 事实必须真的被用户看到，才算「已陈述」：回合内进对话流，回合外落回合外活动。
-        let stated = if let Some(turn) = self.active_turn_for(thread_id) {
-            turn.emit(event);
-            true
-        } else {
-            self.record_post_turn_state_fact(thread_id, &text)
-        };
-        if !stated {
-            return;
+        // 协议态是瞬时事实：只推实时 SSE（有活跃回合时），不持久化为聊天块；
+        // 无回合时也不写 post_turn blocks，前端实时状态区由 SSE 与 activity 顶层快照恢复。
+        if let Some(turn) = self.active_turn_for(thread_id) {
+            turn.emit_live_only(event);
         }
         crate::logging::info(&format!(
             "chat acp reported state: thread={thread_id} {text}"
@@ -3705,16 +3709,43 @@ impl ChatManager {
             .insert(thread_id.to_string(), (signature, text));
     }
 
-    /// 回合结束后才到的协议态事实：记进回合外活动（随回合外内容一起落库，
-    /// 刷新后仍在）。没有回合外活动就无处可记——返回 false，签名不落，
-    /// 下一次状态变化还会再尝试一次。
-    fn record_post_turn_state_fact(&self, thread_id: &str, text: &str) -> bool {
-        let mut activities = self.post_turn.lock().unwrap();
-        let Some(activity) = activities.get_mut(thread_id) else {
-            return false;
-        };
-        activity.record_state_fact(text);
-        true
+    /// 所有未完成回合的静默秒数（threadId -> 秒），供 Running 条实时展示。
+    pub fn active_quiet_secs_map(&self) -> std::collections::BTreeMap<String, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        let turns = self.turns.lock().unwrap();
+        for turn in turns.values() {
+            if turn.is_finished() {
+                continue;
+            }
+            let tid = turn.thread_id.lock().unwrap().clone();
+            if !tid.is_empty() {
+                out.insert(tid, turn.quiet_secs());
+            }
+        }
+        out
+    }
+
+    /// 已向客户端上报过 state_update 的协议状态快照（threadId -> snapshot）。
+    pub fn protocol_state_map(&self) -> std::collections::BTreeMap<String, Value> {
+        let mut out = std::collections::BTreeMap::new();
+        let clients = self.acp_clients.lock().unwrap();
+        for (thread_id, (client, _)) in clients.iter() {
+            let state = client.session_state();
+            if !state.state_reported {
+                continue;
+            }
+            let capabilities = client.capabilities();
+            out.insert(thread_id.clone(), json!({
+                "phase": state.phase,
+                "state_reported": state.state_reported,
+                "background": state.background,
+                "stop_reason": state.stop_reason,
+                "unfinished_tools": state.unfinished_tools,
+                "last_state_at": state.last_state_at,
+                "protocol_version": capabilities.protocol_version,
+            }));
+        }
+        out
     }
 
     /// 接住回合外到达的 session/update（agent 在 prompt 返回后仍在继续工作）。
@@ -7711,6 +7742,31 @@ for line in sys.stdin:
         assert!(!assistant.contains("Session not found"), "不应把 ACP 错误当最终回复: {assistant}");
     }
 
+    #[test]
+    fn live_only_state_emit_quiet_and_map_track_content() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = make_manager(home.path(), data.path());
+        let turn = Turn::new();
+        *turn.thread_id.lock().unwrap() = "thread-q-test".to_string();
+        turn.emit(json!({"type": "text", "text": "第一段正文"}));
+        assert_eq!(turn.blocks.lock().unwrap().len(), 1);
+        turn.emit_live_only(json!({"type": "session_state", "code": "session_state", "phase": "idle"}));
+        assert_eq!(turn.blocks.lock().unwrap().len(), 1, "emit_live_only 绝不写 blocks");
+        let (events, _) = turn.snapshot_from(0);
+        assert_eq!(events.last().unwrap()["type"], "session_state");
+
+        *turn.last_content_at.lock().unwrap() = Instant::now() - Duration::from_secs(130);
+        assert!(turn.quiet_secs() >= 130);
+        manager.turns.lock().unwrap().insert(turn.task_id.clone(), turn.clone());
+        let map = manager.active_quiet_secs_map();
+        assert!(map.get("thread-q-test").copied().unwrap_or(0) >= 130, "{map:?}");
+        turn.emit(json!({"type": "text", "text": "新输出"}));
+        assert!(manager.active_quiet_secs_map().get("thread-q-test").copied().unwrap_or(999) < 5);
+        turn.finish();
+        assert!(!manager.active_quiet_secs_map().contains_key("thread-q-test"));
+    }
+
     #[tokio::test]
     async fn state_update_replaces_stall_guess_with_factual_notice() {
         let _guard = E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -7773,6 +7829,10 @@ for line in sys.stdin:
             .iter()
             .find(|event| event["code"] == "session_state")
             .expect("应推送协议态事实而非停滞猜谜");
+        assert_eq!(state_event["type"], "session_state", "实时协议态事件类型独立");
+        assert!(turn.blocks.lock().unwrap().iter().all(|b| b["code"] != "session_state"), "协议态绝不写进段 blocks");
+        let persisted = manager.store.thread_messages(&thread.id, 100).unwrap();
+        assert!(persisted.iter().all(|m| m.blocks.iter().all(|b| b["code"] != "session_state")), "协议态绝不落库为聊天块");
         let text = state_event["text"].as_str().unwrap();
         assert!(text.contains("后台仍有 1 项工作"), "应列出后台工作: {text}");
         assert!(!text.contains("可能"), "不再用二选一猜谜: {text}");
@@ -7842,6 +7902,10 @@ for line in sys.stdin:
             .iter()
             .find(|event| event["code"] == "session_state")
             .expect("收到 state_update 就应立刻陈述协议态事实");
+        assert_eq!(fact["type"], "session_state");
+        assert!(turn.blocks.lock().unwrap().iter().all(|b| b["code"] != "session_state"), "协议态不写 blocks");
+        let persisted = manager.store.thread_messages(&thread.id, 100).unwrap();
+        assert!(persisted.iter().all(|m| m.blocks.iter().all(|b| b["code"] != "session_state")), "协议态不落库");
         let text = fact["text"].as_str().unwrap();
         assert!(text.contains("后台仍有 1 项工作"), "应列出后台工作: {text}");
         assert!(text.contains("后台构建"), "应带上工作名字: {text}");
