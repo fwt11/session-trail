@@ -129,3 +129,51 @@ fn error_404() -> Response {
     apply_security_headers(response.headers_mut());
     response
 }
+
+#[cfg(test)]
+mod ui_css_tests {
+    fn css_text() -> String {
+        let file = super::Ui::get("styles.css").expect("embedded styles.css");
+        String::from_utf8(file.data.to_vec()).expect("utf8 css")
+    }
+
+    #[test]
+    fn ui_css_has_no_self_referential_custom_properties() {
+        let css = css_text();
+        let mut offenders = Vec::new();
+        for line in css.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("--") {
+                continue;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                let name = name.trim();
+                let value = value.split(';').next().unwrap_or("").trim();
+                if value.contains(&format!("var({name})")) {
+                    offenders.push(format!("{name}: {value}"));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "self-referential custom properties: {offenders:?}");
+    }
+
+    #[test]
+    fn dark_theme_defines_its_own_focus_ring_and_process_tokens() {
+        let css = css_text();
+        let dark = css
+            .split(":root[data-theme=\"dark\"] {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("dark token block");
+        assert!(dark.contains("--focus-ring:"), "dark block missing --focus-ring");
+        assert!(dark.contains("--process-bg:"), "dark block missing --process-bg");
+        let light = css
+            .split(":root {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("light token block");
+        assert!(light.contains("--process-bg:"), "light block missing --process-bg");
+        assert!(light.contains("--process-border:"), "light block missing --process-border");
+        assert!(dark.contains("--process-border:"), "dark block missing --process-border");
+    }
+}
