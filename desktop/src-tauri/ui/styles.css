@@ -2389,6 +2389,14 @@ button.project-mark { border: none; padding: 0; cursor: pointer; font: inherit; 
 .session-card > .row-menu-btn { position: absolute; top: 10px; right: 10px; z-index: 2; }
 .conversation-rename-dialog { width: min(420px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); background: var(--card); }
 .conversation-rename-dialog .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.trust-dir-dialog { width: min(480px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); background: var(--card); }
+.trust-dir-dialog .trust-dir-path { display: block; margin: 0 0 14px; padding: 8px 10px; border-radius: 6px; background: var(--paper); color: var(--ink); font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }
+.trust-parent-label { display: flex; align-items: flex-start; gap: 8px; font-size: calc(12px * var(--font-scale)); line-height: 1.5; color: var(--muted); margin-bottom: 6px; }
+.trust-parent-label input { margin-top: 3px; flex: 0 0 auto; }
+.trusted-dirs-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.trusted-dir-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.trusted-dir-row .trusted-dir-path { font-size: calc(12px * var(--font-scale)); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trusted-dir-row .trusted-revoke { flex: 0 0 auto; }
 .project-thread-list { grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; }
 .project-thread-row, .project-thread-main { min-width: 0; max-width: 100%; }
 .project-thread-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }

@@ -461,6 +461,77 @@ pub async fn chat_thread(
     }))
 }
 
+fn trust_parent_of(workdir: &str) -> String {
+    std::path::Path::new(workdir)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn trust_required_response(workdir: &str) -> Response {
+    let mut response = (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "directory_untrusted",
+            "code": "directory_untrusted",
+            "message": "directory not trusted",
+            "workdir": workdir,
+            "parent": trust_parent_of(workdir),
+        })),
+    )
+        .into_response();
+    super::embed::apply_security_headers(response.headers_mut());
+    response
+}
+
+/// 目录信任门禁：必须放在建线程、写 .session-trail、保存附件、start_turn 等任何副作用之前。
+fn ensure_trusted_or_409(state: &SharedState, workdir: &str, payload: &serde_json::Map<String, Value>) -> Result<(), Response> {
+    let data_dir = state.runtime.data_dir.as_deref();
+    if crate::settings::is_workdir_trusted(data_dir, workdir) {
+        return Ok(());
+    }
+    let trust_dir = payload.get("trust_dir").and_then(Value::as_bool).unwrap_or(false);
+    if !trust_dir {
+        return Err(trust_required_response(workdir));
+    }
+    let trust_parent = payload.get("trust_parent").and_then(Value::as_bool).unwrap_or(false);
+    let parent = trust_parent_of(workdir);
+    let chosen = if trust_parent && !parent.is_empty() { parent } else { workdir.to_string() };
+    match crate::settings::add_trusted_dirs(data_dir, &[chosen]) {
+        Ok(_) if crate::settings::is_workdir_trusted(data_dir, workdir) => Ok(()),
+        Ok(_) => Err(trust_required_response(workdir)),
+        Err(error) => {
+            let mut response = (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error, "message": error })),
+            )
+                .into_response();
+            super::embed::apply_security_headers(response.headers_mut());
+            Err(response)
+        }
+    }
+}
+
+fn effective_new_workdir(workdir: Option<&str>) -> String {
+    let raw = workdir.unwrap_or("").trim();
+    if raw.is_empty() {
+        return dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(".")).to_string_lossy().into_owned();
+    }
+    let expanded = if raw == "~" {
+        dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir().map(|h| h.join(rest)).unwrap_or_else(|| std::path::PathBuf::from(raw))
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().unwrap_or_default().join(expanded)
+    };
+    abs.to_string_lossy().into_owned()
+}
+
 /// POST /api/chat/new
 pub async fn chat_new(
     State(state): State<SharedState>,
@@ -508,6 +579,10 @@ pub async fn chat_new(
         }
         Some(_) => return invalid_request(),
     }
+    let target_workdir = effective_new_workdir(workdir);
+    if let Err(resp) = ensure_trusted_or_409(&state, &target_workdir, payload) {
+        return resp;
+    }
     let respect_quota = payload.get("respect_quota").and_then(Value::as_bool).unwrap_or(false);
     match chat.create_thread(source, workdir, title, &settings, respect_quota) {
         Ok(thread) => {
@@ -537,6 +612,13 @@ pub async fn chat_send(
     let Ok(thread_id) = str_field(payload, "thread_id", 128) else {
         return invalid_request();
     };
+    let thread = match chat.get_thread(thread_id) {
+        Ok(thread) => thread,
+        Err(error) => return chat_error(&error.to_string()),
+    };
+    if let Err(resp) = ensure_trusted_or_409(&state, &thread.workdir, payload) {
+        return resp;
+    }
     let prompt = match payload.get("prompt").and_then(Value::as_str) {
         Some(prompt) if prompt.len() <= super::CHAT_BODY_MAX => prompt,
         _ => return invalid_request(),
@@ -1263,6 +1345,24 @@ pub async fn chat_handoff(
         Ok(value) => value,
         Err(response) => return response,
     };
+    let resolved_workdir = workdir
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if let Some(tid) = source_session.strip_prefix("__thread__:") {
+                chat.get_thread(tid).ok().map(|t| t.workdir)
+            } else if let Some((src, sid)) = source_session.split_once(':') {
+                state.runtime.store.get_session(src, sid).ok().flatten().map(|s| s.workdir)
+            } else {
+                None
+            }
+        });
+    let Some(target_workdir) = resolved_workdir else {
+        return chat_error("session not found");
+    };
+    if let Err(resp) = ensure_trusted_or_409(&state, &target_workdir, payload) {
+        return resp;
+    }
     let polish = payload.get("polish").and_then(Value::as_bool).unwrap_or(false);
     match chat
         .create_handoff_thread(source_session, target_source, workdir, polish)
@@ -1317,6 +1417,9 @@ pub async fn chat_overlay(
         Ok(value) => value,
         Err(response) => return response,
     };
+    if let Err(resp) = ensure_trusted_or_409(&state, workdir, payload) {
+        return resp;
+    }
     match chat.create_overlay_thread(target_source, Some(workdir), layers, title) {
         Ok((thread, stats, overlay_path, task_id)) => {
             let (project_root, project_created) =

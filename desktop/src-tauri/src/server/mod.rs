@@ -599,6 +599,23 @@ mod tests {
             let text = body.to_string();
             Self::parse(&self.raw("POST", path, Some(&text), true, true).await)
         }
+
+        async fn put(&self, path: &str, body: Value) -> (u16, Value) {
+            let text = body.to_string();
+            Self::parse(&self.raw("PUT", path, Some(&text), true, true).await)
+        }
+
+        async fn trust_dirs(&self, roots: &[&std::path::Path]) {
+            let (_, cur) = self.get("/api/settings").await;
+            let mut list: Vec<String> = cur["trusted_dirs"].as_array().cloned().unwrap_or_default()
+                .into_iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            for r in roots {
+                let s = r.to_string_lossy().into_owned();
+                if !list.contains(&s) { list.push(s); }
+            }
+            let (st, _) = self.put("/api/settings", serde_json::json!({ "trusted_dirs": list })).await;
+            assert_eq!(st, 200);
+        }
     }
 
     fn enc(value: &str) -> String {
@@ -1146,6 +1163,7 @@ mod tests {
 
         let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, false, true).unwrap());
         let client = HttpClient::new(runtime).await;
+        client.trust_dirs(&[work_root.path()]).await;
         let (status, body) = client.post("/api/projects/add", serde_json::json!({ "path": proj_str })).await;
         assert_eq!(status, 200, "{body}");
 
@@ -1166,7 +1184,7 @@ mod tests {
         assert_eq!(status, 200);
         assert!(!unregistered.join(".session-trail").exists(), "未登记目录不得写入项目记忆");
 
-        let (status, _) = client.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": "/" })).await;
+        let (status, _) = client.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": "/", "trust_dir": true })).await;
         assert_eq!(status, 200);
         assert!(!std::path::Path::new("/.session-trail").exists(), "文件系统根绝不被写入记忆目录");
 
@@ -1177,6 +1195,7 @@ mod tests {
         let proj2_str = proj2.to_string_lossy().into_owned();
         let runtime2 = Arc::new(Runtime::start(home.path(), data2.path(), false, false, false).unwrap());
         let client2 = HttpClient::new(runtime2).await;
+        client2.trust_dirs(&[work_root.path()]).await;
         let (status, body) = client2.post("/api/projects/add", serde_json::json!({ "path": proj2_str })).await;
         assert_eq!(status, 200, "{body}");
         let (status, _) = client2.post("/api/chat/new", serde_json::json!({ "source": "kimi-code", "workdir": proj2_str })).await;
@@ -1300,6 +1319,7 @@ for line in sys.stdin:
 
         let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, false, true).unwrap());
         let client = HttpClient::new(runtime.clone()).await;
+        client.trust_dirs(&[base_dir.path()]).await;
 
         let (status, _) = client.get("/api/projects/tasks?root_path=/unregistered-xyz").await;
         assert_eq!(status, 404);
@@ -2167,6 +2187,7 @@ for line in sys.stdin:
     }
 
     async fn start_steer_thread(c: &HttpClient, source: &str, workdir: &std::path::Path, marker_prompt: &str) -> String {
+        c.trust_dirs(&[workdir]).await;
         let (status, body) = c.post("/api/chat/new", serde_json::json!({
             "source": source, "workdir": workdir.to_string_lossy(), "respect_quota": false
         })).await;
@@ -2212,6 +2233,7 @@ for line in sys.stdin:
 
         let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
         let c = HttpClient::new(rt.clone()).await;
+        c.trust_dirs(&[base.path()]).await;
         struct PathGuard(String);
         impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
         let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
@@ -2518,6 +2540,7 @@ for line in sys.stdin:
 
         let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
         let c = HttpClient::new(rt.clone()).await;
+        c.trust_dirs(&[base.path()]).await;
         let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
         std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
         let chat = rt.chat.as_ref().unwrap().clone();
@@ -2595,6 +2618,7 @@ for line in sys.stdin:
 
         let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
         let c = HttpClient::new(rt.clone()).await;
+        c.trust_dirs(&[base.path()]).await;
         struct PathGuard(String);
         impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
         let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
@@ -2826,6 +2850,7 @@ for line in sys.stdin:
             "2026-12-26T00:00:00+00:00",
         ).unwrap();
         let client = HttpClient::new(runtime).await;
+        client.trust_dirs(&[handoff_dir.path()]).await;
 
         let payload = serde_json::json!({
             "source_session": "kimi-code:handoff-src",
@@ -3350,5 +3375,102 @@ for line in sys.stdin:
         let rs: Vec<&str> = got["attention_reasons"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
         assert!(rs.contains(&"approval") && rs.contains(&"failed") && rs.contains(&"unread"), "{rs:?}");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_trust_gate_blocks_side_effects_and_revokes() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let kimi = bin.join("kimi");
+        std::fs::write(&kimi, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        struct PathGuard(String);
+        impl Drop for PathGuard { fn drop(&mut self) { std::env::set_var("PATH", &self.0); } }
+        let _pg = PathGuard(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+
+        let data = tempfile::tempdir().unwrap();
+        let work_root = tempfile::tempdir().unwrap();
+        let repo_a = work_root.path().join("repo-a");
+        let repo_b = work_root.path().join("parent/repo-b");
+        let repo_c = work_root.path().join("parent/repo-c");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&repo_c).unwrap();
+
+        let runtime = Arc::new(Runtime::start(home.path(), data.path(), false, false, true).unwrap());
+        let store = runtime.store.clone();
+        let client = HttpClient::new(runtime).await;
+        let a_str = repo_a.to_string_lossy().into_owned();
+
+        // 1. chat/new 未信任 409 且零副作用（不建 thread、不写 .session-trail）
+        let before = store.list_threads(100).unwrap().len();
+        let (st, body) = client.post("/api/chat/new", serde_json::json!({"source":"kimi-code","workdir":a_str})).await;
+        assert_eq!(st, 409, "{body}");
+        assert_eq!(body["code"], "directory_untrusted", "{body}");
+        assert_eq!(body["error"], "directory_untrusted", "{body}");
+        assert!(body["parent"].as_str().unwrap_or("").ends_with(work_root.path().file_name().unwrap().to_str().unwrap()));
+        assert_eq!(store.list_threads(100).unwrap().len(), before);
+        assert!(!repo_a.join(".session-trail").exists());
+
+        // 2. handoff 显式与缺省 workdir、overlay 均未信任先 409（早于目标 executable 检查）
+        store.create_thread(&proj_test_thread("tid-untrusted", &a_str)).unwrap();
+        let (st, b1) = client.post("/api/chat/handoff", serde_json::json!({
+            "source_session": "kimi-code:s1", "target_source": "kimi-code", "workdir": a_str
+        })).await;
+        assert_eq!((st, b1["code"].as_str().unwrap_or("")), (409, "directory_untrusted"), "{b1}");
+        let (st, b2) = client.post("/api/chat/handoff", serde_json::json!({
+            "source_session": "__thread__:tid-untrusted", "target_source": "nonexistent-target-xyz"
+        })).await;
+        assert_eq!((st, b2["code"].as_str().unwrap_or("")), (409, "directory_untrusted"), "{b2}");
+        let (st, b3) = client.post("/api/chat/overlay", serde_json::json!({
+            "target_source": "kimi-code", "workdir": a_str, "layers": []
+        })).await;
+        assert_eq!((st, b3["code"].as_str().unwrap_or("")), (409, "directory_untrusted"), "{b3}");
+        assert_eq!(store.list_threads(100).unwrap().len(), before + 1);
+        assert!(!repo_a.join(".session-trail").exists());
+
+        // 3. trust_dir + trust_parent 持久化父目录，兄弟目录随之放行
+        let b_str = repo_b.to_string_lossy().into_owned();
+        let parent_str = repo_b.parent().unwrap().to_string_lossy().into_owned();
+        let (st, body) = client.post("/api/chat/new", serde_json::json!({
+            "source": "kimi-code", "workdir": b_str, "trust_dir": true, "trust_parent": true
+        })).await;
+        assert_eq!(st, 200, "{body}");
+        let (_, settings) = client.get("/api/settings").await;
+        assert_eq!(settings["trusted_dirs"], serde_json::json!([parent_str]));
+        assert!(data.path().join("settings.json").is_file());
+        let c_str = repo_c.to_string_lossy().into_owned();
+        let (st, _) = client.post("/api/chat/new", serde_json::json!({"source":"kimi-code","workdir":c_str})).await;
+        assert_eq!(st, 200);
+
+        // trust_parent=false 只信任本目录，且后续同目录无需再带 trust_dir
+        let (st, _) = client.post("/api/chat/new", serde_json::json!({
+            "source": "kimi-code", "workdir": a_str, "trust_dir": true
+        })).await;
+        assert_eq!(st, 200);
+        let (_, settings) = client.get("/api/settings").await;
+        let td: Vec<&str> = settings["trusted_dirs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(td.contains(&a_str.as_str()) && td.contains(&parent_str.as_str()));
+        let (st, _) = client.post("/api/chat/new", serde_json::json!({"source":"kimi-code","workdir":a_str})).await;
+        assert_eq!(st, 200);
+
+        // 4. 撤销后 chat_send 重拦截且零新消息；带 trust_dir 重试过门禁
+        let (st, _) = client.put("/api/settings", serde_json::json!({"trusted_dirs": []})).await;
+        assert_eq!(st, 200);
+        let msg_before = store.thread_messages("tid-untrusted", 100).unwrap().len();
+        let (st, body) = client.post("/api/chat/send", serde_json::json!({"thread_id":"tid-untrusted","prompt":"hi"})).await;
+        assert_eq!((st, body["code"].as_str().unwrap_or("")), (409, "directory_untrusted"), "{body}");
+        assert_eq!(store.thread_messages("tid-untrusted", 100).unwrap().len(), msg_before);
+        let (st, body) = client.post("/api/chat/send", serde_json::json!({
+            "thread_id": "tid-untrusted", "prompt": "hi", "trust_dir": true
+        })).await;
+        assert_ne!(body["code"].as_str().unwrap_or(""), "directory_untrusted", "带 trust_dir 重试必须通过门禁: {st} {body}");
+        assert_ne!(st, 409, "带 trust_dir 重试不应再 409: {body}");
+    }
 }
+
 

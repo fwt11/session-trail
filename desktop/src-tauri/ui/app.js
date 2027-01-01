@@ -6355,39 +6355,65 @@ function renderAgentSwitch(thread) {
   button.onclick = () => { menu.hidden = !menu.hidden; };
 }
 
-// 目录信任（P0-6）：我们会在工作目录里建 .session-trail/ 项目记忆并让 Agent 在此工作，
-// 首次使用某目录时先问一次；信任记录只存在本机 localStorage。
-const TRUSTED_DIRS_KEY = "session-trail.trusted-dirs";
-
-function trustedDirs() {
-  try {
-    const raw = localStorage.getItem(TRUSTED_DIRS_KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    return Array.isArray(list) ? list.filter((item) => typeof item === "string") : [];
-  } catch (error) {
-    return [];
-  }
+// 目录信任（后端权威）：localStorage 不再保存信任；未信任目录由后端返回 409 directory_untrusted，
+// 用户确认后才带 trust_dir/trust_parent 重试一次，信任根持久化在服务端 settings.json。
+function promptTrustDirectory(workdir, parent) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "confirm-dialog trust-dir-dialog";
+    const title = element("h3", "section-title", t("chat.trust_dialog_title"));
+    const body = element("p", "trust-dir-body", t("chat.trust_dialog_body"));
+    const pathEl = element("code", "trust-dir-path", workdir || "");
+    const label = element("label", "trust-parent-label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "trust-parent-cb";
+    cb.checked = false;
+    const hasParent = Boolean(parent) && parent !== workdir;
+    if (hasParent) label.append(cb, document.createTextNode(t("chat.trust_parent_label", { parent })));
+    else label.hidden = true;
+    const actions = element("div", "dialog-actions");
+    const cancel = element("button", "button trust-cancel", t("dialog.cancel"));
+    cancel.type = "button";
+    const ok = element("button", "button button-accent trust-ok", t("chat.trust_confirm"));
+    ok.type = "button";
+    actions.append(cancel, ok);
+    dialog.append(title, body, pathEl, label, actions);
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      if (dialog.open) dialog.close();
+      resolve(val);
+    };
+    cancel.addEventListener("click", () => finish({ ok: false, trustParent: false }));
+    ok.addEventListener("click", () => finish({ ok: true, trustParent: hasParent && cb.checked }));
+    dialog.addEventListener("cancel", (ev) => { ev.preventDefault(); finish({ ok: false, trustParent: false }); });
+    dialog.addEventListener("close", () => { finish({ ok: false, trustParent: false }); dialog.remove(); });
+    document.body.append(dialog);
+    dialog.showModal();
+    ok.focus();
+  });
 }
 
-function isTrustedDir(path) {
-  const target = String(path || "");
-  if (!target) return true;
-  return trustedDirs().some((item) => target === item || target.startsWith(`${item}/`));
-}
-
-async function ensureDirTrusted(path) {
-  const target = String(path || "");
-  if (!target || isTrustedDir(target)) return true;
-  const ok = await confirmDialog(t("chat.trust_dir_confirm", { path: target }));
-  if (!ok) return false;
+async function apiWithTrustRetry(path, body) {
   try {
-    const list = trustedDirs();
-    if (!list.includes(target)) list.push(target);
-    localStorage.setItem(TRUSTED_DIRS_KEY, JSON.stringify(list));
+    return await api(path, { method: "POST", body: JSON.stringify(body) });
   } catch (error) {
-    // 隐私模式写不进去：本次仍放行，下次再问
+    const code = error.payload?.code || error.payload?.error;
+    if (code !== "directory_untrusted") throw error;
+    const wd = error.payload?.workdir || body.workdir || "";
+    const decision = await promptTrustDirectory(wd, error.payload?.parent || "");
+    if (!decision.ok) {
+      const cancelled = new Error("trust cancelled");
+      cancelled.cancelledTrust = true;
+      throw cancelled;
+    }
+    return api(path, {
+      method: "POST",
+      body: JSON.stringify({ ...body, trust_dir: true, trust_parent: decision.trustParent }),
+    });
   }
-  return true;
 }
 
 async function createThread() {
@@ -6397,16 +6423,12 @@ async function createThread() {
     return null;
   }
   const workdir = chatState.presetProjectRoot || document.getElementById("chat-workdir").value.trim();
-  if (!(await ensureDirTrusted(workdir))) return null;
   try {
-    const result = await api("/api/chat/new", {
-      method: "POST",
-      body: JSON.stringify({
-        source,
-        workdir: workdir || null,
-        settings: chatState.startSettings,
-        respect_quota: true,
-      }),
+    const result = await apiWithTrustRetry("/api/chat/new", {
+      source,
+      workdir: workdir || null,
+      settings: chatState.startSettings,
+      respect_quota: true,
     });
     chatState.presetProjectRoot = null;
     if (result.thread.source && result.thread.source !== source) {
@@ -6417,6 +6439,7 @@ async function createThread() {
     await selectThread(result.thread.id);
     return result.thread;
   } catch (error) {
+    if (error.cancelledTrust) return null;
     showToast(error.payload?.message ? tb(error.payload.message) : t("chat.create_failed"));
     return null;
   }
@@ -7784,13 +7807,10 @@ async function sendPrompt() {
   showTypingIndicator();
   startApprovalPolling(threadId);
   try {
-    const result = await api("/api/chat/send", {
-      method: "POST",
-      body: JSON.stringify({
-        thread_id: threadId,
-        prompt,
-        attachments: attachmentsPayload.length ? attachmentsPayload : undefined,
-      }),
+    const result = await apiWithTrustRetry("/api/chat/send", {
+      thread_id: threadId,
+      prompt,
+      attachments: attachmentsPayload.length ? attachmentsPayload : undefined,
     });
     chatState.streams[threadId].taskId = result.task_id;
   } catch (error) {
@@ -7798,6 +7818,10 @@ async function sendPrompt() {
     syncComposerState();
     removeTypingIndicator();
     stopApprovalPolling(threadId);
+    if (error.cancelledTrust) {
+      input.value = prompt;
+      return;
+    }
     const message = error.payload?.message ? tb(error.payload.message) : t("chat.send_failed");
     container.append(element("div", "chat-error", message));
     return;
@@ -8561,11 +8585,43 @@ async function refreshMaintenance() {
   } catch (error) { /* 静默：统计失败不打断设置页 */ }
 }
 
+function renderTrustedDirs(dirs) {
+  const list = document.getElementById("trusted-dirs-list");
+  if (!list) return;
+  list.replaceChildren();
+  const items = Array.isArray(dirs) ? dirs : [];
+  if (!items.length) {
+    list.append(element("p", "project-section-hint trusted-empty", t("settings.trusted_empty")));
+    return;
+  }
+  for (const dir of items) {
+    const row = element("div", "trusted-dir-row");
+    const code = element("code", "trusted-dir-path", dir);
+    code.title = dir;
+    const btn = element("button", "text-button trusted-revoke", t("settings.trusted_revoke"));
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const next = items.filter((d) => d !== dir);
+        const saved = await api("/api/settings", { method: "PUT", body: JSON.stringify({ trusted_dirs: next }) });
+        renderTrustedDirs(saved.trusted_dirs || []);
+      } catch (error) {
+        btn.disabled = false;
+        showToast(t("settings.save_failed"));
+      }
+    });
+    row.append(code, btn);
+    list.append(row);
+  }
+}
+
 async function openSettings() {
   document.getElementById("settings-dialog").showModal();
   await refreshMaintenance();
   const settings = await api("/api/settings").catch(() => ({}));
   document.getElementById("settings-interval").value = settings.scan_interval_secs || 300;
+  renderTrustedDirs(settings.trusted_dirs);
   renderFontSettings();
 }
 
