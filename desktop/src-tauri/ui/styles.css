@@ -2444,3 +2444,10 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 .chat-sidebar .project-children { margin: 2px 0 4px 28px; padding-left: 0; }
 .project-meta-config { display: inline-flex; align-items: center; gap: 6px; }
 .project-meta-config select { max-width: 140px; }
+
+.chat-dock-section + .chat-dock-section { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.chat-dock-section-title { margin: 0 0 10px; font-size: calc(13px * var(--font-scale)); font-weight: 600; color: var(--ink); }
+.chat-dock-source { margin: 0 0 6px; font-size: calc(11px * var(--font-scale)); color: var(--muted); }
+.dock-done-tasks { margin-top: 10px; }
+.dock-done-tasks summary { cursor: pointer; color: var(--muted); font-size: calc(12px * var(--font-scale)); padding: 4px 0; }
+.dock-done-tasks .chat-dock-list { margin-top: 6px; }

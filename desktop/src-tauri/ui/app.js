@@ -3208,7 +3208,8 @@ async function loadProjectThreadsPage(root, options = {}) {
 
 // ---- P1-1 右侧 dock：待办 / 用量 / 后台（默认折叠，不动 .shell-chat 网格） ----
 const DOCK_KEY = "session-trail.dock";
-const dockState = { open: false, tab: "todos" };
+const dockState = { open: false, tab: "work" };
+const DOCK_TABS = ["work", "subagents", "usage", "activity"];
 
 function loadDockState() {
   try {
@@ -3216,7 +3217,9 @@ function loadDockState() {
     if (!raw) return;
     const parsed = JSON.parse(raw);
     dockState.open = Boolean(parsed.open);
-    if (parsed.tab) dockState.tab = parsed.tab;
+    let tab = parsed.tab === "todos" || parsed.tab === "plan" ? "work" : parsed.tab;
+    if (!DOCK_TABS.includes(tab)) tab = "work";
+    dockState.tab = tab;
   } catch (error) { /* 隐私模式：用默认值 */ }
 }
 
@@ -3257,13 +3260,13 @@ function renderDock() {
   const tabs = element("div", "chat-dock-tabs");
   tabs.setAttribute("role", "tablist");
   for (const [key, label] of [
-    ["todos", t("dock.tab_todos")],
-    ["plan", t("dock.tab_plan")],
+    ["work", t("dock.tab_work")],
     ["subagents", t("dock.tab_subagents")],
     ["usage", t("dock.tab_usage")],
     ["activity", t("dock.tab_activity")],
   ]) {
     const btn = element("button", "chat-dock-tab" + (dockState.tab === key ? " is-active" : ""), label);
+    btn.dataset.tab = key;
     btn.type = "button";
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", String(dockState.tab === key));
@@ -3291,8 +3294,7 @@ function renderDock() {
   body.setAttribute("role", "tabpanel");
   body.setAttribute("aria-labelledby", `dock-tab-${dockState.tab}`);
   host.append(bar, body);
-  if (dockState.tab === "todos") renderDockTodos(body, thread);
-  else if (dockState.tab === "plan") renderDockPlan(body, thread);
+  if (dockState.tab === "work") renderDockWork(body, thread);
   else if (dockState.tab === "subagents") renderDockSubagents(body, thread);
   else if (dockState.tab === "usage") renderDockUsage(body, thread);
   else renderDockActivity(body, thread);
@@ -3345,14 +3347,14 @@ function renderPlanCard(plan) {
   return card;
 }
 
-async function renderDockPlan(body, thread) {
+async function renderDockPlanSection(container, thread) {
   const threadId = thread?.id;
   if (!threadId) {
-    body.append(element("p", "chat-dock-empty", t("dock.empty_plan")));
+    container.append(element("p", "chat-dock-empty", t("dock.empty_plan")));
     return;
   }
   const holder = element("div", "chat-dock-list");
-  body.append(holder);
+  container.append(holder);
   holder.append(element("p", "chat-dock-hint", t("dock.loading")));
   let plans = Array.isArray(thread.plan) ? thread.plan : [];
   try {
@@ -3451,47 +3453,92 @@ async function renderDockSubagents(body, thread) {
   for (const child of children) holder.append(renderSubagentCard(child));
 }
 
-// 待办：项目级 TASKS.md 的只读视图（写操作仍只在项目工作台，避免两处写同一文件）
-async function renderDockTodos(body, thread) {
+function partitionDockTasks(tasks) {
+  const active = [], done = [];
+  for (const task of Array.isArray(tasks) ? tasks : []) {
+    if (task?.status === "done") done.push(task);
+    else active.push(task);
+  }
+  return { active, done };
+}
+
+function makeDockTaskRow(task) {
+  const row = element("div", "chat-dock-row" + (task.status === "done" ? " is-done" : ""));
+  row.append(
+    element("span", "chat-dock-row-text", task.text || ""),
+    element("span", "chat-dock-row-status", t(`project.task_st_${task.status || "todo"}`)),
+  );
+  return row;
+}
+
+function renderDockWork(body, thread) {
+  body.replaceChildren();
+  const planSection = element("section", "chat-dock-section");
+  planSection.append(element("h3", "chat-dock-section-title", t("dock.work_plan_section")));
+  const planHolder = element("div", "dock-work-plan-body");
+  planSection.append(planHolder);
+
+  const tasksSection = element("section", "chat-dock-section");
+  tasksSection.append(element("h3", "chat-dock-section-title", t("dock.work_tasks_section")));
+  const tasksHolder = element("div", "dock-work-tasks-body");
+  tasksSection.append(tasksHolder);
+
+  body.append(planSection, tasksSection);
+  renderDockPlanSection(planHolder, thread).catch(() => {});
+  renderDockTasksSection(tasksHolder, thread).catch(() => {});
+}
+
+// 项目 TASKS.md 的只读聚合视图：未完成直接列出，已完成收进默认折叠 details。
+async function renderDockTasksSection(container, thread) {
+  const threadId = thread?.id || "";
+  const prevDetails = container.querySelector(".dock-done-tasks");
+  const keepOpen = Boolean(prevDetails?.open && prevDetails.dataset.threadId === threadId);
   const root = thread?.project_root;
   if (!root) {
-    body.append(element("p", "chat-dock-empty", t("dock.empty_todos")));
+    container.replaceChildren(element("p", "chat-dock-empty", t("dock.empty_todos")));
     return;
   }
-  body.append(element("p", "chat-dock-hint", t("dock.loading")));
+  container.replaceChildren(element("p", "chat-dock-hint", t("dock.loading")));
   try {
     const result = await api(`/api/projects/tasks?root_path=${encodeURIComponent(root)}`);
-    if (!body.isConnected) return;
-    body.replaceChildren();
+    if (!container.isConnected) return;
+    container.replaceChildren(element("p", "chat-dock-source", t("dock.todos_source")));
     if (result.enabled === false) {
-      body.append(element("p", "chat-dock-empty", t("dock.todos_disabled")));
+      container.append(element("p", "chat-dock-empty", t("dock.todos_disabled")));
       return;
     }
     const tasks = Array.isArray(result.tasks) ? result.tasks : [];
     if (!tasks.length) {
-      body.append(element("p", "chat-dock-empty", t("dock.empty_todos")));
+      container.append(element("p", "chat-dock-empty", t("dock.empty_todos")));
       return;
     }
     const counts = result.counts || {};
-    body.append(element("p", "chat-dock-hint", t("dock.todos_summary", {
+    container.append(element("p", "chat-dock-hint", t("dock.todos_summary", {
       todo: counts.todo || 0,
       done: counts.done || 0,
       blocked: counts.blocked || 0,
     })));
-    const list = element("div", "chat-dock-list");
-    for (const task of tasks) {
-      const row = element("div", "chat-dock-row" + (task.status === "done" ? " is-done" : ""));
-      row.append(
-        element("span", "chat-dock-row-text", task.text || ""),
-        element("span", "chat-dock-row-status", t(`project.task_st_${task.status || "todo"}`)),
-      );
-      list.append(row);
+    const { active, done } = partitionDockTasks(tasks);
+    if (active.length) {
+      const list = element("div", "chat-dock-list dock-active-list");
+      for (const task of active) list.append(makeDockTaskRow(task));
+      container.append(list);
+    } else if (done.length) {
+      container.append(element("p", "chat-dock-empty", t("dock.all_tasks_done")));
     }
-    body.append(list);
+    if (done.length) {
+      const details = element("details", "dock-done-tasks");
+      details.dataset.threadId = threadId;
+      details.open = keepOpen;
+      details.append(element("summary", "", t("dock.done_tasks", { n: done.length })));
+      const doneList = element("div", "chat-dock-list");
+      for (const task of done) doneList.append(makeDockTaskRow(task));
+      details.append(doneList);
+      container.append(details);
+    }
   } catch (error) {
-    if (!body.isConnected) return;
-    body.replaceChildren();
-    body.append(element("p", "chat-dock-empty", t("dock.todos_unavailable")));
+    if (!container.isConnected) return;
+    container.replaceChildren(element("p", "chat-dock-empty", t("dock.todos_unavailable")));
   }
 }
 
@@ -7571,7 +7618,7 @@ function handleChatEvent(threadId, event) {
       threadId
       && threadId === chatState.activeThreadId
       && dockState.open
-      && dockState.tab === "plan"
+      && dockState.tab === "work"
     ) {
       renderDock();
     }
@@ -8952,40 +8999,44 @@ const FONT_SCALES = [
   { value: 1.1, key: "settings.font_scale_lg" },
   { value: 1.25, key: "settings.font_scale_xl" },
 ];
-const DEFAULT_FONTS = { ui: "sans", body: "sans", code: "mono", mono: "mono", scale: 1 };
+const DEFAULT_FONTS = { ui: "sans", code: "mono", scale: 1 };
+
+function normalizeFontPrefs(parsed) {
+  const p = parsed && typeof parsed === "object" ? parsed : {};
+  const has = (v) => Object.prototype.hasOwnProperty.call(FONT_STACKS, v);
+  const ui = has(p.ui) ? p.ui : (has(p.body) ? p.body : DEFAULT_FONTS.ui);
+  const code = has(p.code) ? p.code : (has(p.mono) ? p.mono : DEFAULT_FONTS.code);
+  const scale = Number(p.scale);
+  return {
+    ui,
+    code,
+    scale: FONT_SCALES.some((step) => step.value === scale) ? scale : DEFAULT_FONTS.scale,
+  };
+}
 
 function loadFonts() {
-  const fallback = { ...DEFAULT_FONTS };
   try {
     const raw = localStorage.getItem(FONT_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) || {};
-    const pick = (key) => (Object.prototype.hasOwnProperty.call(FONT_STACKS, parsed[key]) ? parsed[key] : fallback[key]);
-    const scale = Number(parsed.scale);
-    return {
-      ui: pick("ui"),
-      body: pick("body"),
-      code: pick("code"),
-      mono: pick("mono"),
-      scale: FONT_SCALES.some((step) => step.value === scale) ? scale : fallback.scale,
-    };
+    if (!raw) return { ...DEFAULT_FONTS };
+    return normalizeFontPrefs(JSON.parse(raw));
   } catch (error) {
-    return fallback;
+    return { ...DEFAULT_FONTS };
   }
 }
 
 function applyFonts(fonts) {
+  const f = normalizeFontPrefs(fonts);
   const root = document.documentElement;
-  root.style.setProperty("--font-ui", FONT_STACKS[fonts.ui] || FONT_STACKS.sans);
-  root.style.setProperty("--font-body", FONT_STACKS[fonts.body] || FONT_STACKS.sans);
-  root.style.setProperty("--font-code", FONT_STACKS[fonts.code] || FONT_STACKS.mono);
-  root.style.setProperty("--font-mono", FONT_STACKS[fonts.mono] || FONT_STACKS.mono);
-  root.style.setProperty("--font-scale", String(fonts.scale));
+  root.style.setProperty("--font-ui", FONT_STACKS[f.ui] || FONT_STACKS.sans);
+  root.style.setProperty("--font-body", FONT_STACKS[f.ui] || FONT_STACKS.sans);
+  root.style.setProperty("--font-code", FONT_STACKS[f.code] || FONT_STACKS.mono);
+  root.style.setProperty("--font-mono", FONT_STACKS[f.code] || FONT_STACKS.mono);
+  root.style.setProperty("--font-scale", String(f.scale));
 }
 
 function saveFonts(fonts) {
   try {
-    localStorage.setItem(FONT_KEY, JSON.stringify(fonts));
+    localStorage.setItem(FONT_KEY, JSON.stringify(normalizeFontPrefs(fonts)));
   } catch (error) { /* 隐私模式：仅本次会话生效 */ }
 }
 
@@ -9010,9 +9061,7 @@ function renderFontSettings() {
   const fonts = loadFonts();
   const routes = [
     ["settings-font-ui", "ui"],
-    ["settings-font-body", "body"],
     ["settings-font-code", "code"],
-    ["settings-font-mono", "mono"],
   ];
   for (const [id, route] of routes) {
     const select = document.getElementById(id);
@@ -9052,9 +9101,7 @@ function renderFontSettings() {
 function bindFontSettings() {
   const routes = [
     ["settings-font-ui", "ui"],
-    ["settings-font-body", "body"],
     ["settings-font-code", "code"],
-    ["settings-font-mono", "mono"],
   ];
   for (const [id, route] of routes) {
     const select = document.getElementById(id);
