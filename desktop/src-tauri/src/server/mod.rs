@@ -3243,5 +3243,54 @@ for line in sys.stdin:
         let (_, value) = HttpClient::parse(&raw);
         value["code"].as_str().unwrap_or("").to_string()
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_external_parent_is_created_safely() {
+        let _guard = crate::chat::manager::e2e_tests::E2E_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).env("GIT_TERMINAL_PROMPT","0").output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "x").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+        run_git(&["branch", "feat-dup"]);
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, true, true).unwrap());
+        let c = HttpClient::new(rt).await;
+        let repo_norm = crate::models::normalize_path(&repo.to_string_lossy());
+        let (st, _) = c.post("/api/projects/add", serde_json::json!({"path": repo_norm})).await;
+        assert_eq!(st, 200);
+
+        let target = base.path().join(".worktrees/repo/feat-ext");
+        let parent = target.parent().unwrap().to_path_buf();
+        assert!(!parent.exists());
+        let (st, body) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode":"new", "branch":"feat/ext", "path":target.to_string_lossy(), "base_ref":"main"
+        })).await;
+        assert_eq!(st, 200, "{body}");
+        assert!(parent.is_dir() && target.join(".git").is_file());
+        let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(!exclude.lines().any(|l| l.trim() == "/.worktree/"), "外部 worktree 不应写入主仓 exclude");
+        let list = std::process::Command::new("git").args(["-C", &repo_norm, "worktree", "list", "--porcelain"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&list.stdout).contains(&crate::models::normalize_path(&target.to_string_lossy())));
+
+        let fail_target = base.path().join(".worktrees/rollback-parent/child");
+        let fail_parent = fail_target.parent().unwrap().to_path_buf();
+        let (st, _) = c.post("/api/projects/worktree/add", serde_json::json!({
+            "root_path": repo_norm, "mode":"new", "branch":"feat-dup", "path":fail_target.to_string_lossy(), "base_ref":"main"
+        })).await;
+        assert_eq!(st, 409, "已存在分支应 git 失败");
+        assert!(!fail_parent.exists(), "本次新建的空父目录应在失败后回滚");
+        assert!(parent.is_dir(), "之前成功存在的父目录不能被误删");
+    }
 }
 

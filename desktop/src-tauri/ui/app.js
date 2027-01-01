@@ -3887,6 +3887,19 @@ async function openProjectDirInFileManager(root) {
   }
 }
 
+function suggestWorktreeTarget(root, branch) {
+  const sep = String(root).includes("\\") ? "\\" : "/";
+  const trimmedRoot = String(root || "").replace(/[\\/]$/, "");
+  const rawBranch = String(branch || "") || "branch";
+  const slug = rawBranch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "branch";
+  const join = (a, b) => a.endsWith(sep) ? `${a}${b}` : `${a}${sep}${b}`;
+  const cut = trimmedRoot.lastIndexOf(sep);
+  const parentDir = cut >= 0 ? trimmedRoot.slice(0, cut) : "";
+  const repoName = cut >= 0 ? trimmedRoot.slice(cut + 1) : trimmedRoot;
+  if (parentDir && repoName) return join(join(join(parentDir, ".worktrees"), repoName), slug);
+  return join(join(trimmedRoot || sep, ".worktree"), slug);
+}
+
 async function openNewWorktreeDialog(root) {
   let data;
   try {
@@ -3988,11 +4001,7 @@ async function openNewWorktreeDialog(root) {
   const currentBranch = () => (radioNew.checked ? branchInput.value.trim() : existingSelect.value);
   const currentMode = () => (radioNew.checked ? "new" : "existing");
   const suggestPath = () => {
-    const sep = root.includes("\\") ? "\\" : "/";
-    const trimmedRoot = root.replace(/[\\/]$/, "");
-    const rawBranch = currentBranch() || "branch";
-    const slug = rawBranch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "branch";
-    pathInput.value = `${trimmedRoot}${sep}.worktree${sep}${slug}`;
+pathInput.value = suggestWorktreeTarget(root, currentBranch());
   };
   const syncMode = () => {
     branchField.hidden = !radioNew.checked;

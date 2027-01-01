@@ -1250,30 +1250,8 @@ pub async fn add_worktree(
             "target directory already exists",
         );
     }
-    if in_dot_worktree {
-        let Some(parent) = target_path.parent() else {
-            return invalid();
-        };
-        if std::fs::create_dir_all(parent).is_err() {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "worktree_parent_create_failed",
-                "failed to create .worktree parent directory",
-            );
-        }
-    } else {
-        let parent_ok = target_path
-            .parent()
-            .map(|p| p.is_dir())
-            .unwrap_or(false);
-        if !parent_ok {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "worktree_parent_missing",
-                "parent directory does not exist",
-            );
-        }
-    }
+    let mut created_external_parent: Option<PathBuf> = None;
+
 
     let verify_base = std::process::Command::new("git")
         .arg("-C")
@@ -1283,6 +1261,23 @@ pub async fn add_worktree(
         .output();
     if !matches!(verify_base, Ok(ref out) if out.status.success()) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_base_ref", "base ref not found");
+    }
+
+    let cleanup_created_parent = |slot: &Option<PathBuf>| {
+        if let Some(path) = slot {
+            let _ = std::fs::remove_dir(path);
+        }
+    };
+    if let Some(parent) = target_path.parent() {
+        if !parent.is_dir() {
+            let existed = parent.exists();
+            if std::fs::create_dir_all(parent).is_err() {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "worktree_parent_create_failed", "failed to create worktree parent directory");
+            }
+            if !existed { created_external_parent = Some(parent.to_path_buf()); }
+        }
+    } else {
+        return invalid();
     }
 
     let mut args: Vec<String> = vec![
@@ -1311,10 +1306,17 @@ pub async fn add_worktree(
     .await;
     let output = match run {
         Ok(Ok(out)) => out,
-        Ok(Err(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "worktree_add_failed", &e.to_string()),
-        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "worktree_add_timeout", "git worktree add timed out"),
+        Ok(Err(e)) => {
+            cleanup_created_parent(&created_external_parent);
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "worktree_add_failed", &e.to_string());
+        }
+        Err(_) => {
+            cleanup_created_parent(&created_external_parent);
+            return error_response(StatusCode::GATEWAY_TIMEOUT, "worktree_add_timeout", "git worktree add timed out");
+        }
     };
     if !output.status.success() {
+        cleanup_created_parent(&created_external_parent);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr
             .lines()
