@@ -2396,3 +2396,18 @@ button.project-mark { border: none; padding: 0; cursor: pointer; font: inherit; 
 .chat-send-hint { margin: 0 0 8px; color: var(--muted); font-size: calc(11px * var(--font-scale)); line-height: 1.4; }
 .composer-send.composer-stop-btn { background: var(--card); color: var(--rust-dark); border: 1px solid var(--rust); }
 .composer-send.composer-stop-btn:hover:not(:disabled) { background: var(--paper-deep); box-shadow: none; }
+
+.attention-shell { width: min(1100px, 92vw); grid-template-columns: minmax(0, 1fr); display: block; height: auto; padding: 28px 0 48px; }
+.attention-area { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px clamp(20px, 3vw, 36px) 36px; }
+.attention-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.attention-header h2 { margin: 0; font-family: var(--font-display); font-size: calc(24px * var(--font-scale)); }
+.attention-filter-bar { display: flex; gap: 6px; margin-bottom: 14px; }
+.attention-filter-bar .is-on { border-color: var(--forest); color: var(--forest); background: var(--paper-deep); }
+.attention-main-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.attention-reasons { display: flex; flex-wrap: wrap; gap: 6px; font-size: calc(11px * var(--font-scale)); color: var(--rust-dark); margin-top: 3px; }
+.attention-tab-badge { display: inline-flex; align-items: center; margin-left: 4px; padding: 0 6px; min-width: 18px; justify-content: center; border-radius: 999px; background: var(--rust); color: var(--accent-ink); font-size: calc(11px * var(--font-scale)); line-height: 18px; }
+.attention-running-panel { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 12px; }
+.attention-running-panel summary { cursor: pointer; color: var(--muted); font-size: calc(12px * var(--font-scale)); }
+#attention-running-list { display: grid; gap: 6px; margin-top: 8px; }
+.skills-back-btn { margin-bottom: 8px; padding-left: 0; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
+@media (max-width: 1000px) { .view-tab { padding-left: 8px; padding-right: 8px; } .topbar { padding-left: 12px; padding-right: 12px; gap: 8px; } .topbar-actions { gap: 6px; } }

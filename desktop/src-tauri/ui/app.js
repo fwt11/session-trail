@@ -2295,7 +2295,7 @@ async function openSessionFromSearch(hit) {
 }
 
 function syncSkipLink(viewName) {
-  const safe = ["chat", "timeline", "skills"].includes(viewName) ? viewName : "chat";
+  const safe = ["chat", "timeline", "skills", "attention"].includes(viewName) ? viewName : "chat";
   const link = document.querySelector(".skip-link");
   if (!link) return;
   link.setAttribute("href", `#view-${safe}`);
@@ -2501,6 +2501,130 @@ async function renderUnifiedProjectConversations(wrap, root) {
   await loadProjectConversationsInto(wrap, root, false);
 }
 
+function actionableAttentionItems() {
+  return (chatState.attentionItems || []).filter((item) => (item.attention_reasons || []).some((r) => r === "approval" || r === "failed" || r === "unread"));
+}
+
+function updateAttentionBadge() {
+  const badge = document.getElementById("attention-tab-badge");
+  if (!badge) return;
+  const n = actionableAttentionItems().length;
+  badge.hidden = n === 0;
+  badge.textContent = n > 99 ? "99+" : String(n);
+  const meta = document.getElementById("attention-count-meta");
+  if (meta) meta.textContent = t("attention.count_text", { n: String(n) });
+}
+
+function removeAttentionUnreadLocal(threadId) {
+  chatState.attentionLocalVersion = (chatState.attentionLocalVersion || 0) + 1;
+  const next = [];
+  for (const item of chatState.attentionItems || []) {
+    if (item.thread_id !== threadId) { next.push(item); continue; }
+    const reasons = (item.attention_reasons || []).filter((r) => r !== "unread" && r !== "failed");
+    if (reasons.includes("approval")) next.push({ ...item, unread: false, attention_reasons: reasons });
+  }
+  chatState.attentionItems = next;
+  updateAttentionBadge();
+  if (document.body.dataset.view === "attention") renderAttentionLists();
+}
+
+function markThreadRead(threadId, upToSeq) {
+  if (!threadId) return Promise.resolve(null);
+  const key = String(threadId);
+  if (!chatState.readSeqSent) chatState.readSeqSent = {};
+  const prev = chatState.readSeqSent[key] || 0;
+  if (upToSeq != null && Number.isFinite(Number(upToSeq)) && Number(upToSeq) <= prev) return Promise.resolve(null);
+  const nextSeq = upToSeq != null && Number.isFinite(Number(upToSeq)) ? Math.max(prev, Number(upToSeq)) : prev;
+  chatState.readSeqSent[key] = nextSeq;
+  removeAttentionUnreadLocal(key);
+  const body = { thread_id: String(threadId) };
+  if (upToSeq != null && Number.isFinite(Number(upToSeq))) body.up_to_seq = nextSeq;
+  return api("/api/chat/threads/read", { method: "POST", body: JSON.stringify(body) }).catch(() => {
+    chatState.readSeqSent[key] = prev;
+    return null;
+  });
+}
+
+async function refreshAttentionSummary() {
+  const version = chatState.attentionLocalVersion || 0;
+  try {
+    const result = await api("/api/conversations?attention=true&limit=100");
+    if ((chatState.attentionLocalVersion || 0) !== version) return;
+    const items = result.items || [];
+    ingestConversations(items);
+    chatState.attentionItems = items;
+    updateAttentionBadge();
+    if (document.body.dataset.view === "attention") renderAttentionLists();
+  } catch (error) { /* 轮询失败保持旧值 */ }
+}
+
+async function renderAttentionView() {
+  const seq = (chatState.attentionRenderSeq || 0) + 1;
+  chatState.attentionRenderSeq = seq;
+  try {
+    const [mainRes, runRes] = await Promise.all([
+      api("/api/conversations?attention=true&limit=200"),
+      api("/api/conversations?running=true&limit=100"),
+    ]);
+    if (seq !== chatState.attentionRenderSeq) return;
+    ingestConversations(mainRes.items || []);
+    ingestConversations(runRes.items || []);
+    chatState.attentionItems = mainRes.items || [];
+    chatState.attentionRunningItems = runRes.items || [];
+    chatState.attentionFilter = "all";
+    document.querySelectorAll("[data-att-filter]").forEach((b) => b.classList.toggle("is-on", b.dataset.attFilter === "all"));
+    updateAttentionBadge();
+    renderAttentionLists();
+  } catch (error) {
+    const host = document.getElementById("attention-main-list");
+    if (host) host.textContent = t("error.load_failed");
+  }
+}
+
+function makeAttentionRow(item, isRunning) {
+  const row = element("div", "project-thread-row " + (isRunning ? "attention-running-row" : "attention-main-row"));
+  row.tabIndex = 0; row.setAttribute("role", "button");
+  const main = element("div", "project-thread-main");
+  main.append(element("span", "project-thread-title" + (item.unread ? " is-unread" : ""), item.title || t("session.unnamed")));
+  if (!isRunning) {
+    const reasons = element("span", "attention-reasons");
+    const rs = item.attention_reasons || [];
+    if (rs.includes("approval")) reasons.append(element("span", "", t("attention.reason_approval", { n: String(item.approvals_pending || 1) })));
+    if (rs.includes("failed")) reasons.append(element("span", "", t("attention.reason_failed")));
+    else if (rs.includes("unread")) reasons.append(element("span", "", t("attention.reason_unread")));
+    main.append(reasons);
+  }
+  main.append(element("span", "project-thread-sub", `${sourceLabel(item.source)} · ${formatTime(item.updated_at)}`));
+  const side = element("span", "project-thread-side"); if (item.unread) side.append(makeStatusChip("info", t("attention.reason_unread"), "circle-half")); row.append(main, side);
+  const open = () => {
+    if (!isRunning) removeAttentionUnreadLocal(item.thread_id);
+    openConversationItem(item).catch(() => {});
+  };
+  row.addEventListener("click", open);
+  row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); } });
+  return row;
+}
+
+function renderAttentionLists() {
+  const host = document.getElementById("attention-main-list");
+  if (!host) return;
+  const filter = chatState.attentionFilter || "all";
+  const items = actionableAttentionItems().filter((item) => {
+    const rs = item.attention_reasons || [];
+    if (filter === "approval") return rs.includes("approval");
+    if (filter === "unread") return rs.includes("unread") || rs.includes("failed");
+    return true;
+  });
+  host.replaceChildren();
+  if (!items.length) host.append(element("p", "project-empty-note", t("attention.empty_main")));
+  else for (const item of items) host.append(makeAttentionRow(item, false));
+  const running = chatState.attentionRunningItems || [];
+  const sum = document.getElementById("attention-running-summary");
+  if (sum) sum.textContent = t("attention.running_summary", { n: String(running.length) });
+  const rhost = document.getElementById("attention-running-list");
+  if (rhost) { rhost.replaceChildren(); for (const item of running) rhost.append(makeAttentionRow(item, true)); }
+}
+
 function setSidebarDrawerOpen(open) {
   const on = Boolean(open) && window.innerWidth <= 1000 && document.body.dataset.view === "chat";
   const sidebar = document.querySelector(".chat-sidebar");
@@ -2517,33 +2641,38 @@ function setSidebarDrawerOpen(open) {
 }
 
 function switchView(view) {
-  try { window.localStorage.setItem("session-trail.view", view); } catch (error) { /* 隐私模式 */ }
-  document.body.dataset.view = view;
-  syncSkipLink(view);
-  document.getElementById("view-timeline").hidden = view !== "timeline";
-  document.getElementById("view-chat").hidden = view !== "chat";
-  const skillsView = document.getElementById("view-skills");
-  if (skillsView) skillsView.hidden = view !== "skills";
-  if (view === "skills") loadSkills().catch(() => {});
+  const allowed = ["chat", "timeline", "skills", "attention"];
+  const target = allowed.includes(view) ? view : "chat";
+  if (target === "skills" && document.body.dataset.view !== "skills" && ["chat", "timeline", "attention"].includes(document.body.dataset.view)) {
+    chatState.lastMainView = document.body.dataset.view;
+  }
+  try { window.localStorage.setItem("session-trail.view", target); } catch (error) { /* 隐私模式 */ }
+  document.body.dataset.view = target;
+  syncSkipLink(target);
+  const mainMap = { chat: "view-chat", timeline: "view-timeline", skills: "view-skills", attention: "view-attention" };
+  for (const [key, id] of Object.entries(mainMap)) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = key !== target;
+  }
+  if (target === "skills") loadSkills().catch(() => {});
+  if (target === "attention") renderAttentionView().catch(() => {});
   for (const tab of document.querySelectorAll(".view-tab")) {
-    const active = tab.dataset.view === view;
+    const active = tab.dataset.view === target;
     tab.classList.toggle("is-active", active);
     tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
   }
-  if (view !== "chat") setSidebarDrawerOpen(false);
-  if (view === "chat") {
+  if (target !== "chat") setSidebarDrawerOpen(false);
+  if (target === "chat") {
     startActivityPolling();
     if (projectState.enabled) loadProjects().catch(() => {});
     refreshChat()
       .then(() => {
         if (chatState.activeThreadId) return;
         if (projectState.enabled) {
-          const target = projectState.selectedRoot ||
-            projectState.projects.find((p) => !p.archived)?.root_path || "none";
-          openProject(target).catch(() => {});
-        } else {
-          setChatMode("start");
-        }
+          const targetRoot = projectState.selectedRoot || projectState.projects.find((p) => !p.archived)?.root_path || "none";
+          openProject(targetRoot).catch(() => {});
+        } else setChatMode("start");
       })
       .catch(() => {});
   }
@@ -2553,6 +2682,12 @@ function switchView(view) {
 
 const chatState = {
   conversationByKey: new Map(),
+  lastMainView: "chat",
+  attentionItems: [],
+  attentionRunningItems: [],
+  attentionFilter: "all",
+  attentionLocalVersion: 0,
+  readSeqSent: {},
   contextConversationKeys: [],
   agents: [],
   threads: [],
@@ -5148,6 +5283,7 @@ async function addProjectByPath(path) {
 // 丢弃，界面却显示「完成于 07:07」——用户不知道 agent 还在干活，很可能直接关掉
 // 软件。现在后端把这类线程标出来，界面两处提示：侧栏条目 + 输入框上方横幅。
 
+let attentionPollTick = 0;
 async function loadChatActivity() {
   let result = { threads: [] };
   try {
@@ -5163,6 +5299,8 @@ async function loadChatActivity() {
   applyActivityBadges();
   renderBackgroundNotice();
   syncPostTurnMessagesToView(map);
+  attentionPollTick += 1;
+  if (attentionPollTick % 2 === 0 && !document.hidden) refreshAttentionSummary().catch(() => {});
 }
 
 // 回合外落库消息同步：后端把回合外内容写进独立 assistant 行（同一 message_id 原地更新，
@@ -5905,6 +6043,10 @@ async function selectThread(threadId) {
   renderSteerQueue();
   startApprovalPolling(threadId);
   renderThreadMessageList(container, thread, result);
+  {
+    const seqs = (result.messages || []).map((m) => Number(m.timeline_seq)).filter((n) => Number.isFinite(n));
+    markThreadRead(threadId, seqs.length ? Math.max(...seqs) : undefined);
+  }
   container.scrollTop = container.scrollHeight;
   if (chatState.streams[threadId]) showTypingIndicator();
   syncComposerState();
@@ -7383,6 +7525,10 @@ function handleChatEvent(threadId, event) {
     return;
   }
   if (event.type === "thought" || event.type === "tool" || event.type === "text" || event.type === "system") {
+    if (event.type === "text" && event.text && displayed && document.visibilityState === "visible") {
+      const seq = Number(event.timeline_seq);
+      markThreadRead(threadId, Number.isFinite(seq) && seq > 0 ? seq : undefined);
+    }
     const bucket = segmentBucketForEvent(stream, event);
     appendStreamBlock(bucket, event);
     if (displayed) patchBucketNode(event.segment_message_id != null ? String(event.segment_message_id) : "legacy-live", bucket);
@@ -8836,6 +8982,22 @@ async function initialize() {
   bindControls();
   // 设置页（阶段 2）
   document.getElementById("settings-button").addEventListener("click", openSettings);
+  document.getElementById("open-skills-from-settings")?.addEventListener("click", () => {
+    document.getElementById("settings-dialog").close();
+    switchView("skills");
+  });
+  const backBtn = document.getElementById("skills-back-button");
+  if (backBtn) {
+    backBtn.replaceChildren(iconNode("arrow-left"), element("span", "", t("skill_back")));
+    backBtn.addEventListener("click", () => switchView(chatState.lastMainView || "chat"));
+  }
+  document.querySelectorAll("[data-att-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      chatState.attentionFilter = btn.dataset.attFilter || "all";
+      document.querySelectorAll("[data-att-filter]").forEach((b) => b.classList.toggle("is-on", b === btn));
+      renderAttentionLists();
+    });
+  });
   bindFontSettings();
   // P1-1 右侧 dock：状态持久化 + 开关绑定
   loadDockState();
@@ -8881,6 +9043,7 @@ async function initialize() {
   }
   bindTabListKeyboard(document.getElementById("project-workspace"));
   bindTabListKeyboard(document.getElementById("chat-dock"));
+  bindTabListKeyboard(document.getElementById("view-tabs"));
   document.getElementById("mobile-sidebar-toggle")?.addEventListener("click", () => {
     setSidebarDrawerOpen(!document.querySelector(".chat-sidebar")?.classList.contains("is-drawer-open"));
   });
@@ -8906,6 +9069,7 @@ async function initialize() {
   try { initialView = window.localStorage.getItem("session-trail.view") || "chat"; } catch (error) { /* 隐私模式 */ }
   if (initialView === "chat" && !state.workbench.chat_enabled) initialView = "timeline";
   switchView(initialView);
+  refreshAttentionSummary().catch(() => {});
   window.setInterval(() => {
     if (!document.hidden) {
       Promise.all([loadStatus(), loadTimeline({ quiet: true })]).catch(() => {});

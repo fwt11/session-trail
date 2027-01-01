@@ -36,8 +36,8 @@
       <nav id="view-tabs" class="view-tabs" role="tablist" aria-label="视图" data-i18n-attr="aria-label:view.aria">
         <button type="button" class="view-tab is-active" data-view="chat" role="tab" aria-selected="true" data-i18n="view.chat">项目</button>
         <button type="button" class="view-tab" data-view="timeline" role="tab" aria-selected="false" data-i18n="view.timeline">时间线</button>
-        <button type="button" class="view-tab" data-view="skills" role="tab" aria-selected="false" data-i18n="view.skills">技能</button>
-      </nav>
+      <button type="button" id="attention-view-tab" class="view-tab" data-view="attention" role="tab" aria-selected="false"><span data-i18n="view.attention">待处理</span><span id="attention-tab-badge" class="attention-tab-badge" hidden></span></button>
+        </nav>
       <span class="local-label"><span class="status-dot"></span><span data-i18n="header.local_badge">本地运行 · 元数据索引</span></span>
       <span id="last-scan" class="last-scan" data-i18n="status.not_scanned">尚未扫描</span>
       <span id="update-badge" class="update-badge" hidden></span>
@@ -252,10 +252,24 @@
     </section>
   </main>
 
+  <main id="view-attention" class="shell attention-shell" hidden aria-labelledby="attention-heading" tabindex="-1">
+    <section class="attention-area">
+      <header class="attention-header"><div><p class="eyebrow">INBOX</p><h2 id="attention-heading" data-i18n="view.attention">待处理</h2></div><span id="attention-count-meta" class="result-meta"></span></header>
+      <div class="attention-filter-bar" role="group">
+        <button type="button" class="chip-toggle is-on" data-att-filter="all" data-i18n="attention.filter_all">全部</button>
+        <button type="button" class="chip-toggle" data-att-filter="approval" data-i18n="attention.filter_approval">待审批</button>
+        <button type="button" class="chip-toggle" data-att-filter="unread" data-i18n="attention.filter_unread">未读</button>
+      </div>
+      <div id="attention-main-list" class="attention-main-list"></div>
+      <details id="attention-running-panel" class="attention-running-panel"><summary><span id="attention-running-summary">仍在后台运行</span></summary><div id="attention-running-list"></div></details>
+    </section>
+  </main>
+
   <main class="shell shell-skills" id="view-skills" tabindex="-1" hidden>
     <section class="skills-area" aria-labelledby="skills-heading">
       <header class="skills-header">
         <div>
+          <button id="skills-back-button" class="text-button skills-back-btn" type="button"></button>
           <p class="eyebrow">SKILLS</p>
           <h2 id="skills-heading" data-i18n="skills.heading">技能统一管理</h2>
           <p id="skills-hub" class="skills-hub"></p>
@@ -405,6 +419,7 @@
   </dialog>
   <dialog id="settings-dialog" class="session-dialog" aria-labelledby="settings-title">
     <h2 id="settings-title" class="section-title" data-i18n="settings.title">设置</h2>
+    <section class="settings-section settings-entry-section"><h3 class="section-title" data-i18n="settings.manage_skills">技能管理</h3><button id="open-skills-from-settings" class="button button-dark" type="button" data-i18n="settings.open_skills">打开技能管理</button></section>
     <section class="settings-section">
       <label class="field"><span data-i18n="settings.scan_interval">扫描安全网间隔（秒，60-3600）</span>
         <input id="settings-interval" type="number" min="60" max="3600" step="30">
