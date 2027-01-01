@@ -4389,11 +4389,9 @@ impl ChatManager {
                       当前进行到哪、下一步建议。只输出简报本身，不要寒暄。";
         let mut argv = backend.build_argv(None);
         argv.push(prompt.to_string());
-        if !argv.is_empty()
-            && (cfg!(windows) || resolve_executable(&backend.executable, &[]).is_none())
-        {
-            // PATH 里没有该 CLI（托盘场景）：用候选目录探测到的绝对路径启动。
-            // Windows 一律用绝对路径：CreateProcess 对裸名只补 .exe，.cmd 形态会漏。
+        if !argv.is_empty() {
+            // 始终用上面 backend.resolve_executable() 解析出的绝对路径启动：
+            // 与探测/ACP 解析口径一致，避免裸名在子进程 spawn 时二次查 PATH 跑偏到别的二进制。
             argv[0] = executable;
         }
         let mut spawn = tokio::process::Command::new(&argv[0]);
@@ -7134,7 +7132,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
             )
             .await
             .unwrap();
-        assert_eq!(stats["polished"], json!(false));
+        assert_eq!(stats["polished"], json!(false), "期望降级但 polished=true: stats={stats} brief={:?}", std::fs::read_to_string(&brief_path).unwrap_or_default());
         assert!(stats["polish_note"].as_str().unwrap().contains("机械简报"));
         let brief = std::fs::read_to_string(&brief_path).unwrap();
         assert!(
