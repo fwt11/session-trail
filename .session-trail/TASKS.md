@@ -188,3 +188,4 @@
 
 
 - [ ] **UI 架构后续观察项（P2，非本轮阻塞）**：①原生会话级未读跟踪（本轮 `last_read_timeline_seq` 只覆盖应用内对话）；②跨 Agent fork 的一键引导增强（本轮一键 fork 为同 Agent，跨 Agent 沿用原交接入口）；③评审延后 5 项 Minor：chat_new 相对 workdir 统一绝对化、闭合 assistant 段在整轮结束前及时去掉 live 样式、列表协调器清理时保留 `.chat-error`/`.chat-system-note`、≤620px 顶栏折行高度与抽屉 top 对齐、`/api/chat/threads/read` 参数/存储错误返回 400/500 而非 200；④全量测试间全局 `PATH` 竞争导致的 `handoff_polish_falls_back_with_note_when_too_short` 偶发波动治理（测试隔离 PATH 或串行锁覆盖）。
+- [x] **左栏方案 A：项目单树合一并本地安装 0.2.56（2027-01-01，仅本地未 push）**：移除上方 `#context-thread-section` 独立列表，当前项目自动展开并直接内嵌紧凑单行会话（12 条默认上限+原地展开更多），复用 `conversationMenuEntries` 与状态徽标，修复删除区块时遗留 `renderContextConversations()` 调用导致的 `selectThread` 中断；E2E/截图/全量 cargo（229 过 / 1 quota 基线）通过，`0.2.56` deb 已装机。后续若用户认可可再决定是否推远端发版。
