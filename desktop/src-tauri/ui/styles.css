@@ -2492,3 +2492,11 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 :root[data-theme="dark"] .sidebar-conv-flag.is-approval { background: rgba(217, 151, 59, .2); color: #eab86a; }
 .sidebar-more-convs { margin: 2px 6px 3px 24px; padding: 3px 4px; border: 0; background: transparent; color: var(--muted); font-size: calc(11px * var(--font-scale)); text-align: left; width: fit-content; min-height: 24px; }
 .sidebar-more-convs:hover { color: var(--forest); text-decoration: underline; }
+
+/* 无边框原生窗口：顶栏自绘控制按钮与拖拽区（隐藏时不占空间） */
+.topbar { user-select: none; }
+.window-controls { display: flex; align-items: center; gap: 2px; margin-left: 4px; padding-left: 8px; border-left: 1px solid var(--line); flex: none; }
+.window-controls[hidden] { display: none; }
+.window-ctrl-btn { width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.window-ctrl-btn:hover { background: var(--hover-line); }
+.window-ctrl-close:hover { background: var(--rust); color: var(--accent-ink); }

@@ -14,6 +14,7 @@ pub mod chat_api;
 pub mod conversations_api;
 pub mod embed;
 pub mod projects_api;
+pub mod window_api;
 
 /// chat send 的 prompt 上限（Python CHAT_BODY_MAX）
 pub const CHAT_BODY_MAX: usize = 64 * 1024;
@@ -143,6 +144,8 @@ fn router(state: SharedState) -> Router {
         .route("/api/chat/capabilities", get(chat_api::chat_capabilities_real))
         .route("/api/chat/threads", get(chat_api::chat_threads))
         .route("/api/conversations", get(conversations_api::list_conversations))
+        .route("/api/window/state", get(window_api::window_state))
+        .route("/api/window/control", post(window_api::window_control))
         .route("/api/conversations/hide", post(conversations_api::hide_conversation))
         .route("/api/conversations/rename", post(conversations_api::rename_conversation))
         .route("/api/chat/threads/read", post(chat_api::chat_threads_read))
@@ -3493,6 +3496,23 @@ for line in sys.stdin:
         let reply_pos = msgs.iter().position(|m| m["role"] == "assistant" && (m["text"].as_str().unwrap_or("").contains("CONC_REPLY") || m["blocks"].to_string().contains("CONC_REPLY"))).expect("CONC_REPLY 助手段");
         assert_eq!(msgs.iter().filter(|m| m["role"] == "user" && m["text"].as_str() == Some("CONC_STEER")).count(), 1, "插话用户行唯一");
         assert!(user_pos < reply_pos, "因果顺序必须 插话(seq {:?}) 在回复(seq {:?}) 之前: {msgs:?}", msgs[user_pos]["timeline_seq"], msgs[reply_pos]["timeline_seq"]);
+    }
+
+    #[tokio::test]
+    async fn window_control_headless_safe_and_validates_action() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, false, false).unwrap());
+        let c = HttpClient::new(rt).await;
+        let (st, body) = c.get("/api/window/state").await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["available"], false);
+        assert_eq!(body["maximized"], false);
+        let (st, _) = c.post("/api/window/control", serde_json::json!({"action":"bogus"})).await;
+        assert_eq!(st, 400, "非法窗口动作返回 400");
+        let (st, body) = c.post("/api/window/control", serde_json::json!({"action":"minimize"})).await;
+        assert_eq!(st, 409, "无原生窗口（headless）返回 409 而不 panic: {body}");
+        assert_eq!(body["code"], "window_unavailable");
     }
 
     #[cfg(unix)]

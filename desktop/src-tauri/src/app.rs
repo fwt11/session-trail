@@ -43,6 +43,7 @@ pub fn run_gui() {
         ))
         .setup(|app| {
             let handle = app.handle().clone();
+            crate::server::window_api::set_app_handle(handle.clone());
             tauri::async_runtime::spawn(async move {
                 bootstrap(handle).await;
             });
@@ -452,6 +453,8 @@ fn open_main_window(handle: &AppHandle, url: &str) -> tauri::Result<()> {
     }
     let window = WebviewWindowBuilder::new(handle, "main", WebviewUrl::External(parsed))
         .title("Agent 足迹")
+        .decorations(false)
+        .resizable(true)
         .inner_size(1280.0, 820.0)
         .initialization_script("window.__sessionTrailNativeDnd = true;")
         .on_navigation(|url| {

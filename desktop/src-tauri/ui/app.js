@@ -95,6 +95,8 @@ const ICONS = Object.freeze({
   "chevron-down": '<path d="M5.8 9.5 12 16l6.2-6.5"/>',
   plus: '<path d="M12 5.5v13M5.5 12h13"/>',
   minus: '<path d="M5.5 12h13"/>',
+  maximize: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
+  restore: '<rect x="4.5" y="8.5" width="11" height="11" rx="1"/><path d="M8 6.5V5.8A1.3 1.3 0 0 1 9.3 4.5h8.9A1.3 1.3 0 0 1 19.5 5.8v8.9a1.3 1.3 0 0 1-1.3 1.3h-1.2"/>',
   check: '<path d="M5 12.6 9.7 17.3 19 7.6"/>',
   x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
   ellipsis: '<circle cx="6" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.5" fill="currentColor" stroke="none"/>',
@@ -9168,6 +9170,71 @@ function loadMotionStyle() {
 function applyMotionStyle(style) {
   document.documentElement.dataset.motionStyle = style === "vivid" ? "vivid" : "calm";
 }
+
+// 无边框窗口自绘控件与拖拽：由本地后端直接驱动 Tauri 窗口句柄，不依赖外部页 Tauri IPC。
+function setWindowMaximizedUi(maximized) {
+  const btn = document.getElementById("win-maximize");
+  if (!btn) return;
+  const iconName = maximized ? "restore" : "maximize";
+  btn.dataset.maximized = String(Boolean(maximized));
+  const span = btn.querySelector(".icon");
+  if (span) { span.dataset.icon = iconName; span.innerHTML = iconSvg(iconName); }
+  const label = t(maximized ? "window.restore" : "window.maximize");
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+}
+
+async function postWindowControl(action) {
+  try {
+    const res = await api("/api/window/control", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    if (typeof res.maximized === "boolean") setWindowMaximizedUi(res.maximized);
+  } catch (error) { /* 窗口正在隐藏/关闭时静默忽略 */ }
+}
+
+function initWindowControls() {
+  const wrap = document.getElementById("window-controls");
+  const topbar = document.querySelector(".topbar");
+  if (!wrap || !topbar) return;
+  setWindowMaximizedUi(false);
+  document.getElementById("win-minimize").addEventListener("click", (ev) => {
+    ev.stopPropagation(); postWindowControl("minimize");
+  });
+  document.getElementById("win-maximize").addEventListener("click", (ev) => {
+    ev.stopPropagation(); postWindowControl("toggle_maximize");
+  });
+  document.getElementById("win-close").addEventListener("click", (ev) => {
+    ev.stopPropagation(); postWindowControl("close");
+  });
+  const interactive = (target) => target?.closest?.("button, input, select, textarea, a, label, nav, .window-controls");
+  topbar.addEventListener("mousedown", (ev) => {
+    if (wrap.hidden || ev.button !== 0 || interactive(ev.target)) return;
+    ev.preventDefault();
+    postWindowControl("drag");
+  });
+  topbar.addEventListener("dblclick", (ev) => {
+    if (wrap.hidden || interactive(ev.target)) return;
+    postWindowControl("toggle_maximize");
+  });
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    if (wrap.hidden) return;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      api("/api/window/state").then((s) => { if (typeof s.maximized === "boolean") setWindowMaximizedUi(s.maximized); }).catch(() => {});
+    }, 300);
+  });
+  api("/api/window/state").then((s) => {
+    const show = Boolean(s?.available) || window.__sessionTrailNativeDnd === true;
+    wrap.hidden = !show;
+    if (typeof s?.maximized === "boolean") setWindowMaximizedUi(s.maximized);
+  }).catch(() => {
+    if (window.__sessionTrailNativeDnd === true) wrap.hidden = false;
+  });
+}
+
 function renderMotionSettings() {
   const current = loadMotionStyle();
   document.querySelectorAll("#settings-motion-style [data-motion]").forEach((btn) => {
@@ -9375,6 +9442,7 @@ async function initialize() {
   document.getElementById("theme-toggle").addEventListener("click", cycleTheme);
   applyTheme();
   applyMotionStyle(loadMotionStyle());
+  initWindowControls();
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && chatState.activeThreadId && chatState.mode === "thread" && document.body.dataset.view === "chat") {
       markThreadRead(chatState.activeThreadId);
