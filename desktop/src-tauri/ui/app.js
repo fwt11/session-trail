@@ -2364,6 +2364,7 @@ function getConversation(key) { return chatState.conversationByKey instanceof Ma
 function refreshConversationViews() {
   const wrap = document.getElementById("project-conversations-wrap");
   if (wrap && chatState.mode === "project") renderProjectConversationRows(wrap, projectState.selectedRoot);
+  if (projectState.enabled && projectState.sidebarConvByRoot && Object.keys(projectState.sidebarConvByRoot).length) renderThreadList();
 }
 function patchConversationMetaByThread(threadId, patch) {
   if (chatState.conversationByKey instanceof Map) for (const [key, item] of chatState.conversationByKey) if (item.thread_id === threadId) chatState.conversationByKey.set(key, { ...item, ...patch });
@@ -2446,36 +2447,49 @@ function openUnifiedRenameDialog(item) {
 function conversationToViewSession(item) {
   return { source: item.source, session_id: item.native_session_id || item.thread_id, workdir: item.workdir, updated_at: item.updated_at, created_at: item.created_at, title: item.title, additions: item.additions, deletions: item.deletions, files_changed: item.files_changed, group_id: item.group_id || null, source_missing: false, conversation_key: item.key };
 }
-let contextRequestSeq = 0;
-function renderContextConversations() {
-  const section = document.getElementById("context-thread-section"), list = document.getElementById("context-thread-list");
-  if (!section || !list) return;
-  const show = projectState.enabled && chatState.mode === "thread" && Boolean(chatState.activeThreadId) && !chatState.threadQuery.trim();
-  if (!show) { section.hidden = true; list.replaceChildren(); return; }
-  const keys = (chatState.contextConversationKeys || []).filter((k) => getConversation(k)?.thread_id);
-  if (!keys.length) { section.hidden = true; list.replaceChildren(); return; }
-  section.hidden = false; list.replaceChildren();
-  for (const key of keys) {
-    const item = getConversation(key);
-    const row = element("div", "thread-item is-compact" + (item.thread_id === chatState.activeThreadId ? " is-active" : ""));
-    row.tabIndex = 0; row.setAttribute("role", "button"); row.dataset.threadId = item.thread_id;
-    const body = element("span", "thread-body");
-    body.append(element("span", "thread-title", item.title || t("chat.title")), element("span", "thread-meta", sourceLabel(item.source)));
-    row.append(makeToolMark(item.source), body);
-    const open = () => selectThread(item.thread_id).catch(() => {});
-    row.addEventListener("click", open);
-    row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); } });
-    list.append(row);
+function sidebarConvRowsFor(root) {
+  const map = projectState.sidebarConvByRoot || {};
+  let keys = Array.isArray(map[root]) ? map[root] : null;
+  if (!keys) {
+    keys = [];
+    if (chatState.conversationByKey instanceof Map) {
+      for (const [k, item] of chatState.conversationByKey) {
+        if (item?.thread_id && !item.hidden && (item.project_root || "none") === root) keys.push(k);
+      }
+    }
   }
+  const out = [];
+  for (const k of keys) {
+    const item = getConversation(k);
+    if (item && item.thread_id && !item.hidden) out.push(item);
+  }
+  return out;
 }
-async function loadContextConversations(rootPath) {
-  const seq = ++contextRequestSeq;
-  if (!projectState.enabled || chatState.mode !== "thread" || !chatState.activeThreadId) { renderContextConversations(); return; }
-  const result = await api(`/api/conversations?project=${encodeURIComponent(rootPath || "none")}&origin=app&limit=6`);
-  if (seq !== contextRequestSeq || chatState.mode !== "thread") return;
-  chatState.contextConversationKeys = ingestConversations(result.items || []);
-  renderContextConversations();
+
+// 拉取并缓存某项目在侧栏树里的会话列表；只用于树展开，不写 workspace 分页态。
+function loadSidebarProjectConversations(rootPath) {
+  const root = rootPath || "none";
+  if (!projectState.sidebarConvByRoot) projectState.sidebarConvByRoot = {};
+  if (!projectState.sidebarConvInflight) projectState.sidebarConvInflight = {};
+  if (projectState.sidebarConvInflight[root]) return projectState.sidebarConvInflight[root];
+  const p = api(`/api/conversations?project=${encodeURIComponent(root)}&origin=app&limit=200`).then((result) => {
+    const items = Array.isArray(result.items) ? result.items : [];
+    const keys = ingestConversations(items).filter((k) => Boolean(getConversation(k)?.thread_id));
+    projectState.sidebarConvByRoot[root] = keys;
+    if (!projectState.sidebarConvTotal) projectState.sidebarConvTotal = {};
+    projectState.sidebarConvTotal[root] = Number(result.total ?? keys.length);
+    if (projectState.enabled) renderThreadList();
+    return keys;
+  }).catch(() => {
+    if (!projectState.sidebarConvByRoot[root]) projectState.sidebarConvByRoot[root] = [];
+    return projectState.sidebarConvByRoot[root];
+  }).finally(() => {
+    if (projectState.sidebarConvInflight[root] === p) delete projectState.sidebarConvInflight[root];
+  });
+  projectState.sidebarConvInflight[root] = p;
+  return p;
 }
+
 function renderProjectConversationRows(wrap, root) {
   let list = wrap.querySelector(".project-thread-list");
   if (!list) { list = element("div", "project-thread-list"); wrap.append(list); }
@@ -2731,7 +2745,6 @@ const chatState = {
   attentionFilter: "all",
   attentionLocalVersion: 0,
   readSeqSent: {},
-  contextConversationKeys: [],
   agents: [],
   threads: [],
   selectedAgent: null,
@@ -2817,7 +2830,6 @@ function setChatMode(mode) {
   }
   updateComposerPlaceholder();
   if (startMode) loadStartConfig().catch(() => {});
-  renderContextConversations();
   renderDock(); // P1-1：dock 只在有选中线程时可用
 }
 
@@ -3642,6 +3654,10 @@ const projectState = {
   projects: [],
   hiddenProjects: [],
   treeCollapsed: {},
+  sidebarConvByRoot: {},
+  sidebarConvTotal: {},
+  sidebarShowAll: {},
+  sidebarConvInflight: {},
   inbox: { thread_count: 0, approvals_pending: 0, background_count: 0 },
   memoryEnabled: true,
   selectedRoot: null,
@@ -3846,6 +3862,7 @@ function makeProjectSidebarItem(opts) {
   item.setAttribute("role", "button");
   item.dataset.projectRoot = opts.root;
   if (opts.lastAt) item.title = t("project.last_active", { time: formatFullTime(opts.lastAt) });
+  if (opts.root && opts.root !== "none") item.title = (item.title ? item.title + "\n" : "") + opts.root;
   if (projectState.selectedRoot === opts.root) item.classList.add("is-active");
   const body = element("span", "thread-body");
   const titleRow = element("span", "project-title-row");
@@ -3878,7 +3895,7 @@ function makeProjectSidebarItem(opts) {
     chevronEl.append(iconNode(opts.collapsed ? "chevron-right" : "chevron-down"));
     chevronEl.addEventListener("click", (event) => {
       event.stopPropagation();
-      projectState.treeCollapsed[opts.root] = !projectState.treeCollapsed[opts.root];
+      projectState.treeCollapsed[opts.root] = !opts.collapsed;
       renderThreadList();
     });
   } else {
@@ -4019,53 +4036,132 @@ async function removeWorktreeFlow(parentRoot, wtPath) {
   showToast(t("project.wt_removed"));
 }
 
+function makeSidebarConversationRow(item) {
+  const active = item.thread_id === chatState.activeThreadId;
+  const row = element("div", "thread-item sidebar-conv-item" + (active ? " is-active" : ""));
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.dataset.threadId = item.thread_id;
+  row.dataset.conversationKey = item.key || "";
+  row.title = `${item.title || t("chat.title")}${item.workdir ? "\n" + item.workdir : ""}`;
+  row.append(makeToolMark(item.source), element("span", "sidebar-conv-title", item.title || t("chat.title")));
+  if ((item.approvals_pending || 0) > 0) {
+    const flag = element("span", "sidebar-conv-flag is-approval", String(item.approvals_pending));
+    flag.title = t("chat.approvals_pending_badge", { n: item.approvals_pending });
+    row.append(flag);
+  } else if (item.unread) {
+    const flag = element("span", "sidebar-conv-flag is-unread", "");
+    flag.title = t("conversation.unread") !== "conversation.unread" ? t("conversation.unread") : "未读";
+    row.append(flag);
+  }
+  if (chatState.streams[item.thread_id]) {
+    const flag = element("span", "sidebar-conv-flag is-running", "");
+    flag.title = t("chat.running");
+    row.append(flag);
+  }
+  row.append(makeRowMenuButton(() => conversationMenuEntries(item), t("session.actions")));
+  const open = () => openConversationItem(item).catch(() => {});
+  row.addEventListener("click", (ev) => {
+    if (ev.target.closest("button")) return;
+    open();
+  });
+  row.addEventListener("keydown", (ev) => {
+    if (ev.target !== row) return;
+    if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); }
+  });
+  row.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    openThreadMenu(ev.clientX, ev.clientY, conversationMenuEntries(item));
+  });
+  return row;
+}
+
+// 方案 A：左栏只有一棵树。当前项目默认展开并把会话直接挂在项目下；非当前项目默认收起，
+// 点 chevron 就地展开即可直接切会话，不再叠一个独立的「当前项目对话」列表。
 function renderProjectSidebarList() {
   const query = chatState.threadQuery.trim().toLowerCase();
+  const activeRoot = projectState.selectedRoot || "none";
+  if (!projectState.sidebarConvByRoot) projectState.sidebarConvByRoot = {};
+  if (!projectState.sidebarShowAll) projectState.sidebarShowAll = {};
+  const convMemo = new Map();
+  const convsOf = (r) => {
+    if (!convMemo.has(r)) convMemo.set(r, sidebarConvRowsFor(r));
+    return convMemo.get(r);
+  };
   const active = projectState.projects.filter((p) => !p.archived);
-  const projectMatches = (p) =>
-    p.name.toLowerCase().includes(query) ||
-    p.root_path.toLowerCase().includes(query) ||
-    projectThreadsFor(p.root_path).some((th) => (th.title || "").toLowerCase().includes(query));
+  const projectNameMatches = (p) =>
+    p.name.toLowerCase().includes(query) || p.root_path.toLowerCase().includes(query);
+  const projectMatches = (p) => {
+    if (!query) return true;
+    return projectNameMatches(p) ||
+      convsOf(p.root_path).some((it) => (it.title || "").toLowerCase().includes(query)) ||
+      projectThreadsFor(p.root_path).some((th) => (th.title || "").toLowerCase().includes(query));
+  };
   const childMatches = (w) =>
     worktreeBranchLabel(w).toLowerCase().includes(query) || w.root_path.toLowerCase().includes(query);
-  const visible = query ? active.filter((p) => projectMatches(p) || (p.worktrees || []).some(childMatches)) : active;
+  const visible = query
+    ? active.filter((p) => projectMatches(p) || (p.worktrees || []).some(childMatches))
+    : active;
   const list = document.getElementById("thread-list");
   list.replaceChildren();
   const empty = document.getElementById("threads-empty");
   empty.hidden = visible.length !== 0 || query.length > 0;
   for (const project of visible) {
     const group = element("div", "project-tree-group");
+    group.dataset.projectGroup = project.root_path;
+    const root = project.root_path;
     const kidsAll = project.worktrees || [];
     const kids = query && !projectMatches(project) ? kidsAll.filter(childMatches) : kidsAll;
-    const collapsed = Boolean(projectState.treeCollapsed[project.root_path]) && !query;
+    const allConvs = convsOf(root);
+    const convs = query && !projectMatches(project)
+      ? allConvs.filter((it) => (it.title || "").toLowerCase().includes(query))
+      : allConvs;
+    const hasExplicitToggle = Object.prototype.hasOwnProperty.call(projectState.treeCollapsed, root);
+    const collapsed = query
+      ? false
+      : (hasExplicitToggle ? Boolean(projectState.treeCollapsed[root]) : root !== activeRoot);
+    const expandable = convs.length > 0 || allConvs.length > 0 || kidsAll.length > 0 || root === activeRoot;
     const item = makeProjectSidebarItem({
-      root: project.root_path,
+      root,
       name: project.name,
       gitBranch: project.git_branch,
       project,
-      pathText: project.root_path,
+      pathText: "",
       approvals: project.approvals_pending,
       bgCount: project.background_count,
       lastAt: project.last_activity_at,
-      expandable: kidsAll.length > 0,
+      expandable,
       collapsed,
     });
-    if (kidsAll.length) {
-      const hasActiveChild = kidsAll.some((w) => w.root_path === projectState.selectedRoot);
-      if (hasActiveChild) item.classList.add("has-active-child");
-      group.append(item);
+    group.append(item);
+    if (expandable) {
       const kidsHost = element("div", "project-children");
       kidsHost.hidden = collapsed;
+      const showAll = Boolean(projectState.sidebarShowAll[root]) || Boolean(query);
+      const shown = showAll ? convs : convs.slice(0, 12);
+      for (const conv of shown) kidsHost.append(makeSidebarConversationRow(conv));
+      if (!query && convs.length > 12) {
+        const moreBtn = element("button", "chip-toggle sidebar-more-convs",
+          showAll ? t("project.collapse_convs") : t("project.show_more_convs", { n: convs.length - 12 }));
+        moreBtn.type = "button";
+        moreBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          projectState.sidebarShowAll[root] = !projectState.sidebarShowAll[root];
+          renderThreadList();
+        });
+        kidsHost.append(moreBtn);
+      }
       for (const w of kids) kidsHost.append(makeWorktreeChildItem(project, w));
       group.append(kidsHost);
-    } else {
-      group.append(item);
+      if (!collapsed && !Object.prototype.hasOwnProperty.call(projectState.sidebarConvByRoot, root)) {
+        loadSidebarProjectConversations(root).catch(() => {});
+      }
     }
+    if (kidsAll.some((w) => w.root_path === projectState.selectedRoot)) item.classList.add("has-active-child");
     list.append(group);
   }
-  const inboxThreads = projectThreadsFor("none");
   const inboxMatch = !query ||
-    inboxThreads.some((th) => (th.title || "").toLowerCase().includes(query)) ||
+    projectThreadsFor("none").some((th) => (th.title || "").toLowerCase().includes(query)) ||
     t("project.inbox").toLowerCase().includes(query);
   if (inboxMatch) {
     const inbox = projectState.inbox || {};
@@ -6098,7 +6194,7 @@ async function selectThread(threadId) {
     projectState.selectedRoot = thread.project_root || "none";
     renderThreadList();
   }
-  loadContextConversations(thread.project_root || "none").catch(() => {});
+  loadSidebarProjectConversations(thread.project_root || "none").catch(() => {});
   const breadcrumb = document.getElementById("chat-breadcrumb");
   if (breadcrumb) {
     breadcrumb.hidden = !projectState.enabled;
@@ -8583,7 +8679,6 @@ function bindControls() {
     threadSearch.addEventListener("input", (event) => {
       chatState.threadQuery = event.target.value;
       renderThreadList();
-      renderContextConversations();
     });
   }
   const hiddenPanel = document.getElementById("hidden-panel");

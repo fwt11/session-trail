@@ -2435,7 +2435,7 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 .chat-sidebar .project-item .project-chevron { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; }
 .chat-sidebar .project-item .project-chevron:hover { background: var(--hover-line); color: var(--ink); }
 .chat-sidebar .project-item .project-chevron-spacer { display: inline-block; width: 20px; height: 20px; }
-.chat-sidebar .project-item .row-menu-btn { align-self: center; }
+.chat-sidebar .project-item .row-menu-btn { align-self: center; width: 24px; min-width: 24px; min-height: 24px; height: 24px; padding: 0; }
 .chat-sidebar .project-item .project-mark { margin: 0; }
 /* 实测 margin-left 26 时子图标仅比父 folder 右缘 +3px；28 时 +5px，满足 ≥4px 树层级 */
 .chat-sidebar .project-children { margin: 2px 0 4px 28px; padding-left: 0; }
@@ -2471,3 +2471,24 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
   .skills-content { grid-template-columns: 1fr; }
   .skill-detail { position: static; max-height: none; }
 }
+
+/* 方案 A：左栏单树合一，紧凑单行会话索引 */
+.chat-sidebar .project-item { padding-top: 5px; padding-bottom: 5px; min-height: 32px; }
+.chat-sidebar .project-item .project-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.chat-sidebar .project-item .project-title-row .thread-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-sidebar .project-item .project-branch { flex: 0 0 auto; }
+.chat-sidebar .project-children { display: flex; flex-direction: column; gap: 1px; padding-top: 1px; padding-bottom: 3px; }
+.chat-sidebar .sidebar-conv-item { display: flex; align-items: center; gap: 6px; min-height: 31px; padding: 4px 6px; border-color: transparent; box-shadow: none; }
+.chat-sidebar .sidebar-conv-item:hover { border-color: transparent; }
+.chat-sidebar .sidebar-conv-item .tool-mark { width: 18px; height: 18px; border-radius: 5px; }
+.chat-sidebar .sidebar-conv-item .tool-mark img { width: 100%; height: 100%; }
+.sidebar-conv-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(12.5px * var(--font-scale)); color: var(--ink); }
+.chat-sidebar .sidebar-conv-item.is-active .sidebar-conv-title { font-weight: 600; }
+.chat-sidebar .sidebar-conv-item .row-menu-btn { width: 24px; min-width: 24px; min-height: 24px; height: 24px; padding: 0; border-color: transparent; background: transparent; flex: 0 0 auto; }
+.sidebar-conv-flag { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; }
+.sidebar-conv-flag.is-unread, .sidebar-conv-flag.is-running { width: 6px; height: 6px; border-radius: 50%; background: var(--rust); }
+.sidebar-conv-flag.is-running { background: var(--forest); }
+.sidebar-conv-flag.is-approval { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: #f6e8d3; color: #8a5312; font-size: 10px; font-weight: 600; }
+:root[data-theme="dark"] .sidebar-conv-flag.is-approval { background: rgba(217, 151, 59, .2); color: #eab86a; }
+.sidebar-more-convs { margin: 2px 6px 3px 24px; padding: 3px 4px; border: 0; background: transparent; color: var(--muted); font-size: calc(11px * var(--font-scale)); text-align: left; width: fit-content; min-height: 24px; }
+.sidebar-more-convs:hover { color: var(--forest); text-decoration: underline; }
