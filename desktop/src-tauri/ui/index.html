@@ -26,6 +26,7 @@
 <body data-view="chat">
   <a class="skip-link" href="#view-chat" data-i18n="skip.content">跳至时间线</a>
   <header class="topbar">
+    <button id="mobile-sidebar-toggle" class="button-icon mobile-sidebar-toggle" type="button" aria-controls="chat-sidebar" aria-expanded="false" aria-label="打开项目侧栏"><span class="icon" data-icon="panel-left" aria-hidden="true"></span></button>
     <div class="brand" aria-label="Agent 足迹" data-i18n-attr="aria-label:brand.aria">
       <span class="brand-mark" aria-hidden="true">AT</span>
       <span class="brand-name" data-i18n-html="brand.name_html">AGENT <strong>足迹</strong></span>
@@ -148,7 +149,8 @@
   </main>
 
   <main class="shell shell-chat" id="view-chat" tabindex="-1">
-    <aside class="chat-sidebar">
+    <button id="chat-drawer-backdrop" class="chat-drawer-backdrop" type="button" hidden aria-label="关闭侧栏"></button>
+    <aside class="chat-sidebar" id="chat-sidebar">
       <section class="chat-new">
         <button id="project-add" class="button chat-new-button project-add-button" type="button" hidden>
           <span class="chat-new-plus icon" data-icon="folder-plus" aria-hidden="true"></span><span data-i18n="project.add">添加项目</span>

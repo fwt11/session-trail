@@ -921,16 +921,26 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .detail-messages:empty { display: none; }
 .detail-messages .chat-msg { max-width: 100%; }
 
+@media (min-width: 1001px) {
+  #mobile-sidebar-toggle, .chat-drawer-backdrop { display: none !important; }
+}
+.chat-dock-bar { display: flex; flex: none; align-items: stretch; border-bottom: 1px solid var(--hairline); }
+.chat-dock-bar .chat-dock-tabs { flex: 1 1 auto; min-width: 0; border-bottom: 0; }
+.chat-dock-bar .button-icon { margin: 6px 8px 4px 2px; flex: 0 0 auto; }
+.chat-dock-tab { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body:not([data-view="chat"]) #mobile-sidebar-toggle { display: none !important; }
 @media (max-width: 1000px) {
-  .shell-chat { grid-template-columns: 1fr; grid-template-rows: auto; height: auto; width: min(760px, 90vw); margin: 0 auto; }
-  .chat-sidebar { border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
-  .chat-threads-section { flex: none; overflow: visible; }
-  .chat-area { overflow: visible; }
-  .chat-messages { min-height: 320px; }
-  .global-search input { width: 130px; }
-  /* 窄屏：dock 改为对话区下方的整宽面板（不再是右侧浮层） */
+  .shell-chat { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100vh - 56px); width: min(960px, 100vw); margin: 0 auto; gap: 0; }
+  .chat-sidebar { position: fixed; top: 56px; bottom: 0; left: 0; width: min(320px, 86vw); height: auto; z-index: 40; background: var(--paper); border-right: 1px solid var(--line); border-bottom: 0; padding: 20px 14px 24px; overflow-y: auto; transform: translateX(-105%); transition: transform .2s ease; box-shadow: 8px 0 24px rgba(0, 0, 0, .08); }
+  .chat-sidebar.is-drawer-open { transform: translateX(0); }
+  .chat-threads-section { flex: 1 1 0; overflow-y: auto; }
+  .chat-drawer-backdrop:not([hidden]) { display: block; position: fixed; inset: 56px 0 0 0; z-index: 35; border: 0; background: var(--backdrop); }
+  .chat-area { overflow: hidden; border-radius: 0; border-left: 0; border-right: 0; }
   .chat-area.has-dock { padding-right: 0; }
-  .chat-dock { position: static; width: 100%; max-height: 40vh; border-left: 0; border-top: 1px solid var(--line); }
+  .chat-messages { min-height: 0; }
+  .global-search input { width: 130px; max-width: min(200px, 28vw); }
+  .mobile-sidebar-toggle { display: inline-flex; margin-right: 6px; flex: 0 0 auto; }
+  .chat-dock { position: absolute; inset: 0 0 0 auto; width: min(360px, 100%); max-height: none; z-index: 30; border-left: 1px solid var(--line); border-top: 0; box-shadow: -12px 0 32px rgba(0, 0, 0, .14); }
 }
 
 /* ---- 对话视图 AionUI 化（0.5.x）：工具徽标 / 起始页 / 胶囊选择器 ---- */

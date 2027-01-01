@@ -119,6 +119,7 @@ const ICONS = Object.freeze({
   warning: '<path d="M12 4.2 21 19.4H3z"/><path d="M12 10v4.2M12 16.8h.01"/>',
   "list-todo": '<path d="M4 7.2h2.2M4 12h2.2M4 16.8h2.2M9.4 7.2H20M9.4 12H20M9.4 16.8H20"/>',
   "panel-right": '<path d="M4 5.2h16v13.6H4z"/><path d="M14.2 5.2v13.6"/>',
+  "panel-left": '<path d="M4 5.2h16v13.6H4z"/><path d="M9.8 5.2v13.6"/>',
 });
 
 function iconSvg(name, extraClass = "") {
@@ -2369,6 +2370,21 @@ function bindTabListKeyboard(root) {
 
 // ---- 视图切换 ----
 
+function setSidebarDrawerOpen(open) {
+  const on = Boolean(open) && window.innerWidth <= 1000 && document.body.dataset.view === "chat";
+  const sidebar = document.querySelector(".chat-sidebar");
+  const toggle = document.getElementById("mobile-sidebar-toggle");
+  const backdrop = document.getElementById("chat-drawer-backdrop");
+  sidebar?.classList.toggle("is-drawer-open", on);
+  if (toggle) {
+    toggle.setAttribute("aria-expanded", String(on));
+    const label = t(on ? "sidebar.drawer_close" : "sidebar.drawer_open");
+    toggle.setAttribute("aria-label", label);
+    toggle.title = label;
+  }
+  if (backdrop) backdrop.hidden = !on;
+}
+
 function switchView(view) {
   try { window.localStorage.setItem("session-trail.view", view); } catch (error) { /* 隐私模式 */ }
   document.body.dataset.view = view;
@@ -2383,6 +2399,7 @@ function switchView(view) {
     tab.classList.toggle("is-active", active);
     tab.setAttribute("aria-selected", String(active));
   }
+  if (view !== "chat") setSidebarDrawerOpen(false);
   if (view === "chat") {
     startActivityPolling();
     if (projectState.enabled) loadProjects().catch(() => {});
@@ -2948,6 +2965,7 @@ function renderDock() {
   host.hidden = false;
   area.classList.add("has-dock");
   host.replaceChildren();
+  const bar = element("div", "chat-dock-bar");
   const tabs = element("div", "chat-dock-tabs");
   tabs.setAttribute("role", "tablist");
   for (const [key, label] of [
@@ -2972,11 +2990,19 @@ function renderDock() {
     });
     tabs.append(btn);
   }
+  const closeBtn = element("button", "button-icon chat-dock-close");
+  closeBtn.id = "chat-dock-close";
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", t("dock.close"));
+  closeBtn.title = t("dock.close");
+  closeBtn.append(iconNode("x"));
+  closeBtn.addEventListener("click", () => toggleDock());
+  bar.append(tabs, closeBtn);
   const body = element("div", "chat-dock-body");
   body.id = "chat-dock-panel";
   body.setAttribute("role", "tabpanel");
   body.setAttribute("aria-labelledby", `dock-tab-${dockState.tab}`);
-  host.append(tabs, body);
+  host.append(bar, body);
   if (dockState.tab === "todos") renderDockTodos(body, thread);
   else if (dockState.tab === "plan") renderDockPlan(body, thread);
   else if (dockState.tab === "subagents") renderDockSubagents(body, thread);
@@ -3996,6 +4022,7 @@ async function openProject(root, options = {}) {
   projectState.tab = options.tab || (changed || root === "none" ? "threads" : projectState.tab);
   if (root === "none") projectState.tab = "threads";
   setChatMode("project");
+  setSidebarDrawerOpen(false);
   renderThreadList();
   // P1-3：对话页签走分页明细（project_root 是派生值，服务端按项目过滤后切片）
   if (projectState.tab === "threads") await loadProjectThreadsPage(root);
@@ -5680,6 +5707,7 @@ async function selectThread(threadId) {
     return;
   }
   setChatMode("thread");
+  setSidebarDrawerOpen(false);
   for (const item of document.querySelectorAll(".thread-item")) {
     if (item.dataset.threadId) item.classList.toggle("is-active", item.dataset.threadId === threadId);
   }
@@ -8036,15 +8064,25 @@ function bindControls() {
     if (event.key !== "Escape") return;
     const open = document.querySelectorAll(".session-action-menu:not([hidden])");
     closeThreadMenu();
-    if (!open.length) return;
-    for (const menu of open) menu.hidden = true;
-    for (const button of document.querySelectorAll('[aria-haspopup="menu"]')) {
-      button.setAttribute("aria-expanded", "false");
+    if (open.length) {
+      for (const menu of open) menu.hidden = true;
+      for (const button of document.querySelectorAll('[aria-haspopup="menu"]')) {
+        button.setAttribute("aria-expanded", "false");
+      }
+      return;
+    }
+    if (window.innerWidth <= 1000 && document.querySelector(".chat-sidebar")?.classList.contains("is-drawer-open")) {
+      setSidebarDrawerOpen(false);
+      document.getElementById("mobile-sidebar-toggle")?.focus();
+      return;
+    }
+    if (window.innerWidth <= 1000 && dockState.open && chatState.mode === "thread") {
+      toggleDock();
     }
   });
   document.addEventListener("click", () => closeThreadMenu());
   document.addEventListener("contextmenu", () => closeThreadMenu());
-  window.addEventListener("resize", () => closeThreadMenu());
+  window.addEventListener("resize", () => { closeThreadMenu(); if (window.innerWidth > 1000) setSidebarDrawerOpen(false); });
   document.addEventListener("scroll", () => closeThreadMenu(), true);
   document.addEventListener("click", (event) => {
     for (const menu of document.querySelectorAll(".config-chip-menu, .agent-switch-menu")) {
@@ -8716,6 +8754,10 @@ async function initialize() {
   }
   bindTabListKeyboard(document.getElementById("project-workspace"));
   bindTabListKeyboard(document.getElementById("chat-dock"));
+  document.getElementById("mobile-sidebar-toggle")?.addEventListener("click", () => {
+    setSidebarDrawerOpen(!document.querySelector(".chat-sidebar")?.classList.contains("is-drawer-open"));
+  });
+  document.getElementById("chat-drawer-backdrop")?.addEventListener("click", () => setSidebarDrawerOpen(false));
   // 主题：三态循环 + 跟随系统变化
   document.getElementById("theme-toggle").addEventListener("click", cycleTheme);
   applyTheme();
