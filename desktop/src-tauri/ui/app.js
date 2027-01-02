@@ -3391,17 +3391,17 @@ function initPaneResize() {
   }
   configurePaneHandle(document.getElementById("left-pane-resizer"), "left");
 
-  const guideEl = element("div", "pane-drag-guide");
-  guideEl.setAttribute("aria-hidden", "true");
+  const ghostEl = element("div", "pane-drag-ghost");
+  ghostEl.setAttribute("aria-hidden", "true");
+  const edgeEl = element("div", "pane-drag-ghost-edge");
   const badgeEl = element("span", "pane-drag-guide-badge");
-  guideEl.append(badgeEl);
-  document.body.append(guideEl);
+  ghostEl.append(edgeEl, badgeEl);
+  document.body.append(ghostEl);
 
   const paintGuide = () => {
     if (!paneDrag) return;
-    const delta = paneDrag.pane === "left" ? (paneDrag.nextW - paneDrag.startW) : (paneDrag.startW - paneDrag.nextW);
-    const x = paneDrag.startLineX + delta;
-    guideEl.style.transform = "translate3d(" + x + "px, 0, 0)";
+    const wStr = paneDrag.nextW + "px";
+    if (ghostEl.style.width !== wStr) ghostEl.style.width = wStr;
     const label = paneDrag.nextW + " px";
     if (badgeEl.textContent !== label) badgeEl.textContent = label;
   };
@@ -3418,7 +3418,7 @@ function initPaneResize() {
     const d = paneDrag;
     paneDrag = null;
     if (d.rafId) cancelAnimationFrame(d.rafId);
-    guideEl.classList.remove("is-visible");
+    ghostEl.classList.remove("is-visible");
     if (d.handleEl) d.handleEl.classList.remove("is-dragging");
     document.body.classList.remove("pane-resizing");
     window.removeEventListener("pointermove", onDragMove, true);
@@ -3477,7 +3477,7 @@ function initPaneResize() {
       return;
     }
     lastHandleTap = { pane, time: ev.timeStamp, x: ev.clientX };
-    const rect = handle.getBoundingClientRect();
+    const boxRect = (handle.parentElement || handle).getBoundingClientRect();
     const startW = pane === "left" ? currentLeftPaneW : currentDockPaneW;
     paneDrag = {
       pane,
@@ -3485,13 +3485,23 @@ function initPaneResize() {
       startX: ev.clientX,
       startW,
       nextW: startW,
-      startLineX: rect.left + rect.width / 2,
       rafId: 0,
       handleEl: handle,
     };
+    ghostEl.classList.toggle("for-left", pane === "left");
+    ghostEl.classList.toggle("for-right", pane === "right");
+    if (pane === "left") {
+      ghostEl.style.left = boxRect.left + "px";
+      ghostEl.style.right = "auto";
+    } else {
+      ghostEl.style.left = "auto";
+      ghostEl.style.right = Math.round(window.innerWidth - boxRect.right) + "px";
+    }
+    ghostEl.style.top = Math.round(boxRect.top) + "px";
+    ghostEl.style.height = Math.round(boxRect.height) + "px";
     document.body.classList.add("pane-resizing");
     handle.classList.add("is-dragging");
-    guideEl.classList.add("is-visible");
+    ghostEl.classList.add("is-visible");
     paintGuide();
     try { document.body.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
     window.addEventListener("pointermove", onDragMove, true);

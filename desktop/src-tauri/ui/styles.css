@@ -2579,16 +2579,24 @@ body.pane-resizing .pane-resizer { cursor: col-resize; transition: none; }
 .pane-resizer.is-dragging::after {
   content: ""; position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; margin-left: -1px; background: var(--rust);
 }
-.pane-drag-guide {
-  position: fixed; top: 0; bottom: 0; left: 0; width: 2px; margin-left: -1px;
-  background: var(--rust); z-index: 9999; pointer-events: none; display: none;
-  will-change: transform;
+.pane-drag-ghost {
+  position: fixed; z-index: 9999; pointer-events: none; display: none;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card) 84%, transparent);
+  box-shadow: 0 8px 28px rgba(15, 23, 42, .16);
+  outline: 1px dashed var(--rust);
+  outline-offset: -1px;
 }
-.pane-drag-guide.is-visible { display: block; }
+.pane-drag-ghost.is-visible { display: block; }
+.pane-drag-ghost-edge { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--rust); }
+.pane-drag-ghost.for-left .pane-drag-ghost-edge { right: -1px; }
+.pane-drag-ghost.for-right .pane-drag-ghost-edge { left: -1px; }
 .pane-drag-guide-badge {
-  position: absolute; top: 68px; left: 8px;
+  position: absolute; top: 10px;
   padding: 2px 7px; border-radius: 6px; white-space: nowrap;
   background: var(--rust); color: var(--accent-ink);
   font-family: var(--font-mono); font-size: 11px; font-weight: 600; line-height: 1.4;
   box-shadow: 0 2px 8px rgba(0, 0, 0, .16);
 }
+.pane-drag-ghost.for-left .pane-drag-guide-badge { right: 8px; }
+.pane-drag-ghost.for-right .pane-drag-guide-badge { left: 8px; }
