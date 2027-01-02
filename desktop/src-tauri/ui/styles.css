@@ -2513,3 +2513,9 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 .sidebar-wt-empty { margin: 2px 0 4px 24px; font-size: calc(11px * var(--font-scale)); color: var(--muted); }
 .chat-sidebar .worktree-node.is-active { background: transparent; border-color: transparent; }
 .chat-sidebar .worktree-node.is-active .thread-title { color: var(--forest); font-weight: 600; }
+/* 顶栏固定：足迹/技能等整文档滚动视图下始终吸顶可见 */
+.topbar { position: sticky; top: 0; z-index: 90; }
+.sidebar { top: 56px; }
+@media (min-width: 1241px) {
+  .skill-detail { top: 72px; max-height: calc(100vh - 88px); }
+}
