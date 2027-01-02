@@ -194,3 +194,4 @@
 - [x] **修复项目会话 Tab 计数滞后/0 计数与侧边口径不一致，本地 0.2.59（2027-01-01，未 push）**：token+root+origin 过期响应丢弃，每次加载完成同步刷 `#project-tab-threads` 与行，`openProject` 等首轮数据，侧边改统一 `origin=all`；E2E 与全量 cargo（230 过 / 1 quota 基线）通过。
 - [x] **侧栏树会话只显示应用内对话（本地 0.2.60，未发版）**：撤销侧栏 `origin=all`，恢复 `origin=app` + `thread_id` 过滤；中间「会话」Tab 筛选保留。E2E 与装机校验通过。
 - [x] **顶栏吸顶固定修复滚动消失（本地 0.2.61，未发版）**：`.topbar` sticky 顶置并避让 `.sidebar`/`.skill-detail` sticky 偏移；E2E 与装机内嵌一致性通过。
+- [x] **发版 desktop-v0.2.61（2027-01-02）**：汇总推送本地 0.2.56–0.2.61 全部提交至远端 `main` 并推 `desktop-v0.2.61` 标签触发 Release CI。
