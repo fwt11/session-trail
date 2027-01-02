@@ -8,6 +8,7 @@
 
 ## 当前状态
 
+- 2027-01-02：**dev 编译缓存瘦身防再膨胀已生效（Cargo 配置，本地提交未 push）**——`Cargo.toml` dev profile 设 `debug = 1`、`incremental = false`、依赖包 `debug = 0`，配合已统一的 `target-dir = target-v2`。实测清掉旧 30GB debug 缓存后从零跑全量 `cargo test` 仅 205 秒，新 debug 目录仅 **1.6GB**（缩小约 95%），测试 231 通过 / 1 quota 基线；`/home` 可用空间已达 **约 129GB**。只影响本地开发编译，release 构建配置不变。
 - 2027-01-02：**右侧空间方案 A（宽屏默认打开 Dock）已本地安装 `0.2.63`，并清理约 94 GiB 旧构建缓存解除 `/home` 满盘（未 push）**——宽屏（≥1360px）首次默认展开右侧「当前工作」（Agent 计划 + 项目未完成任务，手动关闭后记住关闭状态），消息/标题/输入框统一 880px 列宽严格对齐，1001–1359px Dock 改浮层不挤正文。磁盘方面：删了 4 个旧编译缓存目录（主仓旧 `target` 66G、`target-check` 11G、旧 worktree `ui` 的两个 target 共 5.8G，cargo 报告释放 94.1 GiB），`/home` 从 100% 满（214MB 可用）恢复到 **83GB 可用**；`target-v2` 缓存保留，并新增 `.cargo/config.toml` 统一默认 target-dir 防再胀。`.worktree/ui` 的 `ui` 分支未合并故只清缓存不删源码分支。回收站（19G）和 `~/.cache`（24G）未动待用户确认。需托盘退出重开生效。
 - 2027-01-02：**默认配色换为「亮 B 纯灰青玉 / 暗 D 深空石墨」并本地安装 `0.2.62`（未 push/发版）**——暖米黄与橘红底全去掉，亮色中性灰配石墨按钮与青玉发送键，暗色深石墨蓝配冷蓝与沙金按钮；硬编码浅绿/暖黄徽标底色收口到语义变量，新增 WCAG AA 对比度常驻测试。润色测试加 `test_polish_exe_override` 注入路径后连跑 4 次全量 cargo 稳定 231 通过 / 1 既有 quota 基线。需托盘退出重开生效。**另确认 `desktop-v0.2.61` GitHub Release 的 Linux deb 与 Windows exe 双产物均已发布齐全**，远端 Release 当前最新为 `0.2.61`，`0.2.62` 仅本地。
 - 2027-01-02：**`0.2.61` 已推 `main` 并打 tag `desktop-v0.2.61` 发版**——包含此前全部本地试装验收的 0.2.56–0.2.61 功能与修复；本机 `/usr/bin` 已安装 `0.2.61`。远端 Release 资产由 tag 触发的 GitHub Actions 生成（上次 `0.2.55` 双产物齐全，`gh` token 失效不影响 SSH 推送与公开 API 查询）。
