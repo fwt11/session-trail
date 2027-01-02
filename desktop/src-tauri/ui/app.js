@@ -3327,23 +3327,30 @@ async function loadProjectThreadsPage(root, options = {}) {
 const DOCK_KEY = "session-trail.dock";
 const dockState = { open: false, tab: "work" };
 const DOCK_TABS = ["work", "subagents", "usage", "activity"];
+let dockExplicitPref = false;
 
 function loadDockState() {
-  // 用户从未手动开关过 Dock 时，宽屏默认展开右侧工作栏；一旦用户显式关闭/开启则持久化尊重。
+  // 未显式开关过 Dock：默认跟随窗口当前宽度；窗口常先 1280 创建后被最大化，resize 监听会在放大后补齐默认展开。
+  // 一旦用户显式开关过（localStorage 存在 open 布尔值），永久尊重其选择，不再随缩放强改。
+  dockExplicitPref = false;
   dockState.open = window.innerWidth >= 1360;
   dockState.tab = "work";
   try {
     const raw = window.localStorage.getItem(DOCK_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw);
-    dockState.open = Boolean(parsed.open);
+    if (parsed && typeof parsed.open === "boolean") {
+      dockExplicitPref = true;
+      dockState.open = parsed.open;
+    }
     let tab = parsed.tab === "todos" || parsed.tab === "plan" ? "work" : parsed.tab;
     if (!DOCK_TABS.includes(tab)) tab = "work";
     dockState.tab = tab;
-  } catch (error) { /* 隐私模式：用默认值 */ }
+  } catch (error) { /* 隐私模式或损坏 JSON：保留默认 */ }
 }
 
 function saveDockState() {
+  dockExplicitPref = true;
   try {
     window.localStorage.setItem(DOCK_KEY, JSON.stringify({ open: dockState.open, tab: dockState.tab }));
   } catch (error) { /* 隐私模式：不持久化 */ }
@@ -8793,7 +8800,14 @@ function bindControls() {
   });
   document.addEventListener("click", () => closeThreadMenu());
   document.addEventListener("contextmenu", () => closeThreadMenu());
-  window.addEventListener("resize", () => { closeThreadMenu(); if (window.innerWidth > 1000) setSidebarDrawerOpen(false); });
+  window.addEventListener("resize", () => {
+    closeThreadMenu();
+    if (window.innerWidth > 1000) setSidebarDrawerOpen(false);
+    if (!dockExplicitPref) {
+      const want = window.innerWidth >= 1360;
+      if (dockState.open !== want) { dockState.open = want; renderDock(); }
+    }
+  });
   document.addEventListener("scroll", () => closeThreadMenu(), true);
   document.addEventListener("click", (event) => {
     for (const menu of document.querySelectorAll(".config-chip-menu, .agent-switch-menu")) {
