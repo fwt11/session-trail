@@ -3400,7 +3400,7 @@ function initPaneResize() {
 
   const paintGuide = () => {
     if (!paneDrag) return;
-    const wStr = paneDrag.nextW + "px";
+    const wStr = (paneDrag.pane === "left" ? paneDrag.nextW + paneDrag.leftExtraPx : paneDrag.nextW) + "px";
     if (ghostEl.style.width !== wStr) ghostEl.style.width = wStr;
     const label = paneDrag.nextW + " px";
     if (badgeEl.textContent !== label) badgeEl.textContent = label;
@@ -3479,12 +3479,15 @@ function initPaneResize() {
     lastHandleTap = { pane, time: ev.timeStamp, x: ev.clientX };
     const boxRect = (handle.parentElement || handle).getBoundingClientRect();
     const startW = pane === "left" ? currentLeftPaneW : currentDockPaneW;
+    const midArea = document.getElementById("chat-area");
+    const leftEdgeX = pane === "left" && midArea ? midArea.getBoundingClientRect().left : boxRect.right;
     paneDrag = {
       pane,
       pointerId: ev.pointerId,
       startX: ev.clientX,
       startW,
       nextW: startW,
+      leftExtraPx: pane === "left" ? leftEdgeX - boxRect.left - startW : 0,
       rafId: 0,
       handleEl: handle,
     };
