@@ -195,3 +195,4 @@
 - [x] **侧栏树会话只显示应用内对话（本地 0.2.60，未发版）**：撤销侧栏 `origin=all`，恢复 `origin=app` + `thread_id` 过滤；中间「会话」Tab 筛选保留。E2E 与装机校验通过。
 - [x] **顶栏吸顶固定修复滚动消失（本地 0.2.61，未发版）**：`.topbar` sticky 顶置并避让 `.sidebar`/`.skill-detail` sticky 偏移；E2E 与装机内嵌一致性通过。
 - [x] **发版 desktop-v0.2.61（2027-01-02）**：汇总推送本地 0.2.56–0.2.61 全部提交至远端 `main` 并推 `desktop-v0.2.61` 标签触发 Release CI。
+- [x] **默认配色亮 B + 暗 D 落地与润色测试绝对隔离，本地 0.2.62（未发版）**：B/D 全令牌与语义表面色替换、WCAG AA 对比度常驻单测、`test_polish_exe_override` 根除测试调真模型；4 次全量 cargo 稳定 231 过 / 1 quota 基线，已本地安装。`desktop-v0.2.61` 远端 Release 双产物已确认齐全。
