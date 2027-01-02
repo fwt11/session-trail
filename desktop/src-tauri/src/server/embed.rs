@@ -157,6 +157,58 @@ mod ui_css_tests {
         assert!(offenders.is_empty(), "self-referential custom properties: {offenders:?}");
     }
 
+    fn block_tokens(css: &str, selector: &str) -> std::collections::HashMap<String, String> {
+        let rest = css.split(&format!("{selector} {{")).nth(1).expect("token block");
+        let body = rest.split('}').next().expect("closing brace");
+        let mut map = std::collections::HashMap::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("--") {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                map.insert(k.trim().to_string(), v.split(';').next().unwrap_or("").trim().to_string());
+            }
+        }
+        map
+    }
+
+    fn rel_lum(hex: &str) -> f64 {
+        let h = hex.trim_start_matches('#');
+        assert_eq!(h.len(), 6, "expected 6-digit hex: {hex}");
+        let c = |i: usize| -> f64 {
+            let v = u8::from_str_radix(&h[i..i + 2], 16).unwrap() as f64 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * c(0) + 0.7152 * c(2) + 0.0722 * c(4)
+    }
+
+    fn contrast(a: &str, b: &str) -> f64 {
+        let (l1, l2) = (rel_lum(a), rel_lum(b));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn light_and_dark_palette_tokens_meet_wcag_aa_contrast() {
+        let css = css_text();
+        for (name, sel) in [("light-B", ":root"), ("dark-D", ":root[data-theme=\"dark\"]")] {
+            let t = block_tokens(&css, sel);
+            for (fg, bg) in [
+                ("--ink", "--card"),
+                ("--muted", "--card"),
+                ("--muted", "--paper"),
+                ("--accent-ink", "--forest"),
+                ("--accent-ink", "--rust"),
+                ("--error-text", "--error-bg"),
+                ("--notice-text", "--notice-bg"),
+                ("--forest", "--paper-deep"),
+            ] {
+                let ratio = contrast(&t[fg], &t[bg]);
+                assert!(ratio >= 4.5, "{name} {fg}({}) on {bg}({}) contrast {ratio:.2} < 4.5", t[fg], t[bg]);
+            }
+        }
+    }
+
     #[test]
     fn dark_theme_defines_its_own_focus_ring_and_process_tokens() {
         let css = css_text();

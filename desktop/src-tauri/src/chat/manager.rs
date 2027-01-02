@@ -1034,6 +1034,8 @@ pub struct ChatManager {
     self_weak: Mutex<std::sync::Weak<ChatManager>>,
     #[cfg(test)]
     pub test_acp_override: Mutex<Option<Vec<String>>>,
+    #[cfg(test)]
+    pub test_polish_exe_override: Mutex<Option<String>>,
     pub store: Arc<Store>,
     pub uploads_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
@@ -1098,6 +1100,8 @@ impl ChatManager {
             self_weak: Mutex::new(std::sync::Weak::new()),
             #[cfg(test)]
             test_acp_override: Mutex::new(None),
+            #[cfg(test)]
+            test_polish_exe_override: Mutex::new(None),
             store: store.clone(),
             uploads_dir,
             data_dir,
@@ -4383,7 +4387,13 @@ impl ChatManager {
         if backend.prompt_via != PromptVia::Argv {
             return None;
         }
-        let executable = backend.resolve_executable()?;
+        #[allow(unused_mut)]
+        let mut executable = backend.resolve_executable()?;
+        // 测试可显式注入绝对二进制路径：彻底避免并发下共享进程 PATH 把测试导向真实 CLI（误调线上模型）。
+        #[cfg(test)]
+        if let Some(override_bin) = self.test_polish_exe_override.lock().unwrap().clone() {
+            executable = override_bin;
+        }
         let prompt = "你即将把当前任务交接给另一个 agent 继续。请基于我们这次会话的内容，\
                       写一份 200-400 字的交接状态简报，包含：任务目标、已完成的关键步骤、\
                       当前进行到哪、下一步建议。只输出简报本身，不要寒暄。";
@@ -7084,6 +7094,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         let manager = make_manager(home.path(), data.path());
         setup_env(home.path());
         write_fake_agent(home.path());
+        manager.test_polish_exe_override.lock().unwrap().replace(home.path().join("bin/kimi").to_string_lossy().into_owned());
         seed_native_session(&manager, workdir.path(), "polish-sess");
 
         let (_thread, stats, brief_path, _, _task_id) = manager
@@ -7113,6 +7124,7 @@ t=threading.Thread(target=loop,daemon=True); t.start(); t.join()
         let manager = make_manager(home.path(), data.path());
         setup_env(home.path());
         write_fake_agent(home.path());
+        manager.test_polish_exe_override.lock().unwrap().replace(home.path().join("bin/kimi").to_string_lossy().into_owned());
         seed_native_session(&manager, workdir.path(), "polish-sess");
         std::env::set_var("FAKE_POLISH_MODE", "short");
         struct RemoveEnv;
