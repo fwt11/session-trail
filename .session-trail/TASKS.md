@@ -193,3 +193,4 @@
 - [x] **Worktree 分支多对话展开与左栏贴边收口，本地安装 0.2.58（2027-01-01，未 push）**：消除 `.shell-chat` 220px 左外白边与 56px 顶留白；Worktree 行改可展开分支节点（去宽 pill、自带多对话列表、12 条上限原地展开更多、父链自动展开）；主分支对话加小标题置后。顺带根治 `try_polish` 裸名二次查 PATH 偶发调真模型的全量测试抖动（3 次全量稳定 230 过 / 1 quota 基线）。
 - [x] **修复项目会话 Tab 计数滞后/0 计数与侧边口径不一致，本地 0.2.59（2027-01-01，未 push）**：token+root+origin 过期响应丢弃，每次加载完成同步刷 `#project-tab-threads` 与行，`openProject` 等首轮数据，侧边改统一 `origin=all`；E2E 与全量 cargo（230 过 / 1 quota 基线）通过。
 - [x] **侧栏树会话只显示应用内对话（本地 0.2.60，未发版）**：撤销侧栏 `origin=all`，恢复 `origin=app` + `thread_id` 过滤；中间「会话」Tab 筛选保留。E2E 与装机校验通过。
+- [x] **顶栏吸顶固定修复滚动消失（本地 0.2.61，未发版）**：`.topbar` sticky 顶置并避让 `.sidebar`/`.skill-detail` sticky 偏移；E2E 与装机内嵌一致性通过。
