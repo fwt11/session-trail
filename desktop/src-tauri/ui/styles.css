@@ -2575,3 +2575,8 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 }
 .pane-resizer:focus-visible { outline: none; }
 body.pane-resizing, body.pane-resizing * { user-select: none !important; cursor: col-resize !important; transition: none !important; }
+
+body.pane-resizing .chat-sidebar > :not(.pane-resizer),
+body.pane-resizing .chat-area > :not(#chat-dock),
+body.pane-resizing .chat-dock > :not(.pane-resizer) { pointer-events: none; }
+body.pane-resizing .pane-resizer { pointer-events: auto !important; }

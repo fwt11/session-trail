@@ -3351,19 +3351,42 @@ function configurePaneHandle(el, pane) {
     el.setAttribute("aria-valuenow", String(currentDockPaneW));
   }
 }
+let leftDirty = false, dockDirty = false, paneWidthRaf = 0, paneDragActive = false;
+
+function flushWidthStylesNow() {
+  if (paneWidthRaf) { cancelAnimationFrame(paneWidthRaf); paneWidthRaf = 0; }
+  if (leftDirty) {
+    leftDirty = false;
+    const host = document.getElementById("view-chat") || document.documentElement;
+    host.style.setProperty("--left-pane-w", currentLeftPaneW + "px");
+  }
+  if (dockDirty) {
+    dockDirty = false;
+    const area = document.getElementById("chat-area");
+    if (area) area.style.setProperty("--dock-width", currentDockPaneW + "px");
+  }
+}
+function scheduleWidthFlush() {
+  if (paneWidthRaf) return;
+  paneWidthRaf = requestAnimationFrame(() => {
+    paneWidthRaf = 0;
+    flushWidthStylesNow();
+  });
+}
 function applyLeftPaneWidth(px, save = false) {
   currentLeftPaneW = clampLeftPaneWidth(px);
-  document.documentElement.style.setProperty("--left-pane-w", currentLeftPaneW + "px");
-  document.querySelectorAll('[data-pane="left"].pane-resizer').forEach((el) => configurePaneHandle(el, "left"));
+  leftDirty = true;
+  if (!paneDragActive) flushWidthStylesNow();
+  else scheduleWidthFlush();
   if (save) {
     try { localStorage.setItem(LEFT_W_KEY, String(currentLeftPaneW)); } catch (e) { /* ignore */ }
   }
 }
 function applyDockPaneWidth(px, save = false) {
   currentDockPaneW = clampDockPaneWidth(px);
-  const area = document.getElementById("chat-area");
-  if (area) area.style.setProperty("--dock-width", currentDockPaneW + "px");
-  document.querySelectorAll('[data-pane="right"].pane-resizer').forEach((el) => configurePaneHandle(el, "right"));
+  dockDirty = true;
+  if (!paneDragActive) flushWidthStylesNow();
+  else scheduleWidthFlush();
   if (save) {
     try { localStorage.setItem(DOCK_W_KEY, String(currentDockPaneW)); } catch (e) { /* ignore */ }
   }
@@ -3372,7 +3395,9 @@ function resetPaneWidth(pane) {
   try { localStorage.removeItem(pane === "left" ? LEFT_W_KEY : DOCK_W_KEY); } catch (e) { /* ignore */ }
   if (pane === "left") applyLeftPaneWidth(LEFT_W_DEFAULT, false);
   else applyDockPaneWidth(DOCK_W_DEFAULT, false);
+  document.querySelectorAll('[data-pane="' + pane + '"].pane-resizer').forEach((el) => configurePaneHandle(el, pane));
 }
+
 function initPaneResize() {
   // 启动时恢复持久化宽度（不默认写回 localStorage，保持未拖动时的默认语义）
   try {
@@ -3390,10 +3415,11 @@ function initPaneResize() {
 
   document.addEventListener("pointerdown", (ev) => {
     const handle = ev.target?.closest?.(".pane-resizer");
-    if (!handle || ev.button !== 0) return;
+    if (!handle || ev.button !== 0 || paneDragActive) return;
     const pane = handle.dataset.pane;
     if (pane === "left" && window.innerWidth <= 1000) return;
     ev.preventDefault();
+    paneDragActive = true;
     const startX = ev.clientX;
     const startW = pane === "left" ? currentLeftPaneW : currentDockPaneW;
     document.body.classList.add("pane-resizing");
@@ -3403,12 +3429,14 @@ function initPaneResize() {
       else applyDockPaneWidth(startW - dx, false);
     };
     const onUp = () => {
+      paneDragActive = false;
+      flushWidthStylesNow();
+      document.body.classList.remove("pane-resizing");
       window.removeEventListener("pointermove", onMove, true);
       window.removeEventListener("pointerup", onUp, true);
       window.removeEventListener("pointercancel", onUp, true);
-      document.body.classList.remove("pane-resizing");
-      if (pane === "left") applyLeftPaneWidth(currentLeftPaneW, true);
-      else applyDockPaneWidth(currentDockPaneW, true);
+      document.querySelectorAll('[data-pane="' + pane + '"].pane-resizer').forEach((el) => configurePaneHandle(el, pane));
+      try { localStorage.setItem(pane === "left" ? LEFT_W_KEY : DOCK_W_KEY, String(pane === "left" ? currentLeftPaneW : currentDockPaneW)); } catch (e) { /* ignore */ }
     };
     window.addEventListener("pointermove", onMove, true);
     window.addEventListener("pointerup", onUp, true);
@@ -3434,6 +3462,7 @@ function initPaneResize() {
     const step = ev.key === "ArrowLeft" ? -16 : 16;
     if (pane === "left") applyLeftPaneWidth(currentLeftPaneW + step, true);
     else applyDockPaneWidth(currentDockPaneW - step, true);
+    document.querySelectorAll('[data-pane="' + pane + '"].pane-resizer').forEach((el) => configurePaneHandle(el, pane));
   });
 }
 
