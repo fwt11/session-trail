@@ -7341,9 +7341,68 @@ function renderAttachList() {
   saveComposerDraft();
 }
 
-// 图片附件给缩略图（拖入与粘贴一视同仁）；非图片仍用文件图标。
-// 缩略图走 object URL：不复制整张图进内存，附件移除时回收。
+function imageMimeFromPath(path) {
+  const match = String(path || "").toLowerCase().match(/\.([a-z0-9]+)$/);
+  if (!match) return "";
+  switch (match[1]) {
+    case "png": return "image/png";
+    case "jpg":
+    case "jpeg": return "image/jpeg";
+    case "gif": return "image/gif";
+    case "webp": return "image/webp";
+    case "bmp": return "image/bmp";
+    case "avif": return "image/avif";
+    default: return "";
+  }
+}
+
+function isImageAttachment(att) {
+  if (!att) return false;
+  if (att.kind === "path") return Boolean(imageMimeFromPath(att.path || att.name));
+  return String(att.mime || "").startsWith("image/");
+}
+
+const localPathImageUrls = new Map();
+const LOCAL_IMAGE_CACHE_MAX = 60;
+
+async function loadLocalPathImage(absPath, img) {
+  if (!absPath) return;
+  const cached = localPathImageUrls.get(absPath);
+  if (cached) {
+    img.src = cached;
+    return;
+  }
+  try {
+    const response = await fetch(`/api/chat/image?path=${encodeURIComponent(absPath)}`, {
+      headers: { "X-Session-Trail-Key": apiKey },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    localPathImageUrls.set(absPath, url);
+    while (localPathImageUrls.size > LOCAL_IMAGE_CACHE_MAX) {
+      const oldest = localPathImageUrls.keys().next().value;
+      URL.revokeObjectURL(localPathImageUrls.get(oldest));
+      localPathImageUrls.delete(oldest);
+    }
+    img.src = url;
+  } catch (error) {
+    img.classList.add("is-broken");
+    img.title = t("chat.attachment_failed");
+  }
+}
+
+// 图片附件给缩略图（拖入路径、文件选择、粘贴统一出图）；非图片仍用文件图标。
+// upload 缩略图走本地 object URL；path 缩略图经鉴权 /api/chat/image 读取并缓存 blob URL。
 function attachmentThumbnail(att) {
+  if (att.kind === "path") {
+    if (!att.path || !isImageAttachment(att)) return null;
+    const img = document.createElement("img");
+    img.className = "attach-thumb";
+    img.alt = att.name || "";
+    loadLocalPathImage(att.path, img);
+    return img;
+  }
   if (att.kind !== "upload" || !att.file) return null;
   if (!String(att.mime || "").startsWith("image/")) return null;
   if (!att.objectUrl) att.objectUrl = URL.createObjectURL(att.file);
@@ -7371,7 +7430,7 @@ function addPathAttachment(path, name) {
     return;
   }
   if (chatState.attachments.some((item) => item.path === path)) return;
-  chatState.attachments.push({ kind: "path", name: name || path.split("/").pop() || path, path });
+  chatState.attachments.push({ kind: "path", name: name || path.split("/").pop() || path, path, mime: imageMimeFromPath(path) });
   renderAttachList();
 }
 
@@ -7561,14 +7620,20 @@ function renderMessageAttachments(parent, attachments, { previewByUrl = false } 
   if (!attachments || !attachments.length) return;
   const box = element("div", "chat-msg-attachments");
   for (const att of attachments) {
-    if (att.kind === "upload" && att.mime && att.mime.startsWith("image/")) {
+    if (isImageAttachment(att)) {
       const img = document.createElement("img");
       img.className = "chat-msg-image";
-      img.alt = att.name;
+      img.alt = att.name || "";
       if (previewByUrl && att.rel) {
         loadAttachmentImage(att.rel, img);
+      } else if (att.preview) {
+        img.src = att.preview;
+      } else if (att.path) {
+        loadLocalPathImage(att.path, img);
+      } else if (att.rel) {
+        loadAttachmentImage(att.rel, img);
       } else {
-        img.src = att.preview || "";
+        img.classList.add("is-broken");
       }
       box.append(img);
     } else {
@@ -8631,7 +8696,7 @@ async function readAttachmentPayload() {
   const out = [];
   try {
     for (const att of chatState.attachments) {
-      if (att.kind === "path") out.push({ kind: "path", name: att.name, path: att.path });
+      if (att.kind === "path") out.push({ kind: "path", name: att.name, path: att.path, mime: att.mime || imageMimeFromPath(att.path) });
       else out.push(await readUploadAttachment(att));
     }
     return out;
@@ -8697,7 +8762,7 @@ async function sendPrompt() {
   try {
     for (const att of chatState.attachments) {
       if (att.kind === "path") {
-        attachmentsPayload.push({ kind: "path", name: att.name, path: att.path });
+        attachmentsPayload.push({ kind: "path", name: att.name, path: att.path, mime: att.mime || imageMimeFromPath(att.path) });
       } else {
         attachmentsPayload.push(await readUploadAttachment(att));
       }

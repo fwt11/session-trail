@@ -174,6 +174,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/chat/threads/delete", post(chat_api::chat_threads_delete))
         .route("/api/chat/threads/hide", post(chat_api::chat_threads_hide))
         .route("/api/chat/file", get(chat_api::chat_file))
+        .route("/api/chat/image", get(chat_api::chat_local_image))
         .route("/api/chat/handoff", post(chat_api::chat_handoff))
         .route("/api/chat/overlay", post(chat_api::chat_overlay))
         .route("/api/chat/overlay/refresh", post(chat_api::chat_overlay_refresh))
@@ -265,6 +266,54 @@ mod tests {
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await.expect("read");
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn local_image_endpoint_serves_raster_only_and_requires_auth() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(
+            Runtime::start(home.path(), data.path(), false, true, true).expect("start runtime"),
+        );
+        let url = start_server(0, runtime).await.expect("start server");
+        let (base, key) = url.split_once("/?key=").expect("url has key");
+        let port: u16 = base.rsplit_once(':').unwrap().1.parse().unwrap();
+        let host = format!("127.0.0.1:{port}");
+
+        let png = work.path().join("pic one.png");
+        std::fs::write(&png, b"fake-png-payload").unwrap();
+        let txt = work.path().join("secret.txt");
+        std::fs::write(&txt, b"top-secret-content").unwrap();
+        let svg = work.path().join("vector.svg");
+        std::fs::write(&svg, b"<svg onload=alert(1)>").unwrap();
+
+        let req_for = |p: &std::path::Path, with_auth: bool| {
+            let q = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("path", &p.to_string_lossy())
+                .finish();
+            let k = if with_auth { format!("X-Session-Trail-Key: {key}\r\n") } else { String::new() };
+            format!("GET /api/chat/image?{q} HTTP/1.1\r\nHost: {host}\r\n{k}Connection: close\r\n\r\n")
+        };
+
+        let resp = send_raw(port, &req_for(&png, false)).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "no key must 403: {resp}");
+
+        let resp = send_raw(port, &req_for(&png, true)).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "png must 200: {resp}");
+        assert!(resp.to_lowercase().contains("content-type: image/png"), "{resp}");
+        assert!(resp.contains("fake-png-payload"), "{resp}");
+
+        let resp = send_raw(port, &req_for(&txt, true)).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "txt must 400: {resp}");
+        assert!(!resp.contains("top-secret-content"), "secret leaked: {resp}");
+
+        let resp = send_raw(port, &req_for(&svg, true)).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "svg must 400: {resp}");
+
+        let missing = work.path().join("gone.png");
+        let resp = send_raw(port, &req_for(&missing, true)).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "missing must 400: {resp}");
     }
 
     #[tokio::test]

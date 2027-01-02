@@ -656,6 +656,38 @@ pub async fn chat_send(
     }
 }
 
+const MAX_LOCAL_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn raster_image_mime(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn resolve_path_attachment_mime(mime: Option<&str>, path: &std::path::Path) -> String {
+    if let Some(m) = mime.filter(|m| !m.is_empty()) {
+        return m.to_string();
+    }
+    raster_image_mime(path).unwrap_or("").to_string()
+}
+
+fn expand_tilde_path(value: &str) -> std::path::PathBuf {
+    match value.strip_prefix("~/") {
+        Some(rest) => match dirs::home_dir() {
+            Some(home) => home.join(rest),
+            None => std::path::PathBuf::from(value),
+        },
+        None => std::path::PathBuf::from(value),
+    }
+}
+
 fn parse_chat_attachments(
     chat: &crate::chat::manager::ChatManager,
     thread_id: &str,
@@ -706,7 +738,7 @@ fn parse_chat_attachments(
                     "kind": "path",
                     "name": name,
                     "path": path_value,
-                    "mime": mime.unwrap_or(""),
+                    "mime": resolve_path_attachment_mime(mime, &expanded),
                 }));
             }
             Some("upload") => {
@@ -1297,6 +1329,40 @@ pub async fn chat_file(
     response
 }
 
+/// GET /api/chat/image?path=：本地光栅图片预览（供 path 类型附件缩略图与历史预览；仅限常见图片扩展名，拒绝任意文件读取）
+pub async fn chat_local_image(RawQuery(raw): RawQuery) -> Response {
+    use axum::http::header;
+    let query = super::api::parse_query(raw.as_deref());
+    let Ok(Some(path_value)) = one(&query, "path") else {
+        return invalid_request();
+    };
+    if path_value.is_empty() || path_value.len() > 2048 {
+        return invalid_request();
+    }
+    let expanded = expand_tilde_path(&path_value);
+    let Ok(target) = expanded.canonicalize() else {
+        return invalid_request();
+    };
+    if !target.is_file() {
+        return invalid_request();
+    }
+    let Some(mime) = raster_image_mime(&target) else {
+        return invalid_request();
+    };
+    let Ok(meta) = target.metadata() else {
+        return invalid_request();
+    };
+    if meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return invalid_request();
+    }
+    let Ok(content) = std::fs::read(&target) else {
+        return invalid_request();
+    };
+    let mut response = (StatusCode::OK, [(header::CONTENT_TYPE, mime)], content).into_response();
+    super::embed::apply_security_headers(response.headers_mut());
+    response
+}
+
 /// GET /api/chat/stream?task=：SSE 按游标重放，不消费元素
 /// （多客户端/断线重连安全；空闲 15s 发 ping；任务结束且游标到尾即关闭）
 pub async fn chat_stream(
@@ -1499,5 +1565,32 @@ pub async fn chat_overlay_refresh(
             response
         }
         Err(error) => chat_error(&error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod image_preview_tests {
+    use super::{raster_image_mime, resolve_path_attachment_mime};
+    use std::path::Path;
+
+    #[test]
+    fn raster_image_mime_allows_common_formats_and_rejects_non_images() {
+        assert_eq!(raster_image_mime(Path::new("/tmp/a.png")), Some("image/png"));
+        assert_eq!(raster_image_mime(Path::new("/tmp/a.JPG")), Some("image/jpeg"));
+        assert_eq!(raster_image_mime(Path::new("/tmp/a.jpeg")), Some("image/jpeg"));
+        assert_eq!(raster_image_mime(Path::new("/tmp/a.webp")), Some("image/webp"));
+        assert_eq!(raster_image_mime(Path::new("/tmp/a.bmp")), Some("image/bmp"));
+        assert_eq!(raster_image_mime(Path::new("/tmp/a.avif")), Some("image/avif"));
+        assert_eq!(raster_image_mime(Path::new("/tmp/a.svg")), None);
+        assert_eq!(raster_image_mime(Path::new("/tmp/secret.txt")), None);
+        assert_eq!(raster_image_mime(Path::new("/tmp/noext")), None);
+    }
+
+    #[test]
+    fn path_attachment_mime_fills_raster_fallback_and_keeps_explicit() {
+        assert_eq!(resolve_path_attachment_mime(None, Path::new("/tmp/a.png")), "image/png");
+        assert_eq!(resolve_path_attachment_mime(Some(""), Path::new("/tmp/a.png")), "image/png");
+        assert_eq!(resolve_path_attachment_mime(Some("image/custom"), Path::new("/tmp/a.png")), "image/custom");
+        assert_eq!(resolve_path_attachment_mime(None, Path::new("/tmp/a.txt")), "");
     }
 }
