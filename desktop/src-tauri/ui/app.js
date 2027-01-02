@@ -2731,6 +2731,19 @@ function setSidebarDrawerOpen(open) {
   if (backdrop) backdrop.hidden = !on;
 }
 
+const LAST_THREAD_KEY = "session-trail.last-thread-id";
+let startupChatRestoreDone = false;
+
+function getSavedLastThreadId() {
+  try { return window.localStorage.getItem(LAST_THREAD_KEY) || ""; } catch (error) { return ""; }
+}
+function saveLastThreadId(id) {
+  try {
+    if (id) window.localStorage.setItem(LAST_THREAD_KEY, String(id));
+    else window.localStorage.removeItem(LAST_THREAD_KEY);
+  } catch (error) { /* 隐私模式 */ }
+}
+
 function switchView(view) {
   const allowed = ["chat", "timeline", "skills", "attention"];
   const target = allowed.includes(view) ? view : "chat";
@@ -2759,11 +2772,43 @@ function switchView(view) {
     if (projectState.enabled) loadProjects().catch(() => {});
     refreshChat()
       .then(() => {
+        const allowStartupRestore = !startupChatRestoreDone;
+        startupChatRestoreDone = true;
         if (chatState.activeThreadId) return;
-        if (projectState.enabled) {
-          const targetRoot = projectState.selectedRoot || projectState.projects.find((p) => !p.archived)?.root_path || "none";
-          openProject(targetRoot).catch(() => {});
-        } else setChatMode("start");
+        const fallbackHome = () => {
+          if (projectState.enabled) {
+            const targetRoot = projectState.selectedRoot || projectState.projects.find((p) => !p.archived)?.root_path || "none";
+            openProject(targetRoot).catch(() => {});
+          } else setChatMode("start");
+        };
+        // 冷启动回「工作台」优先回到上次打开的对话（无记录用最近活跃对话），进入对话态后右栏随之展开。
+        // 手动点项目名不经过这里，不会把用户从项目主页强行拽回。
+        if (allowStartupRestore) {
+          const savedId = getSavedLastThreadId();
+          const candidates = [];
+          if (savedId) candidates.push(savedId);
+          const recentId = (chatState.threads || []).find((t) => t && t.id)?.id || "";
+          if (recentId && !candidates.includes(recentId)) candidates.push(recentId);
+          const tryCandidate = (idx) => {
+            if (idx >= candidates.length) { fallbackHome(); return; }
+            const tid = candidates[idx];
+            selectThread(tid).then(() => {
+              // 若用户在请求期间手动切了别的会话，放弃自动恢复绝不抢焦点
+              if (chatState.activeThreadId && chatState.activeThreadId !== tid) return;
+              if (chatState.activeThread && chatState.activeThread.id === tid && chatState.mode === "thread") {
+                renderDock();
+                return;
+              }
+              if (savedId === tid) saveLastThreadId("");
+              tryCandidate(idx + 1);
+            }).catch(() => {
+              if (chatState.activeThreadId && chatState.activeThreadId !== tid) return;
+              tryCandidate(idx + 1);
+            });
+          };
+          if (candidates.length) { tryCandidate(0); return; }
+        }
+        fallbackHome();
       })
       .catch(() => {});
   }
@@ -6313,6 +6358,7 @@ async function selectThread(threadId) {
   }
   const thread = result.thread;
   chatState.activeThread = thread;
+  saveLastThreadId(thread.id);
   chatState.activeThreadSteerMode = result.steer_mode || "queue_turn";
   renderUsageMeter();
   renderDock(); // P1-1：dock 内容随选中线程切换
