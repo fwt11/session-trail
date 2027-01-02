@@ -205,3 +205,4 @@
 - [x] **Git 图分支异色与 HEAD 高亮（本地 0.2.68，未 push）**：支线同色延续+分叉异色，HEAD 圆环高亮行自动滚动，修复 SVG 被行背景遮挡的层叠问题；E2E 放大目检与全量 cargo（233 过 / 1 quota 基线）通过并已装机。
 - [x] **左右侧栏拖拽调宽与持久化（本地 0.2.69，未 push）**：CSS 变量 `--left-pane-w`/`--dock-width` + 指针拖拽手柄 + 双击/键盘复位 + localStorage 持久化与钳制；E2E 与全量 cargo（233 过 / 1 quota 基线）通过并已装机。
 - [x] **左右栏拖拽丝滑度 rAF 合帧优化（本地 0.2.70，未 push）**：rAF 合并样式写入、局部 CSS 变量作用域、屏蔽内部 hover 同时保留手柄 pointer-events；实测 120 次移动合并为 1 次写入且双击/键盘/记忆全过，全量 cargo 233 过 / 1 quota 基线，已装机。
+- [x] **侧栏拖拽改引导线预览与双击复位修复（本地 0.2.71，未 push）**：拖动期零宽度/CSS 变量改动（单帧布局 0.3ms），引导线 `translate3d` + 宽度角标，松手一次落宽持久化、Esc 取消；修复 `preventDefault` 吞 `dblclick` 导致双击复位失效（`pointerdown` 400ms 判定）；Playwright 功能测试与全量 cargo（233 过 / 1 quota 基线）通过并已装机逐字校验。
