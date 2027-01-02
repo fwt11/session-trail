@@ -201,3 +201,4 @@
 - [x] **修复重启后右栏不出现（本地 0.2.64，未 push）**：持久化 last-thread-id，冷启动恢复上次/最近会话并展开 Dock，防抢焦点与项目页保护；真实库与模拟 E2E、全量 cargo（231 过 / 1 quota 基线）通过并已装机。
 - [x] **修复窗口先 1280 创建后最大化导致 Dock 默认不开（本地 0.2.65，未 push）**：`dockExplicitPref` 区分显式偏好与默认自适应，resize 补齐默认展开；真机 Xvfb+KWin release 窗口实测截图确认右栏渲染。
 - [x] **项目主页「会话」只显示本软件对话（本地 0.2.66，未 push）**：去掉来源筛选 chips，固定 `origin=app`、行过滤 `thread_id`、数字用 app total、副行去重，原生会话只走「足迹」；E2E 与全量 cargo 通过并已装机。
+- [x] **右栏新增 Git 提交历史图（本地 0.2.67，未 push）**：`git_log` 只读接口 + 泳道布局纯函数 + gitk 式 SVG 图，含 refs 徽章/全部分支/加载更多/分页，E2E 与真实仓库验证通过，全量 cargo 233 过 / 1 quota 基线。
