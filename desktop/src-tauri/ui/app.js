@@ -3284,6 +3284,9 @@ const dockState = { open: false, tab: "work" };
 const DOCK_TABS = ["work", "subagents", "usage", "activity"];
 
 function loadDockState() {
+  // 用户从未手动开关过 Dock 时，宽屏默认展开右侧工作栏；一旦用户显式关闭/开启则持久化尊重。
+  dockState.open = window.innerWidth >= 1360;
+  dockState.tab = "work";
   try {
     const raw = window.localStorage.getItem(DOCK_KEY);
     if (!raw) return;
@@ -3582,6 +3585,10 @@ async function renderDockTasksSection(container, thread) {
     const tasks = Array.isArray(result.tasks) ? result.tasks : [];
     if (!tasks.length) {
       container.append(element("p", "chat-dock-empty", t("dock.empty_todos")));
+      const jump = element("button", "chip-toggle dock-open-tasks-btn", t("dock.open_project_tasks"));
+      jump.type = "button";
+      jump.addEventListener("click", () => { openProject(root, { tab: "memory" }).catch(() => {}); });
+      container.append(jump);
       return;
     }
     const counts = result.counts || {};
