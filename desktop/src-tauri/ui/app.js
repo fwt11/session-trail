@@ -3315,7 +3315,7 @@ async function loadProjectThreadsPage(root, options = {}) {
 // ---- P1-1 右侧 dock：待办 / 用量 / 后台（默认折叠，不动 .shell-chat 网格） ----
 const DOCK_KEY = "session-trail.dock";
 const dockState = { open: false, tab: "work" };
-const DOCK_TABS = ["work", "subagents", "usage", "activity"];
+const DOCK_TABS = ["work", "git", "subagents", "usage", "activity"];
 let dockExplicitPref = false;
 
 function loadDockState() {
@@ -3377,6 +3377,7 @@ function renderDock() {
   tabs.setAttribute("role", "tablist");
   for (const [key, label] of [
     ["work", t("dock.tab_work")],
+    ["git", t("dock.tab_git")],
     ["subagents", t("dock.tab_subagents")],
     ["usage", t("dock.tab_usage")],
     ["activity", t("dock.tab_activity")],
@@ -3389,7 +3390,7 @@ function renderDock() {
     btn.id = `dock-tab-${key}`;
     btn.setAttribute("aria-controls", "chat-dock-panel");
     btn.tabIndex = dockState.tab === key ? 0 : -1;
-    btn.title = label;
+    btn.title = key === "git" ? t("dock.git_history") : label;
     btn.addEventListener("click", () => {
       dockState.tab = key;
       saveDockState();
@@ -3411,6 +3412,7 @@ function renderDock() {
   body.setAttribute("aria-labelledby", `dock-tab-${dockState.tab}`);
   host.append(bar, body);
   if (dockState.tab === "work") renderDockWork(body, thread);
+  else if (dockState.tab === "git") renderDockGit(body, thread);
   else if (dockState.tab === "subagents") renderDockSubagents(body, thread);
   else if (dockState.tab === "usage") renderDockUsage(body, thread);
   else renderDockActivity(body, thread);
@@ -3585,6 +3587,257 @@ function makeDockTaskRow(task) {
     element("span", "chat-dock-row-status", t(`project.task_st_${task.status || "todo"}`)),
   );
   return row;
+}
+
+const GIT_LANE_COLORS = ["#2563eb", "#0f766e", "#7c3aed", "#d97706", "#dc2626", "#db2777", "#0891b2", "#65a30d"];
+
+function layoutCommitGraph(commits, options = {}) {
+  const list = Array.isArray(commits) ? commits : [];
+  const rowH = Number(options.rowH) || 44;
+  const colW = Number(options.colW) || 14;
+  const padX = Number(options.padX) || 12;
+  // 每个泳道槽位 { hash, color } | null：当前行的父提交占用未来行该泳道。
+  const lanes = [];
+  let colorSeq = 0;
+  const freshColor = () => GIT_LANE_COLORS[colorSeq++ % GIT_LANE_COLORS.length];
+  const nodes = [];
+  const posByHash = new Map();
+  const pending = [];
+  let maxLane = 0;
+
+  for (let r = 0; r < list.length; r++) {
+    const c = list[r] || {};
+    const hash = String(c.hash || "");
+    const parents = Array.isArray(c.parents) ? c.parents.map(String).filter(Boolean) : [];
+    let lane = lanes.findIndex((sl) => sl && sl.hash === hash);
+    let color;
+    if (lane >= 0) {
+      color = lanes[lane].color;
+    } else {
+      lane = lanes.findIndex((sl) => sl === null);
+      if (lane < 0) { lane = lanes.length; lanes.push(null); }
+      color = freshColor();
+    }
+    const node = {
+      hash,
+      lane,
+      x: padX + lane * colW,
+      y: r * rowH + rowH / 2,
+      r: parents.length > 1 ? 4.6 : 3.8,
+      color,
+    };
+    nodes.push(node);
+    if (!posByHash.has(hash)) posByHash.set(hash, node);
+    maxLane = Math.max(maxLane, lane);
+
+    // 先释放当前节点占位，再为各父提交分配目标泳道。
+    lanes[lane] = null;
+    parents.forEach((ph, pi) => {
+      let targetLane = lanes.findIndex((sl) => sl && sl.hash === ph);
+      let targetColor;
+      if (targetLane >= 0) {
+        targetColor = lanes[targetLane].color;
+      } else if (pi === 0 && lanes[lane] === null) {
+        targetLane = lane;
+        targetColor = color; // 第一父提交沿当前泳道同色向下延续
+      } else {
+        targetLane = lanes.findIndex((sl) => sl === null);
+        if (targetLane < 0) { targetLane = lanes.length; lanes.push(null); }
+        targetColor = freshColor();
+      }
+      lanes[targetLane] = { hash: ph, color: targetColor };
+      maxLane = Math.max(maxLane, targetLane);
+      pending.push({ targetHash: ph, lane: targetLane, x1: node.x, y1: node.y, color: targetColor });
+    });
+  }
+
+  const height = Math.max(rowH, list.length * rowH);
+  const edges = pending.map((e) => {
+    const pn = posByHash.get(e.targetHash);
+    return {
+      x1: e.x1,
+      y1: e.y1,
+      x2: pn ? pn.x : padX + e.lane * colW,
+      y2: pn ? pn.y : height + 8, // 父提交尚未加载（分页边界）画向下延伸的桩线
+      color: e.color,
+      stub: !pn,
+    };
+  });
+  const width = Math.max(padX * 2 + colW, padX * 2 + (maxLane + 1) * colW);
+  return { nodes, edges, width, height, rowH };
+}
+
+function buildCommitGraphSvg(layout) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "git-graph-svg");
+  svg.setAttribute("width", String(layout.width));
+  svg.setAttribute("height", String(layout.height));
+  svg.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
+  const cardStroke = getComputedStyle(document.documentElement).getPropertyValue("--card").trim() || "#ffffff";
+  const linesG = document.createElementNS(ns, "g");
+  for (const e of layout.edges) {
+    const path = document.createElementNS(ns, "path");
+    const midY = (e.y1 + e.y2) / 2;
+    path.setAttribute("d", `M ${e.x1} ${e.y1} C ${e.x1} ${midY}, ${e.x2} ${midY}, ${e.x2} ${e.y2}`);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", e.color);
+    path.setAttribute("stroke-width", "1.6");
+    linesG.append(path);
+  }
+  const dotsG = document.createElementNS(ns, "g");
+  for (const n of layout.nodes) {
+    const circle = document.createElementNS(ns, "circle");
+    circle.setAttribute("cx", String(n.x));
+    circle.setAttribute("cy", String(n.y));
+    circle.setAttribute("r", String(n.r));
+    circle.setAttribute("fill", n.color);
+    circle.setAttribute("stroke", cardStroke);
+    circle.setAttribute("stroke-width", "1.4");
+    dotsG.append(circle);
+  }
+  svg.append(linesG, dotsG);
+  return svg;
+}
+
+const gitDockView = { all: false };
+
+function renderDockGit(container, thread) {
+  const workdir = thread?.workdir || thread?.project_root || "";
+  const threadId = thread?.id || "";
+  const root = element("div", "git-dock-root");
+  const bar = element("div", "git-dock-toolbar");
+  const branchPill = element("span", "git-branch-pill", thread ? "…" : "");
+  const controls = element("div", "git-dock-controls");
+  const allBtn = element("button", "chip-toggle git-all-toggle", t("dock.git_all_branches"));
+  allBtn.type = "button";
+  allBtn.setAttribute("aria-pressed", String(gitDockView.all));
+  allBtn.classList.toggle("is-on", gitDockView.all);
+  const refreshBtn = element("button", "chip-toggle git-refresh-btn");
+  refreshBtn.type = "button";
+  refreshBtn.title = t("header.refresh");
+  refreshBtn.setAttribute("aria-label", t("header.refresh"));
+  refreshBtn.append(iconNode("refresh"));
+  controls.append(allBtn, refreshBtn);
+  bar.append(branchPill, controls);
+  const content = element("div", "git-dock-content");
+  root.append(bar, content);
+  container.replaceChildren(root);
+
+  let commits = [];
+  let hasMore = false;
+  let notRepo = false;
+  let loading = false;
+  let loadSeq = 0;
+
+  const renderContent = () => {
+    content.replaceChildren();
+    allBtn.classList.toggle("is-on", gitDockView.all);
+    allBtn.setAttribute("aria-pressed", String(gitDockView.all));
+    branchPill.textContent = branchPill.dataset.branch || thread?.branch || "";
+    if (loading && !commits.length) {
+      content.append(element("p", "chat-dock-hint", t("dock.loading")));
+      return;
+    }
+    if (notRepo) {
+      content.append(element("p", "chat-dock-empty", t("dock.git_not_repo")));
+      return;
+    }
+    if (!commits.length) {
+      content.append(element("p", "chat-dock-empty", t("dock.git_empty")));
+      return;
+    }
+    const layout = layoutCommitGraph(commits);
+    const wrap = element("div", "git-graph-wrap");
+    const svg = buildCommitGraphSvg(layout);
+    svg.style.position = "absolute";
+    svg.style.left = "0";
+    svg.style.top = "0";
+    svg.style.pointerEvents = "none";
+    const list = element("div", "git-commit-list");
+    commits.forEach((c) => {
+      const row = element("div", "git-commit-row");
+      row.dataset.hash = c.hash || "";
+      row.style.height = layout.rowH + "px";
+      row.style.paddingLeft = (layout.width + 8) + "px";
+      const refs = Array.isArray(c.refs) ? c.refs.slice(0, 4) : [];
+      const line1 = element("div", "git-row-line1");
+      for (const ref of refs) {
+        const kind = ref.kind === "tag" || ref.kind === "head" ? ref.kind : "branch";
+        const badge = element("span", "git-ref-badge kind-" + kind, String(ref.label || ""));
+        badge.title = String(ref.label || "");
+        line1.append(badge);
+      }
+      const subj = element("span", "git-row-subject", String(c.subject || ""));
+      line1.append(subj);
+      const shortHash = String(c.hash || "").slice(0, 7);
+      let timeText = "";
+      if (Number(c.timestamp) > 0) {
+        try { timeText = formatTime(new Date(Number(c.timestamp) * 1000).toISOString()); } catch (e) { timeText = ""; }
+      }
+      const metaText = [shortHash, c.author || "", timeText].filter(Boolean).join(" · ");
+      const line2 = element("div", "git-row-meta", metaText);
+      const refText = (Array.isArray(c.refs) ? c.refs : []).map((r) => r.label).filter(Boolean).join(", ");
+      row.title = [c.subject || "", `${c.author || ""} · ${timeText}`, c.hash || "", refText].filter(Boolean).join("\n");
+      row.append(line1, line2);
+      list.append(row);
+    });
+    wrap.append(svg, list);
+    content.append(wrap);
+    if (hasMore) {
+      const more = element("button", "chip-toggle git-load-more", t("chat.threads_load_more"));
+      more.type = "button";
+      more.disabled = loading;
+      more.addEventListener("click", () => load(true));
+      content.append(more);
+    }
+  };
+
+  const load = async (append) => {
+    if (loading) return;
+    loading = true;
+    const reqId = ++loadSeq;
+    renderContent();
+    try {
+      const offset = append ? commits.length : 0;
+      const data = await api(`/api/git/log?path=${encodeURIComponent(workdir)}&limit=80&offset=${offset}&all=${gitDockView.all ? 1 : 0}`);
+      if (reqId !== loadSeq || !root.isConnected || chatState.activeThread?.id !== threadId || dockState.tab !== "git") return;
+      notRepo = Boolean(data.not_repo);
+      const pageItems = Array.isArray(data.commits) ? data.commits : [];
+      if (append) {
+        const seen = new Set(commits.map((c) => c.hash));
+        commits = [...commits, ...pageItems.filter((c) => c && !seen.has(c.hash))];
+      } else {
+        commits = pageItems.filter(Boolean);
+      }
+      hasMore = Boolean(data.has_more);
+      branchPill.dataset.branch = data.branch || "HEAD";
+      branchPill.textContent = branchPill.dataset.branch;
+    } catch (error) {
+      if (reqId !== loadSeq || !root.isConnected) return;
+      if (!append) commits = [];
+      notRepo = false;
+      hasMore = false;
+      content.replaceChildren(element("p", "chat-dock-empty", t("dock.git_load_failed")));
+      loading = false;
+      return;
+    } finally {
+      if (reqId === loadSeq) loading = false;
+    }
+    if (reqId !== loadSeq || !root.isConnected) return;
+    renderContent();
+  };
+
+  allBtn.addEventListener("click", () => {
+    gitDockView.all = !gitDockView.all;
+    commits = [];
+    notRepo = false;
+    load(false).catch(() => {});
+  });
+  refreshBtn.addEventListener("click", () => {
+    load(false).catch(() => {});
+  });
+  load(false).catch(() => {});
 }
 
 function renderDockWork(body, thread) {

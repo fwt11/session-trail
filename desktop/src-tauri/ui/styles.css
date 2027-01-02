@@ -2530,3 +2530,29 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
   .chat-dock { width: min(340px, 92%); z-index: 30; box-shadow: -12px 0 32px rgba(15, 23, 42, .14); }
 }
 .dock-open-tasks-btn { margin-top: 8px; font-size: calc(11.5px * var(--font-scale)); }
+
+/* 右栏 Git 提交历史（gitk 式泳道图） */
+.git-dock-root { min-width: 0; }
+.git-dock-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
+.git-dock-controls { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.git-branch-pill { min-width: 0; flex: 1 1 auto; max-width: 128px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 8px; border-radius: 999px; background: var(--paper-deep); color: var(--ink); font-size: calc(11px * var(--font-scale)); font-weight: 600; }
+.git-all-toggle { font-size: calc(11px * var(--font-scale)); padding: 2px 8px; }
+.git-all-toggle.is-on { border-color: var(--rust); color: var(--rust); background: var(--notice-bg); }
+.git-refresh-btn { width: 26px; min-height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.git-refresh-btn .icon { --icon-size: 13px; }
+.git-graph-wrap { position: relative; min-width: 0; }
+.git-commit-list { position: relative; }
+.git-commit-row { display: flex; flex-direction: column; justify-content: center; gap: 1px; padding-top: 3px; padding-bottom: 3px; border-radius: 6px; min-width: 0; overflow: hidden; box-sizing: border-box; }
+.git-commit-row:hover { background: var(--paper-deep); }
+.git-row-line1 { display: flex; align-items: center; gap: 4px; min-width: 0; flex-wrap: nowrap; }
+.git-ref-badge { flex: 0 0 auto; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px; border-radius: 4px; font-size: calc(9.5px * var(--font-scale)); line-height: 17px; border: 1px solid transparent; font-weight: 600; }
+.git-ref-badge.kind-tag { background: var(--notice-bg); color: var(--notice-text); border-color: var(--notice-line); }
+.git-ref-badge.kind-branch { background: var(--paper-deep); color: var(--forest); border-color: var(--line); }
+.git-ref-badge.kind-head { background: var(--forest); color: var(--accent-ink); }
+.git-row-subject { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(11.5px * var(--font-scale)); color: var(--ink); font-weight: 500; }
+.git-row-meta { font-size: calc(10px * var(--font-scale)); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-load-more { margin: 8px auto 4px; display: block; width: 100%; font-size: calc(11.5px * var(--font-scale)); }
+
+/* 5 个 Dock 页签紧凑全字显示，避免「当前工作」被省略号截断 */
+.chat-dock-tabs { padding: 8px 4px 0; }
+.chat-dock-tab { padding: 6px 2px; font-size: calc(11px * var(--font-scale)); }

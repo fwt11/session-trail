@@ -14,6 +14,7 @@ pub mod chat_api;
 pub mod conversations_api;
 pub mod embed;
 pub mod projects_api;
+pub mod git_api;
 pub mod window_api;
 
 /// chat send 的 prompt 上限（Python CHAT_BODY_MAX）
@@ -145,6 +146,7 @@ fn router(state: SharedState) -> Router {
         .route("/api/chat/threads", get(chat_api::chat_threads))
         .route("/api/conversations", get(conversations_api::list_conversations))
         .route("/api/window/state", get(window_api::window_state))
+        .route("/api/git/log", get(git_api::git_log))
         .route("/api/window/control", post(window_api::window_control))
         .route("/api/conversations/hide", post(conversations_api::hide_conversation))
         .route("/api/conversations/rename", post(conversations_api::rename_conversation))
@@ -3496,6 +3498,89 @@ for line in sys.stdin:
         let reply_pos = msgs.iter().position(|m| m["role"] == "assistant" && (m["text"].as_str().unwrap_or("").contains("CONC_REPLY") || m["blocks"].to_string().contains("CONC_REPLY"))).expect("CONC_REPLY 助手段");
         assert_eq!(msgs.iter().filter(|m| m["role"] == "user" && m["text"].as_str() == Some("CONC_STEER")).count(), 1, "插话用户行唯一");
         assert!(user_pos < reply_pos, "因果顺序必须 插话(seq {:?}) 在回复(seq {:?}) 之前: {msgs:?}", msgs[user_pos]["timeline_seq"], msgs[reply_pos]["timeline_seq"]);
+    }
+
+    #[tokio::test]
+    async fn git_log_endpoint_topology_refs_all_and_paging() {
+        fn run_git(dir: &std::path::Path, extra: &[&str]) {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=T", "-c", "user.email=t@t"])
+                .args(extra)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed: {}", extra, String::from_utf8_lossy(&out.stderr));
+        }
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let rp = repo.path();
+        run_git(rp, &["init"]);
+        run_git(rp, &["checkout", "-B", "main"]);
+        std::fs::write(rp.join("f.txt"), "one\n").unwrap();
+        run_git(rp, &["add", "f.txt"]);
+        run_git(rp, &["commit", "-m", "init commit"]);
+        run_git(rp, &["tag", "v-test"]);
+
+        run_git(rp, &["checkout", "-b", "side"]);
+        std::fs::write(rp.join("side.txt"), "side\n").unwrap();
+        run_git(rp, &["add", "side.txt"]);
+        run_git(rp, &["commit", "-m", "side-only-change"]);
+        run_git(rp, &["checkout", "main"]);
+
+        run_git(rp, &["checkout", "-b", "m-topic"]);
+        std::fs::write(rp.join("topic.txt"), "topic\n").unwrap();
+        run_git(rp, &["add", "topic.txt"]);
+        run_git(rp, &["commit", "-m", "topic-commit"]);
+        run_git(rp, &["checkout", "main"]);
+        run_git(rp, &["merge", "--no-ff", "m-topic", "-m", "merge topic"]);
+
+        let rt = Arc::new(Runtime::start(home.path(), data.path(), false, false, false).unwrap());
+        let c = HttpClient::new(rt).await;
+        let pstr = rp.to_string_lossy().into_owned();
+
+        let (st, body) = c.get(&format!("/api/git/log?path={}&limit=50", enc(&pstr))).await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["not_repo"], false, "{body}");
+        assert_eq!(body["branch"], "main");
+        let commits = body["commits"].as_array().cloned().unwrap_or_default();
+        assert!(commits.len() >= 3, "{commits:?}");
+        let subjects: Vec<&str> = commits.iter().filter_map(|m| m["subject"].as_str()).collect();
+        assert!(subjects.contains(&"merge topic"), "{subjects:?}");
+        assert!(subjects.contains(&"topic-commit"));
+        assert!(!subjects.contains(&"side-only-change"), "默认不含未合并 side 分支提交: {subjects:?}");
+        assert!(commits.iter().any(|m| m["subject"] == "merge topic" && m["parents"].as_array().unwrap().len() == 2), "merge 应有 2 个父提交: {commits:?}");
+        assert!(commits.iter().any(|m| m["subject"] == "init commit" && m["refs"].as_array().unwrap().iter().any(|r| r["kind"] == "tag" && r["label"] == "v-test")), "tag 装饰应在 init 上: {commits:?}");
+        // 拓扑序：返回窗口内的父提交下标一定大于子提交下标
+        let idx_of: std::collections::HashMap<&str, usize> = commits.iter().enumerate().filter_map(|(i, m)| m["hash"].as_str().map(|h| (h, i))).collect();
+        for (i, m) in commits.iter().enumerate() {
+            for p in m["parents"].as_array().unwrap() {
+                if let Some(pi) = p.as_str().and_then(|ps| idx_of.get(ps)) {
+                    assert!(*pi > i, "parent must appear after child in topo order");
+                }
+            }
+        }
+
+        let (_, all_body) = c.get(&format!("/api/git/log?path={}&all=1&limit=50", enc(&pstr))).await;
+        let all_subs: Vec<&str> = all_body["commits"].as_array().unwrap().iter().filter_map(|m| m["subject"].as_str()).collect();
+        assert!(all_subs.contains(&"side-only-change"), "all=1 应包含全部分支: {all_subs:?}");
+
+        let (_, p1) = c.get(&format!("/api/git/log?path={}&limit=2&offset=0", enc(&pstr))).await;
+        assert_eq!(p1["commits"].as_array().unwrap().len(), 2);
+        assert_eq!(p1["has_more"], true);
+        let (_, p2) = c.get(&format!("/api/git/log?path={}&limit=2&offset=2", enc(&pstr))).await;
+        let ids1: Vec<&str> = p1["commits"].as_array().unwrap().iter().filter_map(|m| m["hash"].as_str()).collect();
+        for m in p2["commits"].as_array().unwrap() {
+            assert!(!ids1.contains(&m["hash"].as_str().unwrap()), "分页不应重复");
+        }
+
+        let non_repo = tempfile::tempdir().unwrap();
+        let (st_nr, b_nr) = c.get(&format!("/api/git/log?path={}", enc(&non_repo.path().to_string_lossy()))).await;
+        assert_eq!(st_nr, 200, "{b_nr}");
+        assert_eq!(b_nr["not_repo"], true);
+        let (st_bad, _) = c.get("/api/git/log?path=/nonexistent-dir-xyz-98765").await;
+        assert_eq!(st_bad, 400);
     }
 
     #[tokio::test]
