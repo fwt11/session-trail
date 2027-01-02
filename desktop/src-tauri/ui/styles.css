@@ -2556,3 +2556,8 @@ html[data-motion-style="vivid"] .chat-msg.is-streaming .chat-step:has(.chat-step
 /* 5 个 Dock 页签紧凑全字显示，避免「当前工作」被省略号截断 */
 .chat-dock-tabs { padding: 8px 4px 0; }
 .chat-dock-tab { padding: 6px 2px; font-size: calc(11px * var(--font-scale)); }
+
+.git-commit-row.is-head-commit { background: var(--notice-bg); box-shadow: inset 0 0 0 1px var(--notice-line); }
+.git-commit-row.is-head-commit:hover { background: var(--notice-bg); }
+.git-commit-row.is-head-commit .git-row-subject { font-weight: 700; }
+.git-commit-list { z-index: 1; }

@@ -3599,7 +3599,15 @@ function layoutCommitGraph(commits, options = {}) {
   // 每个泳道槽位 { hash, color } | null：当前行的父提交占用未来行该泳道。
   const lanes = [];
   let colorSeq = 0;
-  const freshColor = () => GIT_LANE_COLORS[colorSeq++ % GIT_LANE_COLORS.length];
+  const freshColor = () => {
+    // 尽量挑选当前活跃泳道未使用的颜色，保证同时可见的分支线颜色互不相同
+    const activeColors = new Set(lanes.filter(Boolean).map((sl) => sl.color));
+    for (let tries = 0; tries < GIT_LANE_COLORS.length; tries++) {
+      const c = GIT_LANE_COLORS[colorSeq++ % GIT_LANE_COLORS.length];
+      if (!activeColors.has(c)) return c;
+    }
+    return GIT_LANE_COLORS[colorSeq++ % GIT_LANE_COLORS.length];
+  };
   const nodes = [];
   const posByHash = new Map();
   const pending = [];
@@ -3624,6 +3632,7 @@ function layoutCommitGraph(commits, options = {}) {
       x: padX + lane * colW,
       y: r * rowH + rowH / 2,
       r: parents.length > 1 ? 4.6 : 3.8,
+      head: Array.isArray(c.refs) && c.refs.some((r) => r && r.kind === "head"),
       color,
     };
     nodes.push(node);
@@ -3647,7 +3656,7 @@ function layoutCommitGraph(commits, options = {}) {
       }
       lanes[targetLane] = { hash: ph, color: targetColor };
       maxLane = Math.max(maxLane, targetLane);
-      pending.push({ targetHash: ph, lane: targetLane, x1: node.x, y1: node.y, color: targetColor });
+      pending.push({ targetHash: ph, lane: targetLane, x1: node.x, y1: node.y, color: pi === 0 ? color : targetColor });
     });
   }
 
@@ -3674,7 +3683,9 @@ function buildCommitGraphSvg(layout) {
   svg.setAttribute("width", String(layout.width));
   svg.setAttribute("height", String(layout.height));
   svg.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
-  const cardStroke = getComputedStyle(document.documentElement).getPropertyValue("--card").trim() || "#ffffff";
+  const rootStyle = getComputedStyle(document.documentElement);
+  const cardStroke = rootStyle.getPropertyValue("--card").trim() || "#ffffff";
+  const headRingColor = "#e11d48";
   const linesG = document.createElementNS(ns, "g");
   for (const e of layout.edges) {
     const path = document.createElementNS(ns, "path");
@@ -3687,6 +3698,25 @@ function buildCommitGraphSvg(layout) {
   }
   const dotsG = document.createElementNS(ns, "g");
   for (const n of layout.nodes) {
+    if (n.head) {
+      const halo = document.createElementNS(ns, "circle");
+      halo.setAttribute("class", "git-head-ring-halo");
+      halo.setAttribute("cx", String(n.x));
+      halo.setAttribute("cy", String(n.y));
+      halo.setAttribute("r", String(n.r + 4.6));
+      halo.setAttribute("fill", "none");
+      halo.setAttribute("stroke", cardStroke);
+      halo.setAttribute("stroke-width", "4.5");
+      dotsG.append(halo);
+      const ring = document.createElementNS(ns, "circle");
+      ring.setAttribute("class", "git-head-ring");
+      ring.setAttribute("cx", String(n.x));
+      ring.setAttribute("cy", String(n.y));
+      ring.setAttribute("r", String(n.r + 4.4));
+      ring.setAttribute("fill", "none");
+      ring.setAttribute("stroke", headRingColor); ring.setAttribute("stroke-width", "2.4");
+      dotsG.append(ring);
+    }
     const circle = document.createElementNS(ns, "circle");
     circle.setAttribute("cx", String(n.x));
     circle.setAttribute("cy", String(n.y));
@@ -3729,6 +3759,7 @@ function renderDockGit(container, thread) {
   let notRepo = false;
   let loading = false;
   let loadSeq = 0;
+  let headScrolled = false;
 
   const renderContent = () => {
     content.replaceChildren();
@@ -3754,13 +3785,18 @@ function renderDockGit(container, thread) {
     svg.style.left = "0";
     svg.style.top = "0";
     svg.style.pointerEvents = "none";
+    svg.style.zIndex = "2";
     const list = element("div", "git-commit-list");
+    let headRow = null;
     commits.forEach((c) => {
-      const row = element("div", "git-commit-row");
+      const allRefs = Array.isArray(c.refs) ? c.refs : [];
+      const isHeadCommit = allRefs.some((r) => r && r.kind === "head");
+      const row = element("div", "git-commit-row" + (isHeadCommit ? " is-head-commit" : ""));
+      if (isHeadCommit && !headRow) headRow = row;
       row.dataset.hash = c.hash || "";
       row.style.height = layout.rowH + "px";
       row.style.paddingLeft = (layout.width + 8) + "px";
-      const refs = Array.isArray(c.refs) ? c.refs.slice(0, 4) : [];
+      const refs = allRefs.slice(0, 4);
       const line1 = element("div", "git-row-line1");
       for (const ref of refs) {
         const kind = ref.kind === "tag" || ref.kind === "head" ? ref.kind : "branch";
@@ -3784,6 +3820,11 @@ function renderDockGit(container, thread) {
     });
     wrap.append(svg, list);
     content.append(wrap);
+    if (!headScrolled && headRow) {
+      headScrolled = true;
+      const target = headRow;
+      requestAnimationFrame(() => { if (root.isConnected) target.scrollIntoView({ block: "nearest", inline: "nearest" }); });
+    }
     if (hasMore) {
       const more = element("button", "chip-toggle git-load-more", t("chat.threads_load_more"));
       more.type = "button";
