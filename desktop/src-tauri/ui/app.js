@@ -2464,14 +2464,14 @@ function sidebarConvRowsFor(root) {
     keys = [];
     if (chatState.conversationByKey instanceof Map) {
       for (const [k, item] of chatState.conversationByKey) {
-        if (item && (item.thread_id || item.native) && !item.hidden && (item.project_root || "none") === root) keys.push(k);
+        if (item && item.thread_id && !item.hidden && (item.project_root || "none") === root) keys.push(k);
       }
     }
   }
   const out = [];
   for (const k of keys) {
     const item = getConversation(k);
-    if (item && (item.thread_id || item.native) && !item.hidden) out.push(item);
+    if (item && item.thread_id && !item.hidden) out.push(item);
   }
   return out;
 }
@@ -2482,9 +2482,9 @@ function loadSidebarProjectConversations(rootPath) {
   if (!projectState.sidebarConvByRoot) projectState.sidebarConvByRoot = {};
   if (!projectState.sidebarConvInflight) projectState.sidebarConvInflight = {};
   if (projectState.sidebarConvInflight[root]) return projectState.sidebarConvInflight[root];
-  const p = api(`/api/conversations?project=${encodeURIComponent(root)}&origin=all&limit=200`).then((result) => {
+  const p = api(`/api/conversations?project=${encodeURIComponent(root)}&origin=app&limit=200`).then((result) => {
     const items = Array.isArray(result.items) ? result.items : [];
-    const keys = ingestConversations(items).filter((k) => { const it = getConversation(k); return Boolean(it && (it.thread_id || it.native)); });
+    const keys = ingestConversations(items).filter((k) => Boolean(getConversation(k)?.thread_id));
     projectState.sidebarConvByRoot[root] = keys;
     if (!projectState.sidebarConvTotal) projectState.sidebarConvTotal = {};
     projectState.sidebarConvTotal[root] = Number(result.total ?? keys.length);
