@@ -196,3 +196,4 @@
 - [x] **顶栏吸顶固定修复滚动消失（本地 0.2.61，未发版）**：`.topbar` sticky 顶置并避让 `.sidebar`/`.skill-detail` sticky 偏移；E2E 与装机内嵌一致性通过。
 - [x] **发版 desktop-v0.2.61（2027-01-02）**：汇总推送本地 0.2.56–0.2.61 全部提交至远端 `main` 并推 `desktop-v0.2.61` 标签触发 Release CI。
 - [x] **默认配色亮 B + 暗 D 落地与润色测试绝对隔离，本地 0.2.62（未发版）**：B/D 全令牌与语义表面色替换、WCAG AA 对比度常驻单测、`test_polish_exe_override` 根除测试调真模型；4 次全量 cargo 稳定 231 过 / 1 quota 基线，已本地安装。`desktop-v0.2.61` 远端 Release 双产物已确认齐全。
+- [x] **右侧空间方案 A + 磁盘清理 94 GiB，本地安装 0.2.63（未 push）**：宽屏默认开 Dock 当前工作并共享 880px 列宽、中宽屏浮层；`cargo clean` 清四个旧 target 目录释放 94.1 GiB，`.cargo/config.toml` 统一 target-v2；全量 cargo 231 过 / 1 quota 基线。回收站（19G）与 `~/.cache`（24G）清理由用户决定。
