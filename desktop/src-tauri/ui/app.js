@@ -2505,11 +2505,11 @@ function renderProjectConversationRows(wrap, root) {
   if (!list) { list = element("div", "project-thread-list"); wrap.append(list); }
   list.replaceChildren();
   for (const key of projectState.conversationKeys || []) {
-    const item = getConversation(key); if (!item || item.hidden) continue;
+    const item = getConversation(key); if (!item || item.hidden || !item.thread_id) continue;
     const row = element("div", "project-thread-row"); row.tabIndex = 0; row.setAttribute("role", "button");
     const main = element("div", "project-thread-main");
     main.append(element("span", "project-thread-title", item.title || t("session.unnamed")));
-    main.append(element("span", "project-thread-sub", [sourceLabel(item.source), t(item.origin === "app" ? "project.origin_app" : "project.origin_native"), formatTime(item.updated_at), item.workdir].filter(Boolean).join(" · ")));
+    main.append(element("span", "project-thread-sub", [sourceLabel(item.source), formatTime(item.updated_at), item.workdir].filter(Boolean).join(" · ")));
     const side = element("div", "project-thread-side");
     if (item.approvals_pending > 0) side.append(makeStatusChip("warning", t("chat.approvals_pending_badge", { n: item.approvals_pending }), "warning"));
     side.append(makeRowMenuButton(() => conversationMenuEntries(item), t("session.actions")));
@@ -2527,11 +2527,11 @@ function updateProjectConversationsTabLabel() {
   if (!btn) return;
   const base = t("project.tab_conversations");
   btn.textContent = projectState.conversationTotal != null ? `${base} (${projectState.conversationTotal})` : base;
-  btn.title = btn.textContent;
+  btn.title = `${btn.textContent} · ${t("conversation.app_only_hint")}`;
 }
 
 async function loadProjectConversationsInto(wrap, root, append = false) {
-  const origin = projectState.originFilter || "all";
+  const origin = "app";
   const token = append ? projectConvLoadToken : ++projectConvLoadToken;
   if (!append) {
     projectState.conversationRoot = root;
@@ -2544,7 +2544,7 @@ async function loadProjectConversationsInto(wrap, root, append = false) {
   const offset = append ? (projectState.conversationKeys || []).length : 0;
   const result = await api(`/api/conversations?project=${encodeURIComponent(root)}&origin=${encodeURIComponent(origin)}&limit=50&offset=${offset}`);
   // 过期响应丢弃：用户已切到别的项目或改了来源筛选，旧结果不得覆盖当前 keys/total/标签
-  if (token !== projectConvLoadToken || projectState.conversationRoot !== root || (projectState.originFilter || "all") !== origin) return;
+  if (token !== projectConvLoadToken || projectState.conversationRoot !== root) return;
   const keys = ingestConversations(result.items || []);
   projectState.conversationKeys = append ? [...(projectState.conversationKeys || []), ...keys] : keys;
   projectState.conversationTotal = result.total ?? projectState.conversationKeys.length;
@@ -2558,21 +2558,10 @@ async function loadProjectConversationsInto(wrap, root, append = false) {
   }
 }
 async function renderUnifiedProjectConversations(wrap, root) {
+  // 「会话」Tab 固定只展示本软件应用内对话；原生会话统一在「足迹」页查看。
+  projectState.originFilter = "app";
   wrap.replaceChildren();
-  const originBar = element("div", "conversation-origin-bar");
-  for (const [key, labelKey] of [["all", "project.origin_all"], ["app", "project.origin_app"], ["native", "project.origin_native"]]) {
-    const b = element("button", "chip-toggle" + ((projectState.originFilter || "all") === key ? " is-on" : ""), t(labelKey));
-    b.type = "button"; b.dataset.origin = key;
-    b.addEventListener("click", () => {
-      if ((projectState.originFilter || "all") === key) return;
-      projectState.originFilter = key;
-      for (const sibling of originBar.querySelectorAll("button")) sibling.classList.toggle("is-on", sibling === b);
-      wrap.querySelector(".conversation-load-more")?.remove();
-      loadProjectConversationsInto(wrap, root, false).catch(() => showToast(t("error.load_failed")));
-    });
-    originBar.append(b);
-  }
-  wrap.append(originBar, element("div", "project-thread-list"));
+  wrap.append(element("div", "project-thread-list"));
   await loadProjectConversationsInto(wrap, root, false);
 }
 
@@ -4789,7 +4778,7 @@ async function renderProjectWorkspace() {
     btn.id = `project-tab-${key}`;
     btn.setAttribute("aria-controls", "project-tab-panel");
     btn.tabIndex = projectState.tab === key ? 0 : -1;
-    btn.title = label;
+    btn.title = key === 'threads' ? t('conversation.app_only_hint') : label;
     btn.addEventListener("click", () => {
       projectState.tab = key;
       projectState.memoryEditing = false;
