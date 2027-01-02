@@ -3351,42 +3351,18 @@ function configurePaneHandle(el, pane) {
     el.setAttribute("aria-valuenow", String(currentDockPaneW));
   }
 }
-let leftDirty = false, dockDirty = false, paneWidthRaf = 0, paneDragActive = false;
-
-function flushWidthStylesNow() {
-  if (paneWidthRaf) { cancelAnimationFrame(paneWidthRaf); paneWidthRaf = 0; }
-  if (leftDirty) {
-    leftDirty = false;
-    const host = document.getElementById("view-chat") || document.documentElement;
-    host.style.setProperty("--left-pane-w", currentLeftPaneW + "px");
-  }
-  if (dockDirty) {
-    dockDirty = false;
-    const area = document.getElementById("chat-area");
-    if (area) area.style.setProperty("--dock-width", currentDockPaneW + "px");
-  }
-}
-function scheduleWidthFlush() {
-  if (paneWidthRaf) return;
-  paneWidthRaf = requestAnimationFrame(() => {
-    paneWidthRaf = 0;
-    flushWidthStylesNow();
-  });
-}
 function applyLeftPaneWidth(px, save = false) {
   currentLeftPaneW = clampLeftPaneWidth(px);
-  leftDirty = true;
-  if (!paneDragActive) flushWidthStylesNow();
-  else scheduleWidthFlush();
+  const host = document.getElementById("view-chat") || document.documentElement;
+  host.style.setProperty("--left-pane-w", currentLeftPaneW + "px");
   if (save) {
     try { localStorage.setItem(LEFT_W_KEY, String(currentLeftPaneW)); } catch (e) { /* ignore */ }
   }
 }
 function applyDockPaneWidth(px, save = false) {
   currentDockPaneW = clampDockPaneWidth(px);
-  dockDirty = true;
-  if (!paneDragActive) flushWidthStylesNow();
-  else scheduleWidthFlush();
+  const area = document.getElementById("chat-area");
+  if (area) area.style.setProperty("--dock-width", currentDockPaneW + "px");
   if (save) {
     try { localStorage.setItem(DOCK_W_KEY, String(currentDockPaneW)); } catch (e) { /* ignore */ }
   }
@@ -3397,6 +3373,8 @@ function resetPaneWidth(pane) {
   else applyDockPaneWidth(DOCK_W_DEFAULT, false);
   document.querySelectorAll('[data-pane="' + pane + '"].pane-resizer').forEach((el) => configurePaneHandle(el, pane));
 }
+
+let paneDrag = null;
 
 function initPaneResize() {
   // 启动时恢复持久化宽度（不默认写回 localStorage，保持未拖动时的默认语义）
@@ -3413,42 +3391,116 @@ function initPaneResize() {
   }
   configurePaneHandle(document.getElementById("left-pane-resizer"), "left");
 
+  const guideEl = element("div", "pane-drag-guide");
+  guideEl.setAttribute("aria-hidden", "true");
+  const badgeEl = element("span", "pane-drag-guide-badge");
+  guideEl.append(badgeEl);
+  document.body.append(guideEl);
+
+  const paintGuide = () => {
+    if (!paneDrag) return;
+    const delta = paneDrag.pane === "left" ? (paneDrag.nextW - paneDrag.startW) : (paneDrag.startW - paneDrag.nextW);
+    const x = paneDrag.startLineX + delta;
+    guideEl.style.transform = "translate3d(" + x + "px, 0, 0)";
+    const label = paneDrag.nextW + " px";
+    if (badgeEl.textContent !== label) badgeEl.textContent = label;
+  };
+  const scheduleGuidePaint = () => {
+    if (!paneDrag || paneDrag.rafId) return;
+    paneDrag.rafId = requestAnimationFrame(() => {
+      if (paneDrag) paneDrag.rafId = 0;
+      paintGuide();
+    });
+  };
+
+  const cleanupDrag = () => {
+    if (!paneDrag) return;
+    const d = paneDrag;
+    paneDrag = null;
+    if (d.rafId) cancelAnimationFrame(d.rafId);
+    guideEl.classList.remove("is-visible");
+    if (d.handleEl) d.handleEl.classList.remove("is-dragging");
+    document.body.classList.remove("pane-resizing");
+    window.removeEventListener("pointermove", onDragMove, true);
+    window.removeEventListener("pointerup", onDragUp, true);
+    window.removeEventListener("pointercancel", onDragCancel, true);
+    window.removeEventListener("keydown", onDragKeyDown, true);
+    try {
+      if (document.body.hasPointerCapture && document.body.hasPointerCapture(d.pointerId)) {
+        document.body.releasePointerCapture(d.pointerId);
+      }
+    } catch (e) { /* ignore */ }
+  };
+
+  const onDragMove = (ev) => {
+    if (!paneDrag || ev.pointerId !== paneDrag.pointerId) return;
+    const dx = ev.clientX - paneDrag.startX;
+    const rawW = paneDrag.pane === "left" ? paneDrag.startW + dx : paneDrag.startW - dx;
+    const nextW = paneDrag.pane === "left" ? clampLeftPaneWidth(rawW) : clampDockPaneWidth(rawW);
+    if (nextW === paneDrag.nextW) return;
+    paneDrag.nextW = nextW;
+    scheduleGuidePaint();
+  };
+  const onDragUp = (ev) => {
+    if (!paneDrag || ev.pointerId !== paneDrag.pointerId) return;
+    const pane = paneDrag.pane;
+    const finalW = paneDrag.nextW;
+    cleanupDrag();
+    if (pane === "left") applyLeftPaneWidth(finalW, true);
+    else applyDockPaneWidth(finalW, true);
+    document.querySelectorAll('[data-pane="' + pane + '"].pane-resizer').forEach((el) => configurePaneHandle(el, pane));
+  };
+  const onDragCancel = (ev) => {
+    if (!paneDrag || (ev && ev.pointerId !== undefined && ev.pointerId !== paneDrag.pointerId)) return;
+    cleanupDrag();
+  };
+  const onDragKeyDown = (ev) => {
+    if (!paneDrag || ev.key !== "Escape") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    cleanupDrag();
+  };
+
+  let lastHandleTap = null;
   document.addEventListener("pointerdown", (ev) => {
     const handle = ev.target?.closest?.(".pane-resizer");
-    if (!handle || ev.button !== 0 || paneDragActive) return;
+    if (!handle || ev.button !== 0 || paneDrag) return;
     const pane = handle.dataset.pane;
+    if (pane !== "left" && pane !== "right") return;
     if (pane === "left" && window.innerWidth <= 1000) return;
     ev.preventDefault();
-    paneDragActive = true;
-    const startX = ev.clientX;
+    if (lastHandleTap && lastHandleTap.pane === pane
+      && ev.timeStamp - lastHandleTap.time < 400
+      && Math.abs(ev.clientX - lastHandleTap.x) < 8) {
+      lastHandleTap = null;
+      resetPaneWidth(pane);
+      return;
+    }
+    lastHandleTap = { pane, time: ev.timeStamp, x: ev.clientX };
+    const rect = handle.getBoundingClientRect();
     const startW = pane === "left" ? currentLeftPaneW : currentDockPaneW;
+    paneDrag = {
+      pane,
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startW,
+      nextW: startW,
+      startLineX: rect.left + rect.width / 2,
+      rafId: 0,
+      handleEl: handle,
+    };
     document.body.classList.add("pane-resizing");
-    const onMove = (e) => {
-      const dx = e.clientX - startX;
-      if (pane === "left") applyLeftPaneWidth(startW + dx, false);
-      else applyDockPaneWidth(startW - dx, false);
-    };
-    const onUp = () => {
-      paneDragActive = false;
-      flushWidthStylesNow();
-      document.body.classList.remove("pane-resizing");
-      window.removeEventListener("pointermove", onMove, true);
-      window.removeEventListener("pointerup", onUp, true);
-      window.removeEventListener("pointercancel", onUp, true);
-      document.querySelectorAll('[data-pane="' + pane + '"].pane-resizer').forEach((el) => configurePaneHandle(el, pane));
-      try { localStorage.setItem(pane === "left" ? LEFT_W_KEY : DOCK_W_KEY, String(pane === "left" ? currentLeftPaneW : currentDockPaneW)); } catch (e) { /* ignore */ }
-    };
-    window.addEventListener("pointermove", onMove, true);
-    window.addEventListener("pointerup", onUp, true);
-    window.addEventListener("pointercancel", onUp, true);
-  });
-  document.addEventListener("dblclick", (ev) => {
-    const handle = ev.target?.closest?.(".pane-resizer");
-    if (!handle) return;
-    ev.preventDefault();
-    resetPaneWidth(handle.dataset.pane);
+    handle.classList.add("is-dragging");
+    guideEl.classList.add("is-visible");
+    paintGuide();
+    try { document.body.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+    window.addEventListener("pointermove", onDragMove, true);
+    window.addEventListener("pointerup", onDragUp, true);
+    window.addEventListener("pointercancel", onDragCancel, true);
+    window.addEventListener("keydown", onDragKeyDown, true);
   });
   document.addEventListener("keydown", (ev) => {
+    if (paneDrag) return;
     const handle = ev.target?.closest?.(".pane-resizer");
     if (!handle) return;
     const pane = handle.dataset.pane;
