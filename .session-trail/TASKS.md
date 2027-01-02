@@ -203,3 +203,4 @@
 - [x] **项目主页「会话」只显示本软件对话（本地 0.2.66，未 push）**：去掉来源筛选 chips，固定 `origin=app`、行过滤 `thread_id`、数字用 app total、副行去重，原生会话只走「足迹」；E2E 与全量 cargo 通过并已装机。
 - [x] **右栏新增 Git 提交历史图（本地 0.2.67，未 push）**：`git_log` 只读接口 + 泳道布局纯函数 + gitk 式 SVG 图，含 refs 徽章/全部分支/加载更多/分页，E2E 与真实仓库验证通过，全量 cargo 233 过 / 1 quota 基线。
 - [x] **Git 图分支异色与 HEAD 高亮（本地 0.2.68，未 push）**：支线同色延续+分叉异色，HEAD 圆环高亮行自动滚动，修复 SVG 被行背景遮挡的层叠问题；E2E 放大目检与全量 cargo（233 过 / 1 quota 基线）通过并已装机。
+- [x] **左右侧栏拖拽调宽与持久化（本地 0.2.69，未 push）**：CSS 变量 `--left-pane-w`/`--dock-width` + 指针拖拽手柄 + 双击/键盘复位 + localStorage 持久化与钳制；E2E 与全量 cargo（233 过 / 1 quota 基线）通过并已装机。
