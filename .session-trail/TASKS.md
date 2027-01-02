@@ -199,3 +199,4 @@
 - [x] **右侧空间方案 A + 磁盘清理 94 GiB，本地安装 0.2.63（未 push）**：宽屏默认开 Dock 当前工作并共享 880px 列宽、中宽屏浮层；`cargo clean` 清四个旧 target 目录释放 94.1 GiB，`.cargo/config.toml` 统一 target-v2；全量 cargo 231 过 / 1 quota 基线。回收站（19G）与 `~/.cache`（24G）清理由用户决定。
 - [x] **dev target 防膨胀配置与实测（本地提交未 push）**：`Cargo.toml` dev `debug=1` + `incremental=false` + 依赖 `debug=0`；重建全量测试后 debug 目录从 30GB 降到 1.6GB，`/home` 可用约 129GB。
 - [x] **修复重启后右栏不出现（本地 0.2.64，未 push）**：持久化 last-thread-id，冷启动恢复上次/最近会话并展开 Dock，防抢焦点与项目页保护；真实库与模拟 E2E、全量 cargo（231 过 / 1 quota 基线）通过并已装机。
+- [x] **修复窗口先 1280 创建后最大化导致 Dock 默认不开（本地 0.2.65，未 push）**：`dockExplicitPref` 区分显式偏好与默认自适应，resize 补齐默认展开；真机 Xvfb+KWin release 窗口实测截图确认右栏渲染。
