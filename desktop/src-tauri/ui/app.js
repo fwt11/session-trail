@@ -3313,6 +3313,130 @@ async function loadProjectThreadsPage(root, options = {}) {
 }
 
 // ---- P1-1 右侧 dock：待办 / 用量 / 后台（默认折叠，不动 .shell-chat 网格） ----
+const LEFT_W_KEY = "session-trail.left-pane-w";
+const DOCK_W_KEY = "session-trail.dock-pane-w";
+const LEFT_W_DEFAULT = 286, LEFT_W_MIN = 200, LEFT_W_MAX = 480;
+const DOCK_W_DEFAULT = 300, DOCK_W_MIN = 240, DOCK_W_MAX = 560;
+let currentLeftPaneW = LEFT_W_DEFAULT;
+let currentDockPaneW = DOCK_W_DEFAULT;
+
+function clampLeftPaneWidth(w) {
+  const n = Number(w);
+  if (!Number.isFinite(n) || n <= 0) return LEFT_W_DEFAULT;
+  return Math.round(Math.min(LEFT_W_MAX, Math.max(LEFT_W_MIN, n)));
+}
+function clampDockPaneWidth(w, viewportW = window.innerWidth) {
+  const n = Number(w);
+  const vw = Number(viewportW) || 1920;
+  const maxAllowed = Math.max(DOCK_W_MIN, Math.min(DOCK_W_MAX, Math.floor(vw * 0.5)));
+  if (!Number.isFinite(n) || n <= 0) return DOCK_W_DEFAULT;
+  return Math.round(Math.min(maxAllowed, Math.max(DOCK_W_MIN, n)));
+}
+function configurePaneHandle(el, pane) {
+  if (!el) return;
+  el.setAttribute("role", "separator");
+  el.setAttribute("aria-orientation", "vertical");
+  el.setAttribute("tabindex", "0");
+  el.dataset.pane = pane;
+  const label = t(pane === "left" ? "pane.left_resize" : "pane.right_resize");
+  el.title = label;
+  el.setAttribute("aria-label", label);
+  if (pane === "left") {
+    el.setAttribute("aria-valuemin", String(LEFT_W_MIN));
+    el.setAttribute("aria-valuemax", String(LEFT_W_MAX));
+    el.setAttribute("aria-valuenow", String(currentLeftPaneW));
+  } else {
+    el.setAttribute("aria-valuemin", String(DOCK_W_MIN));
+    el.setAttribute("aria-valuemax", String(DOCK_W_MAX));
+    el.setAttribute("aria-valuenow", String(currentDockPaneW));
+  }
+}
+function applyLeftPaneWidth(px, save = false) {
+  currentLeftPaneW = clampLeftPaneWidth(px);
+  document.documentElement.style.setProperty("--left-pane-w", currentLeftPaneW + "px");
+  document.querySelectorAll('[data-pane="left"].pane-resizer').forEach((el) => configurePaneHandle(el, "left"));
+  if (save) {
+    try { localStorage.setItem(LEFT_W_KEY, String(currentLeftPaneW)); } catch (e) { /* ignore */ }
+  }
+}
+function applyDockPaneWidth(px, save = false) {
+  currentDockPaneW = clampDockPaneWidth(px);
+  const area = document.getElementById("chat-area");
+  if (area) area.style.setProperty("--dock-width", currentDockPaneW + "px");
+  document.querySelectorAll('[data-pane="right"].pane-resizer').forEach((el) => configurePaneHandle(el, "right"));
+  if (save) {
+    try { localStorage.setItem(DOCK_W_KEY, String(currentDockPaneW)); } catch (e) { /* ignore */ }
+  }
+}
+function resetPaneWidth(pane) {
+  try { localStorage.removeItem(pane === "left" ? LEFT_W_KEY : DOCK_W_KEY); } catch (e) { /* ignore */ }
+  if (pane === "left") applyLeftPaneWidth(LEFT_W_DEFAULT, false);
+  else applyDockPaneWidth(DOCK_W_DEFAULT, false);
+}
+function initPaneResize() {
+  // 启动时恢复持久化宽度（不默认写回 localStorage，保持未拖动时的默认语义）
+  try {
+    const lw = localStorage.getItem(LEFT_W_KEY);
+    if (lw != null) applyLeftPaneWidth(Number(lw), false);
+    else applyLeftPaneWidth(LEFT_W_DEFAULT, false);
+    const dw = localStorage.getItem(DOCK_W_KEY);
+    if (dw != null) applyDockPaneWidth(Number(dw), false);
+    else applyDockPaneWidth(DOCK_W_DEFAULT, false);
+  } catch (e) {
+    applyLeftPaneWidth(LEFT_W_DEFAULT, false);
+    applyDockPaneWidth(DOCK_W_DEFAULT, false);
+  }
+  configurePaneHandle(document.getElementById("left-pane-resizer"), "left");
+
+  document.addEventListener("pointerdown", (ev) => {
+    const handle = ev.target?.closest?.(".pane-resizer");
+    if (!handle || ev.button !== 0) return;
+    const pane = handle.dataset.pane;
+    if (pane === "left" && window.innerWidth <= 1000) return;
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startW = pane === "left" ? currentLeftPaneW : currentDockPaneW;
+    document.body.classList.add("pane-resizing");
+    const onMove = (e) => {
+      const dx = e.clientX - startX;
+      if (pane === "left") applyLeftPaneWidth(startW + dx, false);
+      else applyDockPaneWidth(startW - dx, false);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onUp, true);
+      document.body.classList.remove("pane-resizing");
+      if (pane === "left") applyLeftPaneWidth(currentLeftPaneW, true);
+      else applyDockPaneWidth(currentDockPaneW, true);
+    };
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
+  });
+  document.addEventListener("dblclick", (ev) => {
+    const handle = ev.target?.closest?.(".pane-resizer");
+    if (!handle) return;
+    ev.preventDefault();
+    resetPaneWidth(handle.dataset.pane);
+  });
+  document.addEventListener("keydown", (ev) => {
+    const handle = ev.target?.closest?.(".pane-resizer");
+    if (!handle) return;
+    const pane = handle.dataset.pane;
+    if (ev.key === "Home") {
+      ev.preventDefault();
+      resetPaneWidth(pane);
+      return;
+    }
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    ev.preventDefault();
+    const step = ev.key === "ArrowLeft" ? -16 : 16;
+    if (pane === "left") applyLeftPaneWidth(currentLeftPaneW + step, true);
+    else applyDockPaneWidth(currentDockPaneW - step, true);
+  });
+}
+
 const DOCK_KEY = "session-trail.dock";
 const dockState = { open: false, tab: "work" };
 const DOCK_TABS = ["work", "git", "subagents", "usage", "activity"];
@@ -3411,6 +3535,10 @@ function renderDock() {
   body.setAttribute("role", "tabpanel");
   body.setAttribute("aria-labelledby", `dock-tab-${dockState.tab}`);
   host.append(bar, body);
+  const dockRz = element("div", "pane-resizer dock-resizer");
+  dockRz.dataset.pane = "right";
+  configurePaneHandle(dockRz, "right");
+  host.append(dockRz);
   if (dockState.tab === "work") renderDockWork(body, thread);
   else if (dockState.tab === "git") renderDockGit(body, thread);
   else if (dockState.tab === "subagents") renderDockSubagents(body, thread);
@@ -9822,6 +9950,7 @@ function cycleTheme() {
 async function initialize() {
   // 字体与字号（P1-4）：尽早套用，避免首帧用默认字族闪一下
   applyFonts(loadFonts());
+  initPaneResize();
   const params = new URLSearchParams(window.location.search);
   const urlKey = params.get("key");
   if (urlKey) sessionStorage.setItem("session-trail-key", urlKey);
